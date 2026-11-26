@@ -1,0 +1,197 @@
+from __future__ import annotations
+
+import json
+from pathlib import Path
+
+import pytest
+import typer
+from herdmap_fakes import FakeBranchReader, FakeTerminalHost, make_terminal
+from typer.testing import CliRunner, Result
+
+from herdmap.core.errors import HostError
+from herdmap.core.models import AgentStatus, Place, Terminal, TerminalState
+from herdmap.frontend.app import create_app
+from herdmap.utils.config import HOST_ENV
+
+_SHOP = Path("/home/dev/acme-shop")
+_CHECKOUT = Path("/home/dev/acme-shop-checkout")
+_TERMINALS = [
+    make_terminal("t7", name="acme-lead", place=Place(space="acme-shop", tab="1"), cwd=_SHOP),
+    make_terminal(
+        "t48",
+        name="stream-checkout",
+        cwd=_CHECKOUT,
+        status=AgentStatus.WORKING,
+        parent="t7",
+    ),
+    make_terminal(
+        "build-box/t3",
+        name="stream-build",
+        cwd=Path("/srv/acme-shop"),
+        machine="build-box",
+        parent="t48",
+    ),
+    make_terminal("t30", name="docs-site", cwd=Path("/home/dev/docs-site"), agent="pi"),
+    make_terminal("t31", name="server", cwd=_SHOP, agent="node", status=AgentStatus.NONE),
+    make_terminal("t32", name="old-stream", cwd=_SHOP, state=TerminalState.FINISHED, parent="t7"),
+]
+_BRANCHES = {_SHOP: "main", _CHECKOUT: "checkout-flow"}
+
+runner = CliRunner()
+
+
+def _app(host: FakeTerminalHost) -> typer.Typer:
+    return create_app(
+        hosts={"fake": lambda: host, "broken": lambda: FakeTerminalHost(error=HostError("down"))},
+        default_host="fake",
+        branch_reader=FakeBranchReader(branches=_BRANCHES),
+    )
+
+
+def _invoke(*args: str, terminals: list[Terminal] | None = None) -> Result:
+    host = FakeTerminalHost(terminals=_TERMINALS if terminals is None else terminals)
+    return runner.invoke(_app(host), ["--host", "fake", *args])
+
+
+def test_map_prints_a_tree_per_project_then_standalone_sessions() -> None:
+    result = _invoke("map")
+
+    assert result.exit_code == 0
+    assert result.stdout.splitlines() == [
+        "acme-shop",
+        "  t7                acme-lead        claude-code  idle     main",
+        "    t48             stream-checkout  claude-code  working  checkout-flow",
+        "      build-box/t3  stream-build     claude-code  idle     -",
+        "",
+        "standalone",
+        "  t30               docs-site        pi           idle     -",
+    ]
+
+
+def test_map_all_adds_the_other_terminals_finished_ones_included() -> None:
+    result = _invoke("map", "--all")
+
+    assert [line.split() for line in result.stdout.splitlines()[-3:]] == [
+        ["other"],
+        ["t31", "server", "node", "none", "-"],
+        ["t32", "old-stream", "claude-code", "finished", "-"],
+    ]
+
+
+@pytest.mark.parametrize(
+    "args, expected_other", [(["map", "--json"], []), (["map", "--json", "--all"], ["t31", "t32"])]
+)
+def test_map_json_has_a_version_and_the_documented_shape(
+    args: list[str], expected_other: list[str]
+) -> None:
+    document = json.loads(_invoke(*args).stdout)
+
+    assert document["version"] == 1
+    assert set(document) == {"version", "projects", "standalone", "other"}
+    [project] = document["projects"]
+    assert (project["label"], project["root"]) == ("acme-shop", "t7")
+    assert [session["address"] for session in project["sessions"]] == ["t7", "t48", "build-box/t3"]
+    assert project["sessions"][1]["role"] == "stream"
+    assert project["sessions"][1]["branch"] == "checkout-flow"
+    assert [session["address"] for session in document["standalone"]] == ["t30"]
+    assert [session["address"] for session in document["other"]] == expected_other
+
+
+@pytest.mark.parametrize(
+    "selector, expected_kind, expected_key",
+    [
+        ("acme-shop", "project", "acme-shop"),
+        ("t48", "session", "t48"),
+        ("stream-build", "session", "build-box/t3"),
+        ("t31", "session", "t31"),
+        ("t32", "session", "t32"),
+    ],
+    ids=["project-label", "address", "exact-name", "non-agent-address", "finished-address"],
+)
+def test_show_finds_a_project_label_an_address_or_an_exact_name(
+    selector: str, expected_kind: str, expected_key: str
+) -> None:
+    result = _invoke("show", selector, "--json")
+
+    document = json.loads(result.stdout)
+    assert result.exit_code == 0
+    assert document["version"] == 1
+    assert document["kind"] == expected_kind
+    found = (
+        document["project"]["label"]
+        if expected_kind == "project"
+        else document["session"]["address"]
+    )
+    assert found == expected_key
+
+
+def test_show_names_the_project_of_a_session() -> None:
+    result = _invoke("show", "t48")
+
+    assert result.exit_code == 0
+    assert "  project: acme-shop" in result.stdout.splitlines()
+    assert "  parent: t7" in result.stdout.splitlines()
+
+
+def test_show_of_an_unknown_selector_exits_4() -> None:
+    result = _invoke("show", "no-such-thing")
+
+    assert result.exit_code == 4
+    assert result.stdout == ""
+    assert "no-such-thing" in result.stderr
+
+
+@pytest.mark.parametrize(
+    "selector, terminals, expected_candidates",
+    [
+        (
+            "acme-shop",
+            [
+                make_terminal("t1", place=Place(space="acme-shop")),
+                make_terminal("t2", parent="t1"),
+                make_terminal("t3", place=Place(space="acme-shop")),
+                make_terminal("t4", parent="t3"),
+            ],
+            ["acme-shop (root t1)", "acme-shop (root t3)"],
+        ),
+        (
+            "stream-checkout",
+            [
+                make_terminal("t1", name="stream-checkout"),
+                make_terminal("t2", name="stream-checkout", state=TerminalState.FINISHED),
+            ],
+            ["t1 (stream-checkout)", "t2 (stream-checkout)"],
+        ),
+    ],
+    ids=["project-label", "session-name"],
+)
+def test_show_of_an_ambiguous_selector_exits_5_and_lists_the_candidates(
+    selector: str, terminals: list[Terminal], expected_candidates: list[str]
+) -> None:
+    result = _invoke("show", selector, terminals=terminals)
+
+    assert result.exit_code == 5
+    assert result.stdout == ""
+    assert all(candidate in result.stderr for candidate in expected_candidates)
+
+
+@pytest.mark.parametrize("args", [["map"], ["show", "t7"]])
+def test_a_host_failure_exits_3_without_a_traceback(args: list[str]) -> None:
+    result = runner.invoke(_app(FakeTerminalHost()), ["--host", "broken", *args])
+
+    assert result.exit_code == 3
+    assert result.stderr == "herdmap: down\n"
+    assert result.exception is None or isinstance(result.exception, SystemExit)
+
+
+def test_an_unknown_host_is_a_usage_error() -> None:
+    result = runner.invoke(_app(FakeTerminalHost()), ["--host", "nope", "map"])
+
+    assert result.exit_code == 2
+    assert "unknown host 'nope'" in result.stderr
+
+
+def test_the_host_can_come_from_the_environment() -> None:
+    result = runner.invoke(_app(FakeTerminalHost()), ["map"], env={HOST_ENV: "broken"})
+
+    assert result.exit_code == 3

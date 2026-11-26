@@ -1,0 +1,217 @@
+from __future__ import annotations
+
+from pathlib import Path
+
+from herdmap.backend.project_map import is_live_agent_session, map_projects
+from herdmap.core.errors import AmbiguousSelectorError, SelectorNotFoundError
+from herdmap.core.models import (
+    HerdMap,
+    Project,
+    ProjectPlace,
+    Session,
+    SessionRole,
+    ShownProject,
+    ShownSession,
+    ShowResult,
+    Terminal,
+)
+from herdmap.core.seams import BranchReader, TerminalHost
+from herdmap.data.workset import read_workset_goal
+from herdmap.utils.config import STREAM_NAME_PREFIX, WORKSET_RELATIVE_PATH
+from herdmap.utils.logging import initialise_logger
+
+logger = initialise_logger(__name__)
+
+
+class _CachedBranches:
+    # One branch read per distinct local folder of a live agent session; other terminals
+    # (shells, dev servers, finished ones) and folders on another machine get no branch.
+    def __init__(self, branch_reader: BranchReader) -> None:
+        self._branch_reader = branch_reader
+        self._branches: dict[Path, str | None] = {}
+
+    def branch_of(self, terminal: Terminal) -> str | None:
+        if terminal.machine is not None or not is_live_agent_session(terminal):
+            return None
+        if terminal.cwd not in self._branches:
+            self._branches[terminal.cwd] = self._branch_reader.current_branch(terminal.cwd)
+        return self._branches[terminal.cwd]
+
+
+def stream_goal(stream: Terminal, root: Terminal) -> str | None:
+    # The stream's workset goal, looked for under its project root's folder and then its own
+    # (the same folder for a root). Folders on another machine are not read.
+    if stream.name is None:
+        return None
+    stream_folder_name = stream.name.removeprefix(STREAM_NAME_PREFIX)
+    if not stream_folder_name or "/" in stream_folder_name or stream_folder_name in {".", ".."}:
+        # Refuse a name that would read outside docs/streams.
+        return None
+    relative_path = WORKSET_RELATIVE_PATH.format(stream=stream_folder_name)
+    folders: list[Path] = []
+    for candidate in (root, stream):
+        if candidate.machine is None and candidate.cwd not in folders:
+            folders.append(candidate.cwd)
+    for folder in folders:
+        goal = read_workset_goal(folder / relative_path)
+        if goal is not None:
+            return goal
+    return None
+
+
+def _depth_of(address: str, places: dict[str, ProjectPlace]) -> int:
+    depth = 0
+    parent = places[address].parent
+    while parent is not None:
+        depth += 1
+        parent = places[parent].parent
+    return depth
+
+
+def _session(
+    terminal: Terminal,
+    place: ProjectPlace,
+    *,
+    depth: int,
+    branch: str | None,
+    goal: str | None,
+) -> Session:
+    return Session(
+        address=terminal.address,
+        name=terminal.name,
+        place=terminal.place,
+        cwd=str(terminal.cwd),
+        machine=terminal.machine,
+        agent=terminal.agent,
+        status=terminal.status,
+        state=terminal.state,
+        role=place.role,
+        parent=place.parent,
+        depth=depth,
+        branch=branch,
+        goal=goal,
+    )
+
+
+def _tree_order(root: str, children: dict[str, list[str]]) -> list[str]:
+    # The root, then each child followed by its own subtree, children in the host's order.
+    ordered: list[str] = []
+    pending = [root]
+    while pending:
+        address = pending.pop()
+        ordered.append(address)
+        pending.extend(reversed(children.get(address, [])))
+    return ordered
+
+
+def build_map(
+    terminals: list[Terminal], branch_reader: BranchReader, *, include_other: bool
+) -> HerdMap:
+    # Projects (an orchestrator and its streams) in the host's order of their orchestrators,
+    # then standalone agent sessions, then (with include_other) every other terminal.
+    places = map_projects(terminals)
+    by_address = {terminal.address: terminal for terminal in terminals}
+    branches = _CachedBranches(branch_reader)
+    sessions: dict[str, Session] = {}
+    for terminal in terminals:
+        place = places[terminal.address]
+        is_live_agent = is_live_agent_session(terminal)
+        if not is_live_agent and not include_other:
+            continue
+        goal = None
+        if place.role is SessionRole.STREAM:
+            goal = stream_goal(terminal, by_address[place.project_root])
+        sessions[terminal.address] = _session(
+            terminal,
+            place,
+            depth=_depth_of(terminal.address, places),
+            branch=branches.branch_of(terminal),
+            goal=goal,
+        )
+
+    children: dict[str, list[str]] = {}
+    for terminal in terminals:
+        parent = places[terminal.address].parent
+        if parent is not None:
+            children.setdefault(parent, []).append(terminal.address)
+
+    projects = [
+        Project(
+            label=places[terminal.address].project,
+            root=terminal.address,
+            sessions=[sessions[address] for address in _tree_order(terminal.address, children)],
+        )
+        for terminal in terminals
+        if places[terminal.address].role is SessionRole.ORCHESTRATOR
+    ]
+    standalone = [
+        sessions[terminal.address]
+        for terminal in terminals
+        if places[terminal.address].role is SessionRole.STANDALONE
+        and is_live_agent_session(terminal)
+    ]
+    other = [
+        sessions[terminal.address]
+        for terminal in terminals
+        if include_other and not is_live_agent_session(terminal)
+    ]
+    logger.debug(
+        f"map built projects={len(projects)} standalone={len(standalone)} other={len(other)}"
+    )
+    return HerdMap(projects=projects, standalone=standalone, other=other)
+
+
+def _all_sessions(herd_map: HerdMap) -> list[Session]:
+    project_sessions = [session for project in herd_map.projects for session in project.sessions]
+    return [*project_sessions, *herd_map.standalone, *herd_map.other]
+
+
+def _project_of(herd_map: HerdMap, address: str) -> Project | None:
+    return next(
+        (
+            project
+            for project in herd_map.projects
+            if any(session.address == address for session in project.sessions)
+        ),
+        None,
+    )
+
+
+def _select(herd_map: HerdMap, selector: str) -> Project | Session:
+    # A session address first (addresses are unique), then a project label, then an exact
+    # session name. A label shared by several projects is ambiguous rather than a guess.
+    sessions = _all_sessions(herd_map)
+    by_address = next((session for session in sessions if session.address == selector), None)
+    if by_address is not None:
+        return by_address
+    labelled = [project for project in herd_map.projects if project.label == selector]
+    if len(labelled) > 1:
+        raise AmbiguousSelectorError(
+            selector, [f"{project.label} (root {project.root})" for project in labelled]
+        )
+    if labelled:
+        return labelled[0]
+    named = [session for session in sessions if session.name == selector]
+    if len(named) > 1:
+        raise AmbiguousSelectorError(
+            selector, [f"{session.address} ({session.name})" for session in named]
+        )
+    if named:
+        return named[0]
+    raise SelectorNotFoundError(f"no project label, session address or session name {selector!r}")
+
+
+def read_map(host: TerminalHost, branch_reader: BranchReader, *, include_other: bool) -> HerdMap:
+    # The map of every terminal the host lists. Raises HostError when the host cannot be read.
+    return build_map(host.list_terminals(), branch_reader, include_other=include_other)
+
+
+def show(host: TerminalHost, branch_reader: BranchReader, selector: str) -> ShowResult:
+    # The project or session `selector` names, looked up among every terminal (non-agent and
+    # finished ones included). Raises SelectorNotFoundError, AmbiguousSelectorError or HostError.
+    herd_map = read_map(host, branch_reader, include_other=True)
+    selected = _select(herd_map, selector)
+    if isinstance(selected, Project):
+        return ShownProject(project=selected)
+    project = _project_of(herd_map, selected.address)
+    return ShownSession(session=selected, project=project.label if project is not None else None)

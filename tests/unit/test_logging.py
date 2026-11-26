@@ -1,0 +1,74 @@
+from __future__ import annotations
+
+import logging
+from pathlib import Path
+
+import pytest
+
+from herdmap.utils import logging as herdmap_logging
+from herdmap.utils.logging import LOG_LEVEL_ENV, initialise_logger
+
+
+def test_the_log_folder_is_made_on_the_first_record_only(tmp_path: Path) -> None:
+    log_file = tmp_path / "logs" / "herdmap.log"
+    logger = initialise_logger("herdmap.test_lazy_folder")
+
+    assert not log_file.parent.exists()
+    logger.debug("first record")
+
+    assert "DEBUG | first record |" in log_file.read_text()
+    assert log_file == herdmap_logging.LOG_FILE
+
+
+@pytest.mark.parametrize(
+    "level_name, expected",
+    [
+        (None, logging.WARNING),
+        ("debug", logging.DEBUG),
+        ("INFO", logging.INFO),
+        ("loud", logging.WARNING),
+    ],
+    ids=["unset", "lowercase", "uppercase", "not-a-level"],
+)
+def test_the_console_level_comes_from_the_environment(
+    monkeypatch: pytest.MonkeyPatch, level_name: str | None, expected: int
+) -> None:
+    if level_name is not None:
+        monkeypatch.setenv(LOG_LEVEL_ENV, level_name)
+
+    logger = initialise_logger(f"herdmap.test_console_level_{level_name}")
+
+    assert [handler.level for handler in logger.handlers] == [logging.DEBUG, expected]
+
+
+def test_an_unwritable_log_file_is_silently_turned_off(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    blocker = tmp_path / "not-a-folder"
+    blocker.write_text("")
+    monkeypatch.setattr(herdmap_logging, "LOG_FILE", blocker / "logs" / "herdmap.log")
+    logger = initialise_logger("herdmap.test_unwritable")
+
+    logger.debug("first record")
+    logger.debug("second record")
+
+    assert capsys.readouterr().err == ""
+
+
+def test_the_log_file_rotates_and_keeps_three_backups(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(herdmap_logging, "LOG_MAX_BYTES", 300)
+    logger = initialise_logger("herdmap.test_rotation")
+
+    for idx in range(40):
+        logger.debug(f"record {idx}")
+
+    log_folder = tmp_path / "logs"
+    assert sorted(path.name for path in log_folder.iterdir()) == [
+        "herdmap.log",
+        "herdmap.log.1",
+        "herdmap.log.2",
+        "herdmap.log.3",
+    ]
+    assert "record 39" in (log_folder / "herdmap.log").read_text()

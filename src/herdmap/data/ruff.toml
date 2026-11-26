@@ -1,0 +1,5 @@
+extend = "../../../pyproject.toml"
+
+[lint.flake8-tidy-imports.banned-api]
+"herdmap.backend".msg = "data must not import backend (see decisions/0001-layers.md)"
+"herdmap.frontend".msg = "data must not import frontend (see decisions/0001-layers.md)"

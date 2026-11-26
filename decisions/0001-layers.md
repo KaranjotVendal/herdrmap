@@ -1,0 +1,65 @@
+# 0001: Five layers and one terminal-host seam
+
+Status: accepted
+
+## Context
+
+herdmap reads one terminal host today (hc, herdr-core) and is expected to read another later
+(Rex, which has no parent links of its own). If host details leak into the map rules or the
+CLI, the second host means edits everywhere. herdmap also follows the layering of the pan
+project, where it started as a prototype.
+
+## Decision
+
+`src/herdmap` is split into five packages. Imports may only point down this list:
+
+    frontend -> backend -> data -> utils -> core
+
+| Layer | Modules |
+| --- | --- |
+| `core` | `models`, `errors`, `seams` (domain vocabulary; no I/O, imports only `core`) |
+| `utils` | `config`, `logging` |
+| `data` | `hc`, `hosts`, `git`, `workset` |
+| `backend` | `project_map`, `herd_map` |
+| `frontend` | `app`, `render` |
+
+Enforcement: each layer folder has a `ruff.toml` that extends the root `pyproject.toml` and bans
+the layers above it through ruff's banned-api check (`TID251`), so `ruff check` fails on an
+upward import. The per-layer configs are excluded from the wheel.
+
+The host seam:
+
+- `core.seams.TerminalHost` is a Protocol with one read-only method, `list_terminals()`. It
+  returns host-neutral `core.models.Terminal` values: address, optional name, optional place
+  (`space` and `tab` as separate fields), folder, machine (None when local), agent, status,
+  state and optional parent.
+- Adapters live in `data/`, one module per host. Everything host-specific stays there: running
+  the host program, parsing its output, splitting its place label, resolving a bare parent on
+  another machine, and the natural order terminals come back in (which decides where a parent
+  cycle is cut).
+- Parent links come through the adapter: it fills `Terminal.parent`. A host without parent
+  links (Rex) will fill the same field from a links file herdmap keeps, so the map builder does
+  not change.
+- `data/hosts.HOSTS` is the one registry and the only place that names hosts. The CLI's global
+  `--host` option (or `HERDMAP_HOST`) picks an entry; the default is `hc`.
+
+Outputs are typed: the backend returns `HerdMap`, `ShownProject` or `ShownSession` models and
+raises typed errors (`HostError`, `SelectorNotFoundError`, `AmbiguousSelectorError`). The
+frontend only renders them and maps errors to exit codes.
+
+Lint rules follow pan's set (its decisions/0003-lint-rules.md), including the preview rule
+`PLC2701`, with ruff pinned to a minor version. Private names are private to their module:
+`tests/unit/test_private_names.py` fails on cross-module use inside `herdmap`.
+
+## Options considered
+
+- A flat package. Nothing stops host details from spreading; rejected.
+- A package per layer in a uv workspace. Real boundaries, but a build per layer for a tool that
+  ships as one; rejected.
+- Layer subpackages with ruff-enforced import direction and one host seam. Chosen.
+
+## Consequences
+
+- Adding a host is one module in `data/` plus one registry entry.
+- An upward import fails `ruff check` with a message pointing here.
+- Moving a module across layers is a change to this record or a new one.

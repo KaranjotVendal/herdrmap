@@ -7,8 +7,9 @@ from its workset file.
 
 It prints a plain-text tree for people, JSON for programs (other tools, orchestrators,
 agents), and a local page that draws the session graph. Plugins add to all three; the first,
-`worktree`, links sessions to their git worktrees and removes worktrees safely. It only reads: it never starts, stops
-or messages a session.
+`worktree`, links sessions to their git worktrees and removes worktrees safely. Apart from `link`,
+`unlink` and `start` (which record links and start sessions) and `worktree rm`, it only reads; it
+never stops or messages a session.
 
 ## Install
 
@@ -145,6 +146,43 @@ A card:
 session has no linked thread or its thread could not be read; `project` is null for a
 standalone card. Cards are in tree order, each right after its parent.
 
+### Link and start
+
+These are the only commands that change anything on the host. herdmap records its links in
+hc labels on the terminal (`herdmap.parent`, `herdmap.inbox-thread`, and the marker
+`herdmap.linked=1`); hc cannot re-parent a running terminal.
+
+- `herdmap link <session> --to <orchestrator> [--thread msg_...] [--json]` records the
+  orchestrator (and the Inbox thread) for a session. Both are a session address or an exact
+  name; a name shared with finished or non-agent terminals means the one live agent session
+  that has it. The orchestrator is stored as its full address (`machine/t7` for another
+  machine; a bare address is local). **A link wins over hc's own parent** while the linked
+  orchestrator is a live agent session; when it has finished or gone, the session falls back
+  to hc's parent. `--thread` replaces the stored thread; re-linking without it keeps the
+  stored one (the output shows the thread actually stored). It refuses (exit 13) when the
+  orchestrator is the session itself or one of its descendants (a cycle), or when either side
+  is not a live agent session.
+- `herdmap unlink <session> [--json]` removes both links (orchestrator and thread); the
+  session falls back to hc's parent. It matches any session by address or name, and refuses
+  (exit 13) when hc's parent sits under the session through the current links, since falling
+  back would make a cycle.
+- `herdmap start <name> --under <orchestrator> [--cwd DIR] [--thread msg_...] [--json] --
+  <command...>` starts the command in a new terminal under the orchestrator (`hc run --bg
+  --parent`, with the link labels set), in the orchestrator's folder unless `--cwd` says
+  otherwise. For a local orchestrator `--cwd` may be relative or start with `~`; for one on
+  another machine it is passed on unchanged and must be absolute (a usage error otherwise).
+  Like any hc child it ends when its orchestrator ends. The name is 1-32 characters of
+  `a-z 0-9 - _`. It prints the new address; `--json` prints
+  `{"version": 1, "address": ..., "name": ..., "parent": ..., "cwd": ...}`.
+
+A linked Inbox thread comes before a workset's "Inbox thread:" line, on the page as well; its
+project folder is the orchestrator's, else the session's own (the local one), as for worksets.
+
+How herdmap reads links cheaply: `hc ls --json` does not carry labels, and `hc ls --label`
+only matches an exact value. So every link also sets the fixed marker `herdmap.linked=1`; one
+`hc ls --all --json --label herdmap.linked=1` finds the linked terminals, and one `hc get` each
+reads their labels. Without links, that is one extra listing per command.
+
 ### Global option: --host
 
 `herdmap --host <name> map` picks the terminal host to read. The default is `hc`; the
@@ -269,6 +307,8 @@ For a session, `project` is the label of its project, or null when it is in none
 | 9 | `worktree rm`: you answered no at the prompt; nothing was removed. |
 | 10 | `worktree rm`: git could not remove the worktree. |
 | 11 | `worktree rm`: the worktree's folder is already gone from disk; run `git worktree prune` in its repository to tidy git's record (herdmap does not run it). |
+| 12 | `link`, `unlink`, `start`: the host refused or failed the change. |
+| 13 | `link`, `start`: refused: it would make a cycle, or a side is not a live agent session. |
 
 Errors go to stderr as one line; stdout stays empty.
 

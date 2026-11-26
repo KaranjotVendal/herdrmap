@@ -9,7 +9,7 @@ from pathlib import Path
 
 from pydantic import BaseModel
 
-from herdmap.core.errors import HostError
+from herdmap.core.errors import HostError, HostWriteError
 from herdmap.core.models import AgentStatus, Place, Terminal, TerminalDetails, TerminalState
 from herdmap.utils.config import (
     HOST_DESCRIBE_TIMEOUT_SECONDS,
@@ -23,6 +23,13 @@ logger = initialise_logger(__name__)
 _HC_BINARY = "hc"
 _LIVE_STATE = "live"
 _LIST_ARGUMENTS = ("ls", "--all", "--json")
+# herdmap's links live in hc labels. hc lists labels only one terminal at a time (`hc get`),
+# but `hc ls --label k=v` filters by an exact value, so every linked terminal also carries a
+# fixed marker: one filtered listing finds them, then one `hc get` each reads their links.
+_LINK_MARKER_LABEL = "herdmap.linked"
+_LINK_MARKER_VALUE = "1"
+_PARENT_LABEL = "herdmap.parent"
+_THREAD_LABEL = "herdmap.inbox-thread"
 # hc's "space / tab" label; the space is the part before the separator.
 _WHERE_SEPARATOR = " / "
 # hc addresses a terminal on another machine as machine/tN; a local one has no slash.
@@ -33,6 +40,56 @@ _TERMINAL_NUMBER_BASE = 36
 _MODEL_OPTION = "--model"
 # Symbols a program puts before its title (a spinner, a status mark), stripped from the front.
 _TITLE_DECORATION_CATEGORIES = frozenset({"So", "Sk", "Zs"})
+
+
+class HostLinks(BaseModel, frozen=True):
+    # The links herdmap recorded on one terminal: its orchestrator and its Inbox thread.
+    parent: str | None = None
+    thread: str | None = None
+
+
+def links_from_labels(labels: object) -> HostLinks:
+    if not isinstance(labels, dict):
+        return HostLinks()
+    return HostLinks(
+        parent=_optional_string(labels.get(_PARENT_LABEL)),
+        thread=_optional_string(labels.get(_THREAD_LABEL)),
+    )
+
+
+def link_labels(parent: str | None, thread: str | None) -> list[str]:
+    # The `k=v` labels that record a link; the marker always, the others when given.
+    labels = [f"{_LINK_MARKER_LABEL}={_LINK_MARKER_VALUE}"]
+    if parent is not None:
+        labels.append(f"{_PARENT_LABEL}={parent}")
+    if thread is not None:
+        labels.append(f"{_THREAD_LABEL}={thread}")
+    return labels
+
+
+def start_arguments(
+    *, name: str, parent: str, cwd: Path, argv: list[str], thread: str | None
+) -> list[str]:
+    # `hc run` in the background with hc's own parent set (so it ends with its parent, hc's
+    # default) and the link labels; on the parent's machine when that is another one.
+    labels = [argument for label in link_labels(parent, thread) for argument in ("--label", label)]
+    machine = machine_of(parent)
+    on_machine = ["--on", machine] if machine is not None else []
+    return [
+        "run",
+        "--bg",
+        "--json",
+        "--name",
+        name,
+        "--cwd",
+        str(cwd),
+        "--parent",
+        parent,
+        *on_machine,
+        *labels,
+        "--",
+        *argv,
+    ]
 
 
 class _Entry(BaseModel, frozen=True):
@@ -119,23 +176,45 @@ def _resolved_parent(terminal: Terminal, raw_parent: str | None, addresses: set[
     return raw_parent
 
 
-def terminals_from_listing(listing: str) -> list[Terminal]:
-    # The terminals in `hc ls --all --json` output ({"terminals": [...], ...}), in hc's address
-    # order, each with its parent resolved to a full address.
+def _listing_entries(listing: str) -> list[object]:
     try:
         document = json.loads(listing)
     except json.JSONDecodeError as e:
         raise HostError(f"hc ls --all --json printed invalid JSON: {e}") from e
     if not isinstance(document, dict) or not isinstance(document.get("terminals"), list):
         raise HostError('hc ls --all --json printed JSON without a "terminals" list')
-    entries = [entry for entry in map(_entry_from, document["terminals"]) if entry is not None]
-    addresses = {entry.terminal.address for entry in entries}
-    terminals = [
-        entry.terminal.model_copy(
-            update={"parent": _resolved_parent(entry.terminal, entry.raw_parent, addresses)}
-        )
-        for entry in entries
+    return document["terminals"]
+
+
+def addresses_from_listing(listing: str) -> list[str]:
+    return [
+        entry["address"]
+        for entry in _listing_entries(listing)
+        if isinstance(entry, dict) and isinstance(entry.get("address"), str)
     ]
+
+
+def terminals_from_listing(
+    listing: str, links: dict[str, HostLinks] | None = None
+) -> list[Terminal]:
+    # The terminals in `hc ls --all --json` output ({"terminals": [...], ...}), in hc's address
+    # order: hc's own parent resolved to a full address, and herdmap's link (its parent used
+    # exactly as stored: a bare address is local) beside it.
+    links = links or {}
+    entries = [entry for entry in map(_entry_from, _listing_entries(listing)) if entry is not None]
+    addresses = {entry.terminal.address for entry in entries}
+    terminals: list[Terminal] = []
+    for entry in entries:
+        link = links.get(entry.terminal.address, HostLinks())
+        terminals.append(
+            entry.terminal.model_copy(
+                update={
+                    "parent": _resolved_parent(entry.terminal, entry.raw_parent, addresses),
+                    "linked_parent": link.parent,
+                    "inbox_thread": link.thread,
+                }
+            )
+        )
     return sorted(terminals, key=lambda terminal: address_order(terminal.address))
 
 
@@ -178,9 +257,10 @@ def details_from_entry(document: object) -> TerminalDetails:
 
 
 class HcTerminalHost:
-    # The hc (herdr-core) implementation of TerminalHost. Runs only `hc ls --all --json`
-    # (without --all hc leaves finished terminals out, and herdmap needs them for `map --all`
-    # and `show`) and, for the page, `hc get <address> --json`.
+    # The hc (herdr-core) implementation of TerminalHost. Reads with `hc ls --all --json`
+    # (without --all hc leaves finished terminals out), `hc ls --label herdmap.linked=1` and
+    # `hc get` for linked terminals and, for the page, titles. Writes only from `herdmap link`,
+    # `unlink` and `start`: `hc label` and `hc run --bg`.
     def __init__(
         self,
         binary: str = _HC_BINARY,
@@ -190,29 +270,112 @@ class HcTerminalHost:
         self._binary = binary
         self._timeout = timeout
         self._describe_timeout = describe_timeout
+        self._link_failure_reported = False
 
-    def list_terminals(self) -> list[Terminal]:
-        command = [self._binary, *_LIST_ARGUMENTS]
+    def _run(self, arguments: list[str], timeout: float) -> subprocess.CompletedProcess[str]:
+        # One hc command; HostError when hc is missing, hangs or cannot start.
+        command = [self._binary, *arguments]
         try:
-            completed = subprocess.run(
-                command, capture_output=True, text=True, check=False, timeout=self._timeout
+            return subprocess.run(
+                command, capture_output=True, text=True, check=False, timeout=timeout
             )
         except FileNotFoundError as e:
             raise HostError(f"{self._binary} not found on PATH (is herdr-core installed?)") from e
         except subprocess.TimeoutExpired as e:
-            raise HostError(
-                f"{self._binary} ls --all --json timed out after {self._timeout}s"
-            ) from e
+            raise HostError(f"{' '.join(command)} timed out after {timeout}s") from e
         except OSError as e:
             raise HostError(f"failed to run {self._binary}: {e}") from e
+
+    def _read(self, arguments: list[str]) -> str:
+        completed = self._run(arguments, self._timeout)
         if completed.returncode != 0:
             detail = completed.stderr.strip() or "no error output"
             raise HostError(
-                f"{self._binary} ls --all --json exited with code {completed.returncode}: {detail}"
+                f"{self._binary} {' '.join(arguments)} exited with code "
+                f"{completed.returncode}: {detail}"
             )
-        terminals = terminals_from_listing(completed.stdout)
+        return completed.stdout
+
+    def list_terminals(self) -> list[Terminal]:
+        listing = self._read(list(_LIST_ARGUMENTS))
+        terminals = terminals_from_listing(listing, self._links())
         logger.debug(f"hc listed terminals count={len(terminals)}")
         return terminals
+
+    def _links(self) -> dict[str, HostLinks]:
+        # herdmap's links, from the terminals carrying the link marker. A failure here leaves
+        # the map without links (logged) rather than failing it.
+        marker = f"{_LINK_MARKER_LABEL}={_LINK_MARKER_VALUE}"
+        try:
+            linked = addresses_from_listing(self._read([*_LIST_ARGUMENTS, "--label", marker]))
+        except HostError as e:
+            if not self._link_failure_reported:
+                self._link_failure_reported = True
+                logger.warning(f"herdmap links could not be read: {e}")
+            else:
+                logger.debug(f"herdmap links could not be read: {e}")
+            return {}
+        if not linked:
+            return {}
+        with ThreadPoolExecutor(max_workers=min(HOST_DESCRIBE_WORKERS, len(linked))) as executor:
+            documents = list(executor.map(self._get, linked))
+        return {
+            address: links_from_labels(document.get("labels"))
+            for address, document in zip(linked, documents, strict=True)
+            if isinstance(document, dict)
+        }
+
+    def _get(self, address: str) -> object:
+        # One terminal's facts, with the per-terminal timeout; None (logged at debug) when hc
+        # cannot answer, which leaves that terminal unlinked for this read.
+        try:
+            completed = self._run(["get", address, "--json"], self._describe_timeout)
+        except HostError as e:
+            logger.debug(f"hc get {address} failed: {e}")
+            return None
+        if completed.returncode != 0:
+            logger.debug(f"hc get {address} exited with code {completed.returncode}")
+            return None
+        try:
+            return json.loads(completed.stdout)
+        except json.JSONDecodeError:
+            logger.debug(f"hc get {address} printed invalid JSON")
+            return None
+
+    def _write(self, arguments: list[str]) -> str:
+        # A command that changes hc's state; HostWriteError when it fails.
+        try:
+            completed = self._run(arguments, self._timeout)
+        except HostError as e:
+            raise HostWriteError(str(e)) from e
+        if completed.returncode != 0:
+            detail = completed.stderr.strip() or completed.stdout.strip() or "no error output"
+            raise HostWriteError(
+                f"{self._binary} {arguments[0]} exited with code {completed.returncode}: {detail}"
+            )
+        logger.info(f"hc write: {self._binary} {' '.join(arguments)}")
+        return completed.stdout
+
+    def set_links(self, address: str, parent: str | None, thread: str | None) -> None:
+        self._write(["label", address, *link_labels(parent, thread)])
+
+    def clear_links(self, address: str) -> None:
+        self._write(
+            ["label", address, f"{_LINK_MARKER_LABEL}=", f"{_PARENT_LABEL}=", f"{_THREAD_LABEL}="]
+        )
+
+    def start(self, name: str, parent: str, cwd: Path, argv: list[str], thread: str | None) -> str:
+        output = self._write(
+            start_arguments(name=name, parent=parent, cwd=cwd, argv=argv, thread=thread)
+        )
+        try:
+            document = json.loads(output)
+        except json.JSONDecodeError as e:
+            raise HostWriteError(f"{self._binary} run printed invalid JSON: {e}") from e
+        address = document.get("address") if isinstance(document, dict) else None
+        if not isinstance(address, str) or not address:
+            raise HostWriteError(f"{self._binary} run printed no address")
+        return address
 
     def describe_terminals(self, addresses: list[str]) -> dict[str, TerminalDetails]:
         # One `hc get <address> --json` per terminal, several at once, each with a timeout.

@@ -21,3 +21,16 @@ class AmbiguousSelectorError(HerdmapError):
         super().__init__(f"{selector!r} matches more than one project or session")
         self.selector = selector
         self.candidates = candidates
+
+
+class HostWriteError(HerdmapError):
+    """The terminal host refused or failed a change (setting links, starting a terminal)."""
+
+
+class LinkRefusedError(HerdmapError):
+    """A link or start that herdmap will not make: it would form a cycle, or a side is not a
+    live agent session."""
+
+
+class InvalidFolderError(HerdmapError):
+    """A folder given on the command line that cannot be used where it is meant to be used."""

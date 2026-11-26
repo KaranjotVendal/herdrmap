@@ -14,8 +14,8 @@ Layers under `src/herdmap/`; imports point down only (decisions/0001-layers.md):
 | `core` | `models`, `errors`, `seams` | Host-neutral pydantic models (Terminal, Place, Session, Project, HerdMap, show results, the page graph: Card, Edge, SessionGraph), errors, the `TerminalHost`, `BranchReader` and `AttentionSource` protocols. No I/O. |
 | `utils` | `config`, `logging` | Constants and `initialise_logger`. |
 | `data` | `hc`, `hosts`, `git`, `workset`, `plannotator`, `attention`, `settings`, `plugins` | The config file reader, the plugin loader (the one place that reads entry points), the hc adapter and the host registry, the git branch read, the workset reader (goal, Inbox thread), the Plannotator attention adapter and the attention-source registry. |
-| `backend` | `project_map`, `herd_map`, `graph` | Roles and project labels; building the map and resolving `show` selectors; building the page graph (card kinds, statuses, unblocks, edges). |
-| `frontend` | `app`, `render`, `page`, `page_template.html` | The Typer CLI (parses arguments, maps results and errors to exit codes), the text rendering, the page server (127.0.0.1 only) and the page itself (inline CSS and vanilla JS, nothing remote). |
+| `backend` | `project_map`, `herd_map`, `graph`, `links` | Roles and project labels; building the map and resolving `show` selectors; building the page graph (card kinds, statuses, unblocks, edges). |
+| `frontend` | `app`, `link_commands`, `render`, `page`, `page_template.html` | The Typer CLI (parses arguments, maps results and errors to exit codes), the text rendering, the page server (127.0.0.1 only) and the page itself (inline CSS and vanilla JS, nothing remote). |
 | `plugins` | `worktrees/` (`models`, `git`, `inventory`, `removal`, `prs`, `sizes`, `render`, `cli`, `plugin`) | Plugins that ship with herdmap. Each loads only through its `herdmap.plugins` entry point, like an outside plugin. |
 
 Tests live in `tests/unit/`; `herdmap_fakes.py` has the fake host, branch reader and attention
@@ -51,7 +51,10 @@ the fake with `--host`. Adapter tests use small stand-in scripts, never the real
 - Public repository: examples, fixtures, tests and docs use made-up names only
   (`acme-shop`, `stream-checkout`, `/home/dev/acme-shop`, machine `build-box`). Never copy
   real session names, paths, hostnames or machine names from a live host.
-- herdmap only reads. Never run a command that changes a host's sessions while developing.
+- herdmap only reads, except `link`, `unlink` and `start` (`backend/links.py`, through
+  `TerminalHost.set_links`, `clear_links` and `start`). Tests use the fake host or a stand-in
+  hc script; never label, start or stop a real terminal while developing, except a throwaway
+  one you started yourself.
 
 ## Adding a plugin
 

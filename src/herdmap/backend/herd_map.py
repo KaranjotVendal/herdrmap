@@ -111,6 +111,22 @@ def _depth_of(address: str, places: dict[str, ProjectPlace]) -> int:
     return depth
 
 
+def thread_link(
+    terminal: Terminal, root: Terminal, found: FoundWorkset | None
+) -> tuple[str | None, str | None]:
+    # The session's Inbox thread and the folder it belongs to: a herdmap link first, then the
+    # workset's "Inbox thread:" line. A linked thread's folder follows the workset's order: the
+    # orchestrator's (root) folder, else the session's own, whichever is on this machine.
+    if terminal.inbox_thread is not None:
+        local = next(
+            (candidate.cwd for candidate in (root, terminal) if candidate.machine is None), None
+        )
+        return terminal.inbox_thread, str(local) if local is not None else None
+    if found is not None and found.inbox_thread is not None and found.inbox_folder is not None:
+        return found.inbox_thread, str(found.inbox_folder)
+    return None, None
+
+
 def _session(
     terminal: Terminal,
     place: ProjectPlace,
@@ -118,6 +134,7 @@ def _session(
     depth: int,
     branch: str | None,
     found: FoundWorkset | None,
+    thread: tuple[str | None, str | None],
     extras: dict[str, JsonValue],
 ) -> Session:
     return Session(
@@ -134,12 +151,8 @@ def _session(
         depth=depth,
         branch=branch,
         goal=found.goal if found is not None else None,
-        inbox_thread=found.inbox_thread if found is not None else None,
-        inbox_folder=(
-            str(found.inbox_folder)
-            if found is not None and found.inbox_folder is not None
-            else None
-        ),
+        inbox_thread=thread[0],
+        inbox_folder=thread[1],
         extras=extras,
     )
 
@@ -182,6 +195,7 @@ def build_map(
             depth=_depth_of(terminal.address, places),
             branch=branches.branch_of(terminal),
             found=found,
+            thread=thread_link(terminal, by_address[place.project_root], found),
             extras=_extras_of(terminal.address, contributions or {}),
         )
 
@@ -233,14 +247,17 @@ def _project_of(herd_map: HerdMap, address: str) -> Project | None:
     )
 
 
-def _select(herd_map: HerdMap, selector: str) -> Project | Session:
-    # A session address first (addresses are unique), then a project label, then an exact
-    # session name. A label shared by several projects is ambiguous rather than a guess.
+def select(herd_map: HerdMap, selector: str, *, projects: bool = True) -> Project | Session:
+    # A session address first (addresses are unique), then (with `projects`) a project label,
+    # then an exact session name. A label shared by several projects, or a name shared by
+    # several sessions, is ambiguous rather than a guess.
     sessions = _all_sessions(herd_map)
     by_address = next((session for session in sessions if session.address == selector), None)
     if by_address is not None:
         return by_address
-    labelled = [project for project in herd_map.projects if project.label == selector]
+    labelled = (
+        [project for project in herd_map.projects if project.label == selector] if projects else []
+    )
     if len(labelled) > 1:
         raise AmbiguousSelectorError(
             selector, [f"{project.label} (root {project.root})" for project in labelled]
@@ -297,7 +314,7 @@ def show(
     # The project or session `selector` names, looked up among every terminal (non-agent and
     # finished ones included). Raises SelectorNotFoundError, AmbiguousSelectorError or HostError.
     herd_map = read_map(host, branch_reader, include_other=True, plugins=plugins)
-    selected = _select(herd_map, selector)
+    selected = select(herd_map, selector)
     if isinstance(selected, Project):
         return ShownProject(project=selected)
     project = _project_of(herd_map, selected.address)

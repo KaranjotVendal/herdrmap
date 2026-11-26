@@ -29,6 +29,21 @@ class TerminalHost(Protocol):
     # describe (or that fails or times out) is left out. Never raises for one terminal.
     def describe_terminals(self, addresses: list[str]) -> dict[str, TerminalDetails]: ...
 
+    # The only writes, for `herdmap link`, `unlink` and `start`; each raises HostWriteError
+    # when the host refuses or fails. A link records a terminal's orchestrator and Inbox thread
+    # (None leaves that one as it is); `list_terminals` then reports the linked parent as
+    # Terminal.parent, over the host's own, and the thread as Terminal.inbox_thread. A host
+    # without labels (Rex) keeps them in a links file of its own.
+    def set_links(self, address: str, parent: str | None, thread: str | None) -> None: ...
+
+    def clear_links(self, address: str) -> None: ...
+
+    # Starts `argv` in a new terminal named `name` in `cwd`, under `parent` (it ends when the
+    # parent ends) and linked to it and to `thread`; returns the new terminal's address.
+    def start(
+        self, name: str, parent: str, cwd: Path, argv: list[str], thread: str | None
+    ) -> str: ...
+
 
 class BranchReader(Protocol):
     # The checked-out branch of a local folder; None outside a repository, on a detached HEAD,

@@ -21,3 +21,7 @@ class ExitCode(IntEnum):
     GIT_FAILED = 10
     # `herdmap worktree rm`: its folder is already gone; `git worktree prune` tidies git's record.
     ALREADY_GONE = 11
+    # `herdmap link`, `unlink`, `start`: the host refused or failed the change.
+    HOST_WRITE_FAILED = 12
+    # `herdmap link` and `start`: it would form a cycle, or a side is not a live agent session.
+    LINK_REFUSED = 13

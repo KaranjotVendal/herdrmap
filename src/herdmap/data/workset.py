@@ -3,6 +3,7 @@ from __future__ import annotations
 import re
 from pathlib import Path
 
+from herdmap.core.models import Workset
 from herdmap.utils.config import WORKSET_GOAL_MAX_LENGTH
 from herdmap.utils.logging import initialise_logger
 
@@ -15,6 +16,11 @@ _LINE_MARKERS = re.compile(r"^\s*(?:#+\s*)?(?:(?:[-*+]|\d+[.)])\s+)?")
 # prose that merely starts with the word ("Goal-setting is ...") is not a Goal line.
 _GOAL_LINE = re.compile(
     r"^[*_]*goals?[*_]*(?:\s*\([^)]*\))?[*_]*\s*(?::[*_]*\s*(.*))?$", re.IGNORECASE
+)
+# A stream's link to its Inbox thread, once its line markers are gone: "Inbox thread: msg_X",
+# optionally followed by more text ("(thread name ...)"), in bold or with the id in backticks.
+_INBOX_THREAD_LINE = re.compile(
+    r"^[*_]*inbox thread[*_]*\s*:[*_]*\s*`?(msg_[A-Za-z0-9_]+)", re.IGNORECASE
 )
 _HEADING_PREFIX = "#"
 _EMPHASIS_CHARACTERS = "*_ "
@@ -84,13 +90,25 @@ def goal_from_text(text: str) -> str | None:
     return None
 
 
-def read_workset_goal(path: Path) -> str | None:
-    # The goal of the workset file at `path`; None when it is missing, unreadable or has no
-    # Goal line.
+def inbox_thread_from_text(text: str) -> str | None:
+    # The id on the first "Inbox thread:" line; None when there is none.
+    for line in text.splitlines():
+        match = _INBOX_THREAD_LINE.match(_without_markers(line))
+        if match is not None:
+            return match.group(1)
+    return None
+
+
+def read_workset(path: Path) -> Workset | None:
+    # The goal and Inbox thread of the workset file at `path`; None when it is missing or
+    # unreadable.
     try:
         text = path.read_text(encoding="utf-8")
     except OSError, UnicodeDecodeError:
         return None
-    goal = goal_from_text(text)
-    logger.debug(f"workset read path={path} has_goal={goal is not None}")
-    return goal
+    workset = Workset(goal=goal_from_text(text), inbox_thread=inbox_thread_from_text(text))
+    logger.debug(
+        f"workset read path={path} has_goal={workset.goal is not None} "
+        f"has_inbox_thread={workset.inbox_thread is not None}"
+    )
+    return workset

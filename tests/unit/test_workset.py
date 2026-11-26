@@ -4,7 +4,8 @@ from pathlib import Path
 
 import pytest
 
-from herdmap.data.workset import goal_from_text, read_workset_goal
+from herdmap.core.models import Workset
+from herdmap.data.workset import goal_from_text, inbox_thread_from_text, read_workset
 
 
 @pytest.mark.parametrize(
@@ -66,17 +67,60 @@ def test_a_long_goal_is_cut_to_one_short_line() -> None:
 
 
 @pytest.mark.parametrize(
+    "text, expected",
+    [
+        ("Inbox thread: msg_01ABC\n", "msg_01ABC"),
+        (
+            'Inbox thread: msg_01ABC (thread name "checkout", project ~/dev/acme-shop)\n',
+            "msg_01ABC",
+        ),
+        ("# Stream\n\n- Inbox thread: msg_01ABC\n", "msg_01ABC"),
+        ("**Inbox thread:** msg_01ABC\n", "msg_01ABC"),
+        ("inbox thread: `msg_01ABC`\n", "msg_01ABC"),
+        ("Inbox thread: msg_01FIRST\nInbox thread: msg_01SECOND\n", "msg_01FIRST"),
+        ("Inbox thread: none yet\n", None),
+        ("See the Inbox thread: msg_01ABC for details\n", None),
+        ("## Goal\nShip the checkout flow.\n", None),
+        ("## Inbox thread: msg_01ABC\n", "msg_01ABC"),
+        ("1. Inbox thread: msg_01ABC\n", "msg_01ABC"),
+        ("  + Inbox thread: msg_01ABC\n", "msg_01ABC"),
+        ("Inbox thread: msg_01AB_CD-rest\n", "msg_01AB_CD"),
+    ],
+    ids=[
+        "plain",
+        "with-thread-name",
+        "list-item",
+        "bold-label",
+        "lowercase-backticks",
+        "first-line-wins",
+        "no-id",
+        "mid-sentence",
+        "absent",
+        "heading",
+        "numbered-item",
+        "indented-plus-item",
+        "underscore-in-id",
+    ],
+)
+def test_inbox_thread_from_text(text: str, expected: str | None) -> None:
+    assert inbox_thread_from_text(text) == expected
+
+
+@pytest.mark.parametrize(
     "content, expected",
     [
-        ("## Goal\nShip the checkout flow.\n", "Ship the checkout flow."),
-        ("## Notes\nnothing here\n", None),
+        (
+            "## Goal\nShip the checkout flow.\n\nInbox thread: msg_01ABC\n",
+            Workset(goal="Ship the checkout flow.", inbox_thread="msg_01ABC"),
+        ),
+        ("## Notes\nnothing here\n", Workset()),
         (None, None),
     ],
-    ids=["present", "no-goal-line", "absent"],
+    ids=["goal-and-thread", "neither", "absent"],
 )
-def test_read_workset_goal(tmp_path: Path, content: str | None, expected: str | None) -> None:
+def test_read_workset(tmp_path: Path, content: str | None, expected: Workset | None) -> None:
     workset = tmp_path / "workset.md"
     if content is not None:
         workset.write_text(content)
 
-    assert read_workset_goal(workset) == expected
+    assert read_workset(workset) == expected

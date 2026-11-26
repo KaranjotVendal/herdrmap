@@ -1,10 +1,19 @@
 from __future__ import annotations
 
+import logging
 from dataclasses import dataclass, field
 from pathlib import Path
 
 from herdmap.core.errors import HostError
-from herdmap.core.models import AgentStatus, Place, Terminal, TerminalState
+from herdmap.core.models import (
+    AgentStatus,
+    Attention,
+    Place,
+    Terminal,
+    TerminalDetails,
+    TerminalState,
+    ThreadLink,
+)
 
 
 def make_terminal(
@@ -35,13 +44,20 @@ def make_terminal(
 @dataclass
 class FakeTerminalHost:
     # An in-memory TerminalHost; raises `error` instead of listing when one is set.
+    # `details` by address; `described` records every list of addresses asked about.
     terminals: list[Terminal] = field(default_factory=list)
     error: HostError | None = None
+    details: dict[str, TerminalDetails] = field(default_factory=dict)
+    described: list[list[str]] = field(default_factory=list)
 
     def list_terminals(self) -> list[Terminal]:
         if self.error is not None:
             raise self.error
         return list(self.terminals)
+
+    def describe_terminals(self, addresses: list[str]) -> dict[str, TerminalDetails]:
+        self.described.append(list(addresses))
+        return {address: self.details[address] for address in addresses if address in self.details}
 
 
 @dataclass
@@ -53,3 +69,28 @@ class FakeBranchReader:
     def current_branch(self, folder: Path) -> str | None:
         self.calls.append(folder)
         return self.branches.get(folder)
+
+
+@dataclass
+class FakeAttentionSource:
+    # Attention by thread id; records every list of links asked about.
+    attention: dict[str, Attention] = field(default_factory=dict)
+    calls: list[list[ThreadLink]] = field(default_factory=list)
+
+    def thread_attention(self, links: list[ThreadLink]) -> dict[str, Attention]:
+        self.calls.append(list(links))
+        return {
+            link.thread_id: self.attention[link.thread_id]
+            for link in links
+            if link.thread_id in self.attention
+        }
+
+
+class RecordingHandler(logging.Handler):
+    # Keeps every record it is given, for tests that check what was logged.
+    def __init__(self) -> None:
+        super().__init__(level=logging.DEBUG)
+        self.records: list[logging.LogRecord] = []
+
+    def emit(self, record: logging.LogRecord) -> None:
+        self.records.append(record)

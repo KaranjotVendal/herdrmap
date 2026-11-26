@@ -1,17 +1,18 @@
 from __future__ import annotations
 
 import json
+import socket
 from pathlib import Path
 
 import pytest
 import typer
-from herdmap_fakes import FakeBranchReader, FakeTerminalHost, make_terminal
+from herdmap_fakes import FakeAttentionSource, FakeBranchReader, FakeTerminalHost, make_terminal
 from typer.testing import CliRunner, Result
 
 from herdmap.core.errors import HostError
 from herdmap.core.models import AgentStatus, Place, Terminal, TerminalState
 from herdmap.frontend.app import create_app
-from herdmap.utils.config import HOST_ENV
+from herdmap.utils.config import ATTENTION_ENV, HOST_ENV
 
 _SHOP = Path("/home/dev/acme-shop")
 _CHECKOUT = Path("/home/dev/acme-shop-checkout")
@@ -45,6 +46,8 @@ def _app(host: FakeTerminalHost) -> typer.Typer:
         hosts={"fake": lambda: host, "broken": lambda: FakeTerminalHost(error=HostError("down"))},
         default_host="fake",
         branch_reader=FakeBranchReader(branches=_BRANCHES),
+        attention_sources={"fake": FakeAttentionSource},
+        default_attention_source="fake",
     )
 
 
@@ -195,3 +198,46 @@ def test_the_host_can_come_from_the_environment() -> None:
     result = runner.invoke(_app(FakeTerminalHost()), ["map"], env={HOST_ENV: "broken"})
 
     assert result.exit_code == 3
+
+
+def test_page_once_prints_a_snapshot_page_with_the_graph() -> None:
+    result = _invoke("page", "--once")
+
+    assert result.exit_code == 0
+    assert result.stdout.startswith("<!doctype html>")
+    assert '"live": false' in result.stdout
+    assert '"title":"stream-checkout"' in result.stdout
+
+
+def test_page_once_on_a_host_failure_exits_3() -> None:
+    result = runner.invoke(_app(FakeTerminalHost()), ["--host", "broken", "page", "--once"])
+
+    assert result.exit_code == 3
+    assert result.stderr == "herdmap: down\n"
+
+
+@pytest.mark.parametrize(
+    "args, env",
+    [
+        (["page", "--once", "--attention", "nope"], {}),
+        (["page", "--once"], {ATTENTION_ENV: "nope"}),
+    ],
+    ids=["option", "environment"],
+)
+def test_an_unknown_attention_source_is_a_usage_error(args: list[str], env: dict[str, str]) -> None:
+    result = runner.invoke(_app(FakeTerminalHost()), ["--host", "fake", *args], env=env)
+
+    assert result.exit_code == 2
+    assert "unknown attention source 'nope'" in result.stderr
+
+
+def test_page_on_a_port_in_use_exits_6() -> None:
+    with socket.socket() as taken:
+        taken.bind(("127.0.0.1", 0))
+        taken.listen()
+        port = taken.getsockname()[1]
+
+        result = _invoke("page", "--port", str(port))
+
+    assert result.exit_code == 6
+    assert f"127.0.0.1:{port}" in result.stderr

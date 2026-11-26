@@ -17,3 +17,19 @@ GIT_BRANCH_READ_TIMEOUT_SECONDS = 3.0
 WORKSET_RELATIVE_PATH = "docs/streams/{stream}/workset.md"
 STREAM_NAME_PREFIX = "stream-"
 WORKSET_GOAL_MAX_LENGTH = 120
+
+# How long one host call describing a terminal (title, model) may take, and how many run at
+# once.
+HOST_DESCRIBE_TIMEOUT_SECONDS = 3.0
+HOST_DESCRIBE_WORKERS = 8
+
+# The environment variable that picks the attention source when --attention is not given.
+ATTENTION_ENV = "HERDMAP_ATTENTION"
+# How long one attention read (per project folder) may take.
+ATTENTION_READ_TIMEOUT_SECONDS = 10.0
+
+# `herdmap page` serves on this address only, so nothing off this machine can reach it.
+PAGE_BIND_ADDRESS = "127.0.0.1"
+PAGE_DEFAULT_PORT = 8765
+# How often the page re-fetches /graph.json.
+PAGE_REFRESH_SECONDS = 5

@@ -62,6 +62,43 @@ class Terminal(BaseModel, frozen=True):
     parent: str | None = None
 
 
+class TerminalDetails(BaseModel, frozen=True):
+    # What a host can tell about one terminal beyond its listing: the title its program set
+    # and the model it was started with. Either is None when the host does not know it.
+    title: str | None = None
+    model: str | None = None
+
+
+class Workset(BaseModel, frozen=True):
+    # What herdmap reads from a stream's workset file: its goal and its Inbox thread id.
+    goal: str | None = None
+    inbox_thread: str | None = None
+
+
+class FoundWorkset(BaseModel, frozen=True):
+    # A stream's goal and Inbox thread, each from the first folder whose workset has it, and
+    # the folder the thread came from (None without a thread).
+    goal: str | None = None
+    inbox_thread: str | None = None
+    inbox_folder: Path | None = None
+
+
+class ThreadLink(BaseModel, frozen=True):
+    # A session's linked Inbox thread and the project folder the thread belongs to.
+    thread_id: str
+    folder: Path
+
+
+class Attention(BaseModel, frozen=True):
+    # What a thread asks of the person: open questions and open action items.
+    open_questions: int
+    actions: int
+
+    @property
+    def needs_you(self) -> bool:
+        return self.open_questions > 0 or self.actions > 0
+
+
 class ProjectPlace(BaseModel, frozen=True):
     # Where one terminal sits in the project map: its live parent (None when it has none), its
     # role, and the root of its parent chain (an address) with that root's label.
@@ -89,6 +126,10 @@ class Session(BaseModel, frozen=True):
     depth: int
     branch: str | None
     goal: str | None
+    # The stream's Inbox thread id from its workset's "Inbox thread:" line, and the local
+    # folder whose workset named it (the thread's project); both None without a link.
+    inbox_thread: str | None = None
+    inbox_folder: str | None = None
 
 
 class Project(BaseModel, frozen=True):
@@ -125,3 +166,76 @@ class ShownSession(BaseModel, frozen=True):
 
 
 type ShowResult = ShownProject | ShownSession
+
+
+class CardKind(StrEnum):
+    # A HEAD has live agent children; any other session is a THREAD.
+    HEAD = "head"
+    THREAD = "thread"
+
+
+class CardStatusKind(StrEnum):
+    # One status per card, the first that applies in this order: NEEDS_YOU (its Inbox thread
+    # has open questions or actions), BUILDING (its agent is working), WAITING (a HEAD with at
+    # least one live agent child that is not done), then IDLE or DONE from the agent status.
+    # A HEAD whose children are all done is not waiting: it shows its own IDLE or DONE.
+    NEEDS_YOU = "needs_you"
+    BUILDING = "building"
+    WAITING = "waiting"
+    IDLE = "idle"
+    DONE = "done"
+
+
+class CardStatus(BaseModel, frozen=True):
+    # For WAITING, `done_children` of `live_children` live agent children are done; both are
+    # None for every other status.
+    kind: CardStatusKind
+    done_children: int | None = None
+    live_children: int | None = None
+
+
+class Card(BaseModel, frozen=True):
+    # One session on the page. `unblocks` counts the HEADs above it that are WAITING.
+    # `attention` is None when the session has no linked thread or its thread could not be
+    # read; `project` is None for a standalone session.
+    address: str
+    kind: CardKind
+    title: str
+    agent: str | None
+    model: str | None
+    status: CardStatus
+    unblocks: int
+    project: str | None
+    parent: str | None
+    depth: int
+    inbox_thread: str | None
+    attention: Attention | None
+
+
+class EdgeStyle(StrEnum):
+    # SOLID runs from a parent down to a THREAD child; DASHED runs from a HEAD child up to its
+    # parent (a head waiting on a head).
+    SOLID = "solid"
+    DASHED = "dashed"
+
+
+class Edge(BaseModel, frozen=True):
+    source: str
+    target: str
+    style: EdgeStyle
+
+
+class GraphProject(BaseModel, frozen=True):
+    # One project's cards in tree order (each card right after its parent) and its edges.
+    label: str
+    root: str
+    cards: list[Card]
+    edges: list[Edge]
+
+
+class SessionGraph(BaseModel, frozen=True):
+    # The page's data, served as /graph.json. Standalone sessions are a separate group that
+    # the page hides unless asked.
+    version: int = JSON_SCHEMA_VERSION
+    projects: list[GraphProject] = Field(default_factory=list)
+    standalone: list[Card] = Field(default_factory=list)

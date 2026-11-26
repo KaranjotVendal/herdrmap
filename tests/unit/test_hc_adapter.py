@@ -7,8 +7,15 @@ from pathlib import Path
 import pytest
 
 from herdmap.core.errors import HostError
-from herdmap.core.models import AgentStatus, Place, TerminalState
-from herdmap.data.hc import HcTerminalHost, place_from_where, terminals_from_listing
+from herdmap.core.models import AgentStatus, Place, TerminalDetails, TerminalState
+from herdmap.data.hc import (
+    HcTerminalHost,
+    details_from_entry,
+    model_from_argv,
+    place_from_where,
+    terminals_from_listing,
+    title_from,
+)
 
 
 def _listing(*entries: dict[str, object]) -> str:
@@ -157,3 +164,87 @@ def test_the_host_is_asked_for_finished_terminals_too(tmp_path: Path) -> None:
         ("t1", TerminalState.LIVE),
         ("t2", TerminalState.FINISHED),
     ]
+
+
+@pytest.mark.parametrize(
+    "argv, expected",
+    [
+        (["claude", "--model", "opus"], "opus"),
+        (["claude", "--model=sonnet", "--resume"], "sonnet"),
+        (["claude", "--resume"], None),
+        (["claude", "--model"], None),
+        (["claude", "--model="], None),
+        ("claude --model opus", None),
+        (None, None),
+    ],
+    ids=[
+        "separate-value",
+        "equals-value",
+        "no-model",
+        "dangling-option",
+        "empty-value",
+        "not-a-list",
+        "none",
+    ],
+)
+def test_the_model_comes_from_the_command_line(argv: object, expected: str | None) -> None:
+    assert model_from_argv(argv) == expected
+
+
+@pytest.mark.parametrize(
+    "raw_title, expected",
+    [
+        ("Checkout work", "Checkout work"),
+        ("\u2733 Checkout work", "Checkout work"),
+        ("\u2810 Checkout work", "Checkout work"),
+        ("(draft) checkout", "(draft) checkout"),
+        ("\u2733 ", None),
+        ("", None),
+        (None, None),
+    ],
+    ids=["plain", "status-mark", "spinner", "leading-bracket-kept", "only-a-mark", "empty", "none"],
+)
+def test_the_title_loses_leading_status_symbols(raw_title: object, expected: str | None) -> None:
+    assert title_from(raw_title) == expected
+
+
+@pytest.mark.parametrize(
+    "document, expected",
+    [
+        (
+            {"title": "Checkout work", "argv": ["claude", "--model", "opus"]},
+            TerminalDetails(title="Checkout work", model="opus"),
+        ),
+        (
+            {
+                "title": "Checkout work",
+                "argv": ["claude"],
+                "foreground": {"argv": ["claude", "--model=haiku"]},
+            },
+            TerminalDetails(title="Checkout work", model="haiku"),
+        ),
+        ({"argv": ["zsh"]}, TerminalDetails()),
+        (["not", "an", "object"], TerminalDetails()),
+    ],
+    ids=["launched-model", "foreground-model", "nothing", "not-an-object"],
+)
+def test_details_from_entry(document: object, expected: TerminalDetails) -> None:
+    assert details_from_entry(document) == expected
+
+
+def test_terminals_are_described_one_get_each_and_failures_left_out(tmp_path: Path) -> None:
+    stand_in = tmp_path / "hc"
+    stand_in.write_text(
+        "#!/bin/sh\n"
+        '[ "$1" = "get" ] && [ "$3" = "--json" ] || exit 9\n'
+        'case "$2" in\n'
+        '  t1) echo \'{"title": "Lead the shop", "argv": ["claude", "--model", "opus"]}\' ;;\n'
+        "  t2) echo 'not json' ;;\n"
+        "  *) exit 1 ;;\n"
+        "esac\n"
+    )
+    stand_in.chmod(stand_in.stat().st_mode | stat.S_IXUSR)
+
+    details = HcTerminalHost(binary=str(stand_in)).describe_terminals(["t1", "t2", "t3"])
+
+    assert details == {"t1": TerminalDetails(title="Lead the shop", model="opus")}

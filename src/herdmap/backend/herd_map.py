@@ -5,6 +5,7 @@ from pathlib import Path
 from herdmap.backend.project_map import is_live_agent_session, map_projects
 from herdmap.core.errors import AmbiguousSelectorError, SelectorNotFoundError
 from herdmap.core.models import (
+    FoundWorkset,
     HerdMap,
     Project,
     ProjectPlace,
@@ -16,7 +17,7 @@ from herdmap.core.models import (
     Terminal,
 )
 from herdmap.core.seams import BranchReader, TerminalHost
-from herdmap.data.workset import read_workset_goal
+from herdmap.data.workset import read_workset
 from herdmap.utils.config import STREAM_NAME_PREFIX, WORKSET_RELATIVE_PATH
 from herdmap.utils.logging import initialise_logger
 
@@ -38,9 +39,11 @@ class _CachedBranches:
         return self._branches[terminal.cwd]
 
 
-def stream_goal(stream: Terminal, root: Terminal) -> str | None:
-    # The stream's workset goal, looked for under its project root's folder and then its own
-    # (the same folder for a root). Folders on another machine are not read.
+def stream_workset(stream: Terminal, root: Terminal) -> FoundWorkset | None:
+    # The stream's goal and Inbox thread, looked for in the workset under its project root's
+    # folder and then its own (the same folder for a root). Each comes from the first folder
+    # whose workset has it, so the goal and the thread may come from different folders.
+    # Folders on another machine are not read.
     if stream.name is None:
         return None
     stream_folder_name = stream.name.removeprefix(STREAM_NAME_PREFIX)
@@ -52,11 +55,20 @@ def stream_goal(stream: Terminal, root: Terminal) -> str | None:
     for candidate in (root, stream):
         if candidate.machine is None and candidate.cwd not in folders:
             folders.append(candidate.cwd)
+    goal: str | None = None
+    inbox_thread: str | None = None
+    inbox_folder: Path | None = None
     for folder in folders:
-        goal = read_workset_goal(folder / relative_path)
-        if goal is not None:
-            return goal
-    return None
+        workset = read_workset(folder / relative_path)
+        if workset is None:
+            continue
+        if goal is None:
+            goal = workset.goal
+        if inbox_thread is None and workset.inbox_thread is not None:
+            inbox_thread, inbox_folder = workset.inbox_thread, folder
+    if goal is None and inbox_thread is None:
+        return None
+    return FoundWorkset(goal=goal, inbox_thread=inbox_thread, inbox_folder=inbox_folder)
 
 
 def _depth_of(address: str, places: dict[str, ProjectPlace]) -> int:
@@ -74,7 +86,7 @@ def _session(
     *,
     depth: int,
     branch: str | None,
-    goal: str | None,
+    found: FoundWorkset | None,
 ) -> Session:
     return Session(
         address=terminal.address,
@@ -89,7 +101,13 @@ def _session(
         parent=place.parent,
         depth=depth,
         branch=branch,
-        goal=goal,
+        goal=found.goal if found is not None else None,
+        inbox_thread=found.inbox_thread if found is not None else None,
+        inbox_folder=(
+            str(found.inbox_folder)
+            if found is not None and found.inbox_folder is not None
+            else None
+        ),
     )
 
 
@@ -118,15 +136,15 @@ def build_map(
         is_live_agent = is_live_agent_session(terminal)
         if not is_live_agent and not include_other:
             continue
-        goal = None
+        found = None
         if place.role is SessionRole.STREAM:
-            goal = stream_goal(terminal, by_address[place.project_root])
+            found = stream_workset(terminal, by_address[place.project_root])
         sessions[terminal.address] = _session(
             terminal,
             place,
             depth=_depth_of(terminal.address, places),
             branch=branches.branch_of(terminal),
-            goal=goal,
+            found=found,
         )
 
     children: dict[str, list[str]] = {}

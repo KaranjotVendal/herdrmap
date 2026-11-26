@@ -19,9 +19,9 @@ project, where it started as a prototype.
 | --- | --- |
 | `core` | `models`, `errors`, `seams` (domain vocabulary; no I/O, imports only `core`) |
 | `utils` | `config`, `logging` |
-| `data` | `hc`, `hosts`, `git`, `workset` |
-| `backend` | `project_map`, `herd_map` |
-| `frontend` | `app`, `render` |
+| `data` | `hc`, `hosts`, `git`, `workset`, `plannotator`, `attention` |
+| `backend` | `project_map`, `herd_map`, `graph` |
+| `frontend` | `app`, `render`, `page` |
 
 Enforcement: each layer folder has a `ruff.toml` that extends the root `pyproject.toml` and bans
 the layers above it through ruff's banned-api check (`TID251`), so `ruff check` fails on an
@@ -29,10 +29,12 @@ upward import. The per-layer configs are excluded from the wheel.
 
 The host seam:
 
-- `core.seams.TerminalHost` is a Protocol with one read-only method, `list_terminals()`. It
+- `core.seams.TerminalHost` is a Protocol with two read-only methods. `list_terminals()`
   returns host-neutral `core.models.Terminal` values: address, optional name, optional place
   (`space` and `tab` as separate fields), folder, machine (None when local), agent, status,
-  state and optional parent.
+  state and optional parent. `describe_terminals(addresses)` returns `TerminalDetails`
+  (optional title and model) for the terminals the host can describe, leaving out any it
+  cannot; the page uses it.
 - Adapters live in `data/`, one module per host. Everything host-specific stays there: running
   the host program, parsing its output, splitting its place label, resolving a bare parent on
   another machine, and the natural order terminals come back in (which decides where a parent
@@ -43,7 +45,20 @@ The host seam:
 - `data/hosts.HOSTS` is the one registry and the only place that names hosts. The CLI's global
   `--host` option (or `HERDMAP_HOST`) picks an entry; the default is `hc`.
 
-Outputs are typed: the backend returns `HerdMap`, `ShownProject` or `ShownSession` models and
+The attention seam (added with the page view):
+
+- `core.seams.AttentionSource` is a Protocol with one read-only method,
+  `thread_attention(links)`: given `ThreadLink`s (a thread id and the local folder whose
+  workset named it), it returns `Attention` (open questions, actions) by thread id. A thread
+  it cannot read is left out (unknown attention); it never raises.
+- The Plannotator adapter lives in `data/plannotator.py`; `data/attention.ATTENTION_SOURCES`
+  is its one registry (`--attention` or `HERDMAP_ATTENTION`; default `plannotator`, plus
+  `none`). Nothing outside `data/` names Plannotator.
+- Thread links come from the stream's workset ("Inbox thread: msg_..."); a later link command
+  can fill the same `Session.inbox_thread` field.
+
+Outputs are typed: the backend returns `HerdMap`, `ShownProject`, `ShownSession` or
+`SessionGraph` models and
 raises typed errors (`HostError`, `SelectorNotFoundError`, `AmbiguousSelectorError`). The
 frontend only renders them and maps errors to exit codes.
 
@@ -60,6 +75,6 @@ Lint rules follow pan's set (its decisions/0003-lint-rules.md), including the pr
 
 ## Consequences
 
-- Adding a host is one module in `data/` plus one registry entry.
+- Adding a host, or an attention source, is one module in `data/` plus one registry entry.
 - An upward import fails `ruff check` with a message pointing here.
 - Moving a module across layers is a change to this record or a new one.

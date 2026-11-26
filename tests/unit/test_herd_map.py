@@ -122,3 +122,97 @@ def test_terminals_that_are_not_live_agent_sessions_are_listed_only_on_request(
 
     assert [session.address for session in herd_map.standalone] == ["t1"]
     assert [session.address for session in herd_map.other] == expected_other
+
+
+@pytest.mark.parametrize(
+    "workset_under, stream_machine, expected_folder",
+    [
+        ("root", None, "acme-shop"),
+        ("own", None, "acme-shop-checkout"),
+        ("root", "build-box", "acme-shop"),
+        ("own", "build-box", None),
+    ],
+    ids=["root-folder", "own-folder", "remote-stream-local-root", "remote-own-folder-unread"],
+)
+def test_a_stream_thread_link_records_the_folder_whose_workset_named_it(
+    tmp_path: Path, workset_under: str, stream_machine: str | None, expected_folder: str | None
+) -> None:
+    root_folder = tmp_path / "acme-shop"
+    own_folder = tmp_path / "acme-shop-checkout"
+    workset = (root_folder if workset_under == "root" else own_folder) / "docs" / "streams"
+    (workset / "checkout").mkdir(parents=True)
+    (workset / "checkout" / "workset.md").write_text(
+        "Inbox thread: msg_01CHECKOUT (thread name x)\n"
+    )
+    stream_address = "t48" if stream_machine is None else f"{stream_machine}/t48"
+    terminals = [
+        make_terminal("t7", cwd=root_folder),
+        make_terminal(
+            stream_address,
+            name="stream-checkout",
+            cwd=own_folder,
+            machine=stream_machine,
+            parent="t7",
+        ),
+    ]
+
+    stream = build_map(terminals, FakeBranchReader(), include_other=False).projects[0].sessions[1]
+
+    expected = None if expected_folder is None else str(tmp_path / expected_folder)
+    assert stream.inbox_folder == expected
+    assert stream.inbox_thread == (None if expected_folder is None else "msg_01CHECKOUT")
+
+
+@pytest.mark.parametrize(
+    "root_text, own_text, expected_goal, expected_thread, expected_folder",
+    [
+        (
+            "## Goal\nShip the checkout flow.\n",
+            "Inbox thread: msg_01CHECKOUT\n",
+            "Ship the checkout flow.",
+            "msg_01CHECKOUT",
+            "acme-shop-checkout",
+        ),
+        (
+            "Inbox thread: msg_01CHECKOUT\n",
+            "## Goal\nShip the checkout flow.\n",
+            "Ship the checkout flow.",
+            "msg_01CHECKOUT",
+            "acme-shop",
+        ),
+        (
+            "## Goal\nShip the checkout flow.\nInbox thread: msg_01ROOT\n",
+            "## Goal\nSomething else.\nInbox thread: msg_01OWN\n",
+            "Ship the checkout flow.",
+            "msg_01ROOT",
+            "acme-shop",
+        ),
+    ],
+    ids=["goal-at-root-thread-in-own", "thread-at-root-goal-in-own", "root-wins-both"],
+)
+def test_goal_and_thread_each_come_from_the_first_workset_that_has_them(
+    tmp_path: Path,
+    root_text: str,
+    own_text: str,
+    expected_goal: str,
+    expected_thread: str,
+    expected_folder: str,
+) -> None:
+    root_folder = tmp_path / "acme-shop"
+    own_folder = tmp_path / "acme-shop-checkout"
+    for folder, text in ((root_folder, root_text), (own_folder, own_text)):
+        workset = folder / "docs" / "streams" / "checkout" / "workset.md"
+        workset.parent.mkdir(parents=True)
+        workset.write_text(text)
+    terminals = [
+        make_terminal("t7", cwd=root_folder),
+        make_terminal("t48", name="stream-checkout", cwd=own_folder, parent="t7"),
+    ]
+
+    stream = build_map(terminals, FakeBranchReader(), include_other=False).projects[0].sessions[1]
+
+    assert (stream.goal, stream.inbox_thread, stream.inbox_folder) == (
+        expected_goal,
+        expected_thread,
+        str(tmp_path / expected_folder),
+    )

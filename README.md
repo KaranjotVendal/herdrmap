@@ -5,8 +5,9 @@ plus the "stream" sessions it started; everything else is a standalone session. 
 session herdmap shows its address, name, agent, state, git branch and, for a stream, the goal
 from its workset file.
 
-It prints a plain-text tree for people and JSON for programs (other tools, orchestrators,
-agents). It only reads: it never starts, stops or messages a session.
+It prints a plain-text tree for people, JSON for programs (other tools, orchestrators,
+agents), and a local page that draws the session graph. It only reads: it never starts, stops
+or messages a session.
 
 ## Install
 
@@ -60,6 +61,87 @@ t48  stream-checkout  claude-code  working  checkout-flow  Ship the one-page che
   parent: t7
   folder: /home/dev/acme-shop-checkout
 ```
+
+### herdmap page [--port N] [--once] [--attention NAME]
+
+Serves the session graph on `http://127.0.0.1:N/` (default port 8765; `--port 0` picks a free
+one). The server listens on 127.0.0.1 only and answers only requests addressed to
+`127.0.0.1` or `localhost`. The page re-reads the graph every 5 seconds and redraws; Ctrl-C
+stops the server. `--once` prints the page as one self-contained HTML file to stdout and exits
+(it does not refresh), for tests or for attaching somewhere.
+
+The page draws one tree per project (projects only; a "standalone sessions" toggle in the
+header adds the standalone sessions). Each session is a card:
+
+- HEAD when it has live agent children, otherwise THREAD.
+- One status pill, the first that applies: **Needs you** (its linked Inbox thread has open
+  questions or action items), **Building** (its agent is working), **Waiting n/m** (a HEAD with
+  m live agent children, n of them done, n below m), then **Done** (its agent reported done)
+  or **Idle** (anything else). A HEAD whose children are all done is not waiting: it shows its
+  own Done or Idle.
+- A stream's goal and Inbox thread each come from the first workset that has it (under the
+  orchestrator's folder, then the stream's own), so they may come from different folders.
+- The title: the stream's workset goal, else the title the session's program set, else its
+  name, else its address.
+- Bottom left: agent and model (the model from `--model` on its command line, when present).
+  Bottom right: "unblocks N", the number of WAITING heads above it.
+- Lines: a solid line from a parent down to a THREAD child; a dashed arrow from a HEAD child up
+  to its parent (a head waiting on a head).
+- Needs-you cards have an orange border; building cards a blue one.
+
+A stream links to its Inbox thread through an `Inbox thread: msg_...` line in its workset
+(anything after the id, such as `(thread name ...)`, is ignored). Attention is read with
+`--attention` (or `HERDMAP_ATTENTION`): `plannotator` (default) runs
+`plannotator inbox call read_thread '{"asked_by": "anyone", "project_path": <folder>}'` once
+per project folder, where the folder is the one whose workset named the thread; `none` reads
+nothing. A failed, slow (10 seconds) or missing read leaves that attention unknown and logs a
+warning; the page still draws. Titles and models come from one `hc get <address> --json` per
+project session (several at once, 3 seconds each).
+
+`GET /graph.json` returns the graph (a host failure gives HTTP 503 with
+`{"version": 1, "error": "..."}`):
+
+```json
+{
+  "version": 1,
+  "projects": [
+    {
+      "label": "acme-shop",
+      "root": "t7",
+      "cards": [<card>, ...],
+      "edges": [
+        {"source": "t7", "target": "t48", "style": "solid"},
+        {"source": "t50", "target": "t7", "style": "dashed"}
+      ]
+    }
+  ],
+  "standalone": [<card>, ...]
+}
+```
+
+A card:
+
+```json
+{
+  "address": "t48",
+  "kind": "thread",
+  "title": "Ship the one-page checkout.",
+  "agent": "claude-code",
+  "model": "opus",
+  "status": {"kind": "waiting", "done_children": 1, "live_children": 2},
+  "unblocks": 1,
+  "project": "acme-shop",
+  "parent": "t7",
+  "depth": 1,
+  "inbox_thread": "msg_01EXAMPLE",
+  "attention": {"open_questions": 0, "actions": 1}
+}
+```
+
+`kind` is `head` or `thread`; `status.kind` is `needs_you`, `building`, `waiting`, `idle` or
+`done` (the child counts are null unless it is `waiting`); `attention` is null when the
+session has no linked thread or its thread could not be read; `project` is null for a
+standalone card. Cards are in tree order, each right after its parent.
 
 ### Global option: --host
 
@@ -131,7 +213,9 @@ A session:
   "parent": "t7",
   "depth": 1,
   "branch": "checkout-flow",
-  "goal": "Ship the one-page checkout."
+  "goal": "Ship the one-page checkout.",
+  "inbox_thread": "msg_01EXAMPLE",
+  "inbox_folder": "/home/dev/acme-shop"
 }
 ```
 
@@ -150,6 +234,8 @@ A session:
 | `depth` | 0 for an orchestrator or a session outside a project, 1 for its streams, and so on. |
 | `branch` | The checked-out git branch, or null. |
 | `goal` | A stream's workset goal, or null. |
+| `inbox_thread` | A stream's Inbox thread id from its workset, or null. |
+| `inbox_folder` | The folder whose workset named that thread (the thread's project), or null. |
 
 `herdmap show --json` prints either a project or a session:
 
@@ -170,6 +256,7 @@ For a session, `project` is the label of its project, or null when it is in none
 | 3 | The host could not be read: its program is missing, failed, timed out or printed unreadable output. |
 | 4 | `show`: nothing matches the selector. |
 | 5 | `show`: the selector is the label of more than one project or the exact name of more than one session (the candidates are listed on stderr). |
+| 6 | `page`: the port cannot be used (taken, or not allowed). |
 
 Errors go to stderr as one line; stdout stays empty.
 
@@ -177,20 +264,27 @@ Errors go to stderr as one line; stdout stays empty.
 
 herdmap reads terminals through one small seam, `TerminalHost` (in `src/herdmap/core/seams.py`).
 
-- `hc` (herdr-core): the only host today. herdmap runs `hc ls --all --json` and nothing else
-  (`--all` so finished terminals are listed too).
+- `hc` (herdr-core): the only host today. herdmap runs `hc ls --all --json` (`--all` so
+  finished terminals are listed too) and, for the page, `hc get <address> --json`; nothing
+  else.
 - Rex: planned, behind the same seam. It will be one more adapter; nothing else changes.
 
 ### Adding a host
 
 1. Write `src/herdmap/data/<host>.py` with a class whose `list_terminals()` returns
-   `core.models.Terminal` values in the host's natural order. The adapter owns everything
+   `core.models.Terminal` values in the host's natural order, and whose
+   `describe_terminals(addresses)` returns a title and model per terminal it can describe
+   (an empty dict is fine). The adapter owns everything
    host-specific: parsing its output, splitting its place label into `space` and `tab`,
    setting `machine`, and resolving each `parent` to a full address (or filling it from a
    links file when the host has no parent links). Raise `HostError` when the host cannot be
    read.
 2. Add one entry to `HOSTS` in `src/herdmap/data/hosts.py`.
 3. Add adapter tests under `tests/unit/` that feed it made-up output.
+
+An attention source (what a linked thread asks of the person) works the same way: implement
+`core.seams.AttentionSource` in a `data/` module and add one entry to `ATTENTION_SOURCES` in
+`src/herdmap/data/attention.py`.
 
 ## Logging
 

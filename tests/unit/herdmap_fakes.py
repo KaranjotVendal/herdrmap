@@ -4,7 +4,7 @@ import logging
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from herdmap.core.errors import HostError
+from herdmap.core.errors import HostError, HostWriteError
 from herdmap.core.models import (
     AgentStatus,
     Attention,
@@ -27,6 +27,8 @@ def make_terminal(
     agent: str | None = "claude-code",
     status: AgentStatus = AgentStatus.IDLE,
     parent: str | None = None,
+    linked_parent: str | None = None,
+    inbox_thread: str | None = None,
 ) -> Terminal:
     return Terminal(
         address=address,
@@ -38,6 +40,8 @@ def make_terminal(
         agent=agent,
         status=status,
         parent=parent,
+        linked_parent=linked_parent,
+        inbox_thread=inbox_thread,
     )
 
 
@@ -49,6 +53,10 @@ class FakeTerminalHost:
     error: HostError | None = None
     details: dict[str, TerminalDetails] = field(default_factory=dict)
     described: list[list[str]] = field(default_factory=list)
+    # Every write asked of it, in order; `write_error` makes writes fail instead.
+    writes: list[tuple[object, ...]] = field(default_factory=list)
+    write_error: HostWriteError | None = None
+    started_address: str = "t99"
 
     def list_terminals(self) -> list[Terminal]:
         if self.error is not None:
@@ -58,6 +66,21 @@ class FakeTerminalHost:
     def describe_terminals(self, addresses: list[str]) -> dict[str, TerminalDetails]:
         self.described.append(list(addresses))
         return {address: self.details[address] for address in addresses if address in self.details}
+
+    def set_links(self, address: str, parent: str | None, thread: str | None) -> None:
+        self._write(("set_links", address, parent, thread))
+
+    def clear_links(self, address: str) -> None:
+        self._write(("clear_links", address))
+
+    def start(self, name: str, parent: str, cwd: Path, argv: list[str], thread: str | None) -> str:
+        self._write(("start", name, parent, cwd, tuple(argv), thread))
+        return self.started_address
+
+    def _write(self, write: tuple[object, ...]) -> None:
+        if self.write_error is not None:
+            raise self.write_error
+        self.writes.append(write)
 
 
 @dataclass

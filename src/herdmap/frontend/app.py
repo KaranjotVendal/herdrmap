@@ -16,6 +16,7 @@ from herdmap.data.git import GitBranchReader
 from herdmap.data.hosts import DEFAULT_HOST, HOSTS
 from herdmap.data.plugins import load_plugins
 from herdmap.data.settings import read_settings
+from herdmap.frontend.link_commands import add_link_commands
 from herdmap.frontend.page import create_page_server, page_html, serve_until_interrupted
 from herdmap.frontend.render import map_text, show_text
 from herdmap.utils.config import ATTENTION_ENV, HOST_ENV, PAGE_BIND_ADDRESS, PAGE_DEFAULT_PORT
@@ -26,7 +27,7 @@ logger = initialise_logger(__name__)
 _JSON_HELP = "Print JSON (schema in README)."
 
 
-_BUILT_IN_COMMANDS = frozenset({"map", "show", "page"})
+_BUILT_IN_COMMANDS = frozenset({"map", "show", "page", "link", "unlink", "start"})
 
 
 def _fail(message: str, exit_code: ExitCode) -> NoReturn:
@@ -173,6 +174,7 @@ def create_app(
     _add_page_command(
         app, branch_reader, attention_sources, default_attention_source, loaded_plugins
     )
+    add_link_commands(app, branch_reader, _host)
     _add_plugin_commands(app, loaded_plugins)
     return app
 

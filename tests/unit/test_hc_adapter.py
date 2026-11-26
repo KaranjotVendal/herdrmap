@@ -75,6 +75,8 @@ def test_an_entry_maps_to_a_host_neutral_terminal() -> None:
         "status": AgentStatus.WORKING,
         "state": TerminalState.LIVE,
         "parent": None,
+        "linked_parent": None,
+        "inbox_thread": None,
     }
 
 

@@ -20,20 +20,35 @@ def is_live_agent_session(terminal: Terminal) -> bool:
     )
 
 
+def effective_parent(terminal: Terminal, live_agents: set[str]) -> str | None:
+    # A herdmap link wins over the host's own parent while the linked orchestrator is a live
+    # agent session; a stale link (gone, finished, not an agent) falls back to the host's.
+    linked = terminal.linked_parent
+    if linked is None:
+        return terminal.parent
+    if linked in live_agents:
+        return linked
+    logger.debug(
+        f"stale link ignored terminal={terminal.address} linked_parent={linked} "
+        f"host_parent={terminal.parent}"
+    )
+    return terminal.parent
+
+
 def _live_parents(terminals: list[Terminal]) -> dict[str, str]:
     # Each mapped terminal's parent, when that parent is itself mapped. Only live agent
     # sessions are mapped. A parent that is gone (or finished, or not an agent session) counts
     # as no parent: the stream stands alone as the root of its own project rather than being
     # grouped under a session that no longer coordinates it.
     mapped = {terminal.address for terminal in terminals if is_live_agent_session(terminal)}
-    return {
-        terminal.address: terminal.parent
-        for terminal in terminals
-        if terminal.address in mapped
-        and terminal.parent is not None
-        and terminal.parent != terminal.address
-        and terminal.parent in mapped
-    }
+    parents: dict[str, str] = {}
+    for terminal in terminals:
+        if terminal.address not in mapped:
+            continue
+        parent = effective_parent(terminal, mapped)
+        if parent is not None and parent != terminal.address and parent in mapped:
+            parents[terminal.address] = parent
+    return parents
 
 
 def _without_cycles(parents: dict[str, str], host_order: dict[str, int]) -> dict[str, str]:

@@ -46,6 +46,15 @@ The host seam:
 - Parent links come through the adapter: it fills `Terminal.parent`. A host without parent
   links (Rex) will fill the same field from a links file herdmap keeps, so the map builder does
   not change.
+- The seam also has three writes, used only by `herdmap link`, `unlink` and `start`:
+  `set_links(address, parent, thread)`, `clear_links(address)` and
+  `start(name, parent, cwd, argv, thread) -> address`. The hc adapter keeps links in hc labels
+  (`herdmap.parent`, `herdmap.inbox-thread`, marker `herdmap.linked=1`) and reports the
+  linked parent exactly as stored as `Terminal.linked_parent` beside hc's own
+  `Terminal.parent`, and the thread as `Terminal.inbox_thread`. The backend
+  (`project_map.effective_parent`) lets the link win (the person's decision) while it names a
+  live agent session, and falls back to the host's parent for a stale link. A Rex adapter implements the same three methods with its
+  own links file keyed by block id; nothing above `data/` changes.
 - `data/hosts.HOSTS` is the one registry and the only place that names hosts. The CLI's global
   `--host` option (or `HERDMAP_HOST`) picks an entry; the default is `hc`.
 

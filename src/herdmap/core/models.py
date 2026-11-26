@@ -60,6 +60,11 @@ class Terminal(BaseModel, frozen=True):
     status: AgentStatus
     state: TerminalState
     parent: str | None = None
+    # What a herdmap link records for it (`herdmap link`, `start`): its orchestrator's full
+    # address, exactly as stored, and its Inbox thread. The linked parent wins over `parent`
+    # while it names a live agent session (backend.project_map.effective_parent).
+    linked_parent: str | None = None
+    inbox_thread: str | None = None
 
 
 class TerminalDetails(BaseModel, frozen=True):
@@ -169,6 +174,23 @@ class ShownSession(BaseModel, frozen=True):
 
 
 type ShowResult = ShownProject | ShownSession
+
+
+class LinkResult(BaseModel, frozen=True):
+    # What `herdmap link` set (or `unlink` cleared: both None).
+    version: int = JSON_SCHEMA_VERSION
+    address: str
+    parent: str | None
+    inbox_thread: str | None
+
+
+class StartResult(BaseModel, frozen=True):
+    # The terminal `herdmap start` started.
+    version: int = JSON_SCHEMA_VERSION
+    address: str
+    name: str
+    parent: str
+    cwd: str
 
 
 class BadgeTone(StrEnum):

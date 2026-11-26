@@ -8,6 +8,15 @@ All notable changes to this project are recorded here. The format follows
 
 ### Added
 
+- `herdmap link <session> --to <orchestrator> [--thread msg_...]`, `herdmap unlink <session>`
+  and `herdmap start <name> --under <orchestrator> [--cwd DIR] [--thread msg_...] -- <command>`.
+  Links are hc labels (`herdmap.parent`, `herdmap.inbox-thread`, marker `herdmap.linked=1`)
+  and win over hc's own parent while the linked orchestrator is a live agent session (a stale
+  link falls back); a linked thread comes before the workset line. Re-linking without
+  `--thread` keeps the stored thread; unlink refuses when hc's parent would close a cycle. Exit codes:
+  12 host write failed, 13 refused (cycle, or not a live agent session).
+- `TerminalHost` gains `set_links`, `clear_links` and `start` (hc: `hc label`, `hc run --bg`).
+
 - `herdmap map [--json] [--all]`: projects (an orchestrator and its streams), standalone agent
   sessions, and with `--all` the other terminals; JSON at version 1.
 - `herdmap show <selector> [--json]`: one project by label, or one session by address or exact

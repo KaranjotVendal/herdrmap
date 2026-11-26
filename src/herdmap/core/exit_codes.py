@@ -1,0 +1,23 @@
+from __future__ import annotations
+
+from enum import IntEnum
+
+
+class ExitCode(IntEnum):
+    # Documented in README.md. The codes avoid 1 (an unexpected Python error) and 2 (Typer's
+    # usage errors, such as a bad option or an unknown --host). Plugins use the same codes.
+    OK = 0
+    HOST_FAILED = 3
+    NOT_FOUND = 4
+    AMBIGUOUS = 5
+    PORT_UNAVAILABLE = 6
+    # `herdmap worktree rm`: uncommitted files or unmerged commits, and no --force.
+    UNSAFE_WITHOUT_FORCE = 7
+    # `herdmap worktree rm`: a live session is inside it, or it is the main worktree.
+    ALWAYS_REFUSED = 8
+    # `herdmap worktree rm`: the person answered no at the prompt; nothing was removed.
+    DECLINED = 9
+    # `herdmap worktree rm`: git could not remove the worktree.
+    GIT_FAILED = 10
+    # `herdmap worktree rm`: its folder is already gone; `git worktree prune` tidies git's record.
+    ALREADY_GONE = 11

@@ -15,6 +15,11 @@ dependencies = [
 [project.scripts]
 herdmap = "herdmap.frontend.app:app"
 
+# Plugins are found through this group; the worktree plugin ships here but loads like any
+# other (see decisions/0002-plugins.md).
+[project.entry-points."herdmap.plugins"]
+worktree = "herdmap.plugins.worktrees.plugin:create_plugin"
+
 [build-system]
 requires = ["uv_build>=0.11,<0.12"]
 build-backend = "uv_build"

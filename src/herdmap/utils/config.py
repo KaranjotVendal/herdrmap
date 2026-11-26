@@ -33,3 +33,9 @@ PAGE_BIND_ADDRESS = "127.0.0.1"
 PAGE_DEFAULT_PORT = 8765
 # How often the page re-fetches /graph.json.
 PAGE_REFRESH_SECONDS = 5
+
+# The user's config file (JSON); HERDMAP_CONFIG points elsewhere.
+CONFIG_ENV = "HERDMAP_CONFIG"
+DEFAULT_CONFIG_RELATIVE_PATH = ".config/herdmap/config.json"
+# Plugins are found through this entry point group.
+PLUGIN_ENTRY_POINT_GROUP = "herdmap.plugins"

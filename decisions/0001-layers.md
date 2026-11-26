@@ -23,6 +23,10 @@ project, where it started as a prototype.
 | `backend` | `project_map`, `herd_map`, `graph` |
 | `frontend` | `app`, `render`, `page` |
 
+Plugins (`src/herdmap/plugins/`) sit beside the layers, not in them: they may import `core`,
+`utils` and `data`, and no layer imports them (decisions/0002-plugins.md). `data` also holds
+`settings` (the config file) and `plugins` (the entry point loader).
+
 Enforcement: each layer folder has a `ruff.toml` that extends the root `pyproject.toml` and bans
 the layers above it through ruff's banned-api check (`TID251`), so `ruff check` fails on an
 upward import. The per-layer configs are excluded from the wheel.

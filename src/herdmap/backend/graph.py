@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from herdmap.backend.herd_map import read_map
+from herdmap.backend.herd_map import read_map_with_contributions
 from herdmap.core.models import (
     AgentStatus,
     Attention,
@@ -14,13 +14,14 @@ from herdmap.core.models import (
     EdgeStyle,
     GraphProject,
     HerdMap,
+    PluginContribution,
     Project,
     Session,
     SessionGraph,
     TerminalDetails,
     ThreadLink,
 )
-from herdmap.core.seams import AttentionSource, BranchReader, TerminalHost
+from herdmap.core.seams import AttentionSource, BranchReader, Plugin, TerminalHost
 from herdmap.utils.logging import initialise_logger
 
 logger = initialise_logger(__name__)
@@ -150,6 +151,30 @@ def build_graph(
     return SessionGraph(projects=projects, standalone=standalone)
 
 
+def _with_badges(card: Card, contributions: dict[str, PluginContribution]) -> Card:
+    badges = [
+        badge
+        for contribution in contributions.values()
+        for badge in contribution.badges.get(card.address, [])
+    ]
+    return card.model_copy(update={"badges": badges}) if badges else card
+
+
+def with_badges(graph: SessionGraph, contributions: dict[str, PluginContribution]) -> SessionGraph:
+    # The graph with each card carrying the badges plugins gave its session, in plugin order.
+    return graph.model_copy(
+        update={
+            "projects": [
+                project.model_copy(
+                    update={"cards": [_with_badges(card, contributions) for card in project.cards]}
+                )
+                for project in graph.projects
+            ],
+            "standalone": [_with_badges(card, contributions) for card in graph.standalone],
+        }
+    )
+
+
 def thread_links(herd_map: HerdMap) -> list[ThreadLink]:
     # Each linked project session's thread, with the local folder whose workset named it.
     return [
@@ -164,16 +189,19 @@ def read_graph(
     host: TerminalHost,
     branch_reader: BranchReader,
     attention_source: AttentionSource,
+    plugins: list[Plugin] | None = None,
 ) -> SessionGraph:
     # The graph of every live agent session the host lists. Titles and models are asked for
     # project sessions only. Raises HostError when the host cannot list its terminals.
-    herd_map = read_map(host, branch_reader, include_other=False)
+    herd_map, contributions = read_map_with_contributions(
+        host, branch_reader, include_other=False, plugins=plugins or []
+    )
     project_addresses = [
         session.address for project in herd_map.projects for session in project.sessions
     ]
     details = host.describe_terminals(project_addresses)
     attention = attention_source.thread_attention(thread_links(herd_map))
-    graph = build_graph(herd_map, details, attention)
+    graph = with_badges(build_graph(herd_map, details, attention), contributions)
     logger.debug(
         f"graph built projects={len(graph.projects)} described={len(details)} "
         f"threads_read={len(attention)}"

@@ -6,7 +6,8 @@ session herdmap shows its address, name, agent, state, git branch and, for a str
 from its workset file.
 
 It prints a plain-text tree for people, JSON for programs (other tools, orchestrators,
-agents), and a local page that draws the session graph. It only reads: it never starts, stops
+agents), and a local page that draws the session graph. Plugins add to all three; the first,
+`worktree`, links sessions to their git worktrees and removes worktrees safely. It only reads: it never starts, stops
 or messages a session.
 
 ## Install
@@ -134,12 +135,13 @@ A card:
   "parent": "t7",
   "depth": 1,
   "inbox_thread": "msg_01EXAMPLE",
-  "attention": {"open_questions": 0, "actions": 1}
+  "attention": {"open_questions": 0, "actions": 1},
+  "badges": [{"label": "checkout-flow \u00b7 2 uncommitted", "tone": "warn"}]
 }
 ```
 
 `kind` is `head` or `thread`; `status.kind` is `needs_you`, `building`, `waiting`, `idle` or
-`done` (the child counts are null unless it is `waiting`); `attention` is null when the
+`done` (the child counts are null unless it is `waiting`); `badges` are the plugins' short labels (`tone` is `neutral`, `good` or `warn`). `attention` is null when the
 session has no linked thread or its thread could not be read; `project` is null for a
 standalone card. Cards are in tree order, each right after its parent.
 
@@ -215,7 +217,11 @@ A session:
   "branch": "checkout-flow",
   "goal": "Ship the one-page checkout.",
   "inbox_thread": "msg_01EXAMPLE",
-  "inbox_folder": "/home/dev/acme-shop"
+  "inbox_folder": "/home/dev/acme-shop",
+  "extras": {
+    "worktree": {"path": "/home/dev/acme-shop-checkout", "repo": "acme-shop", "branch": "checkout-flow",
+                 "is_main": false, "uncommitted": 2, "ahead": 3, "merged": false}
+  }
 }
 ```
 
@@ -236,6 +242,7 @@ A session:
 | `goal` | A stream's workset goal, or null. |
 | `inbox_thread` | A stream's Inbox thread id from its workset, or null. |
 | `inbox_folder` | The folder whose workset named that thread (the thread's project), or null. |
+| `extras` | What plugins add, keyed by plugin name (`{}` without plugins). Additive: a plugin's keys may grow without a version change. |
 
 `herdmap show --json` prints either a project or a session:
 
@@ -254,9 +261,14 @@ For a session, `project` is the label of its project, or null when it is in none
 | 1 | Not herdmap's: an unexpected Python error (a bug; please report it). |
 | 2 | Not herdmap's: a usage error from Typer, such as an unknown option or `--host`. |
 | 3 | The host could not be read: its program is missing, failed, timed out or printed unreadable output. |
-| 4 | `show`: nothing matches the selector. |
+| 4 | `show`: nothing matches the selector. `worktree rm`: the path is not a git worktree. |
 | 5 | `show`: the selector is the label of more than one project or the exact name of more than one session (the candidates are listed on stderr). |
 | 6 | `page`: the port cannot be used (taken, or not allowed). |
+| 7 | `worktree rm`: uncommitted files or unmerged commits, and no `--force`. |
+| 8 | `worktree rm`: always refused, even with `--force`: a live session is inside the worktree, or it is the main worktree. |
+| 9 | `worktree rm`: you answered no at the prompt; nothing was removed. |
+| 10 | `worktree rm`: git could not remove the worktree. |
+| 11 | `worktree rm`: the worktree's folder is already gone from disk; run `git worktree prune` in its repository to tidy git's record (herdmap does not run it). |
 
 Errors go to stderr as one line; stdout stays empty.
 
@@ -285,6 +297,123 @@ herdmap reads terminals through one small seam, `TerminalHost` (in `src/herdmap/
 An attention source (what a linked thread asks of the person) works the same way: implement
 `core.seams.AttentionSource` in a `data/` module and add one entry to `ATTENTION_SOURCES` in
 `src/herdmap/data/attention.py`.
+
+## Plugins
+
+A plugin adds to herdmap without changing it: fields on each session (`extras` in the map
+and show JSON, keyed by the plugin's name), short badges on page cards, and its own commands
+(`herdmap <plugin name> ...`). A plugin that fails to load or fails while running is skipped
+with a warning; map, show and page still work.
+
+### Configuration
+
+An optional JSON file at `~/.config/herdmap/config.json` (`HERDMAP_CONFIG` points
+elsewhere):
+
+```json
+{
+  "plugins": ["worktree"],
+  "worktree_roots": ["~/code", "~/work"]
+}
+```
+
+`plugins` lists the enabled plugins; leave it out to enable every installed one, or use `[]`
+for none. `worktree_roots` are folders the worktree plugin also scans. herdmap never writes
+this file.
+
+### Writing a plugin
+
+1. Write a class with a `name` property, `contribute(terminals)` and `command_group()` (see
+   `Plugin` in `src/herdmap/core/seams.py`). `contribute` gets every terminal the host lists
+   and returns a `PluginContribution`: `extras` (JSON-ready values by session address) and
+   `badges` (a list of `Badge(label, tone)` by session address). `command_group` returns a
+   Typer app or None; its commands find the chosen host through
+   `context.find_object(CommandContext).open_host()`.
+2. Expose a factory that takes the user's `Settings` and returns the plugin, and declare it in
+   your package's `pyproject.toml`:
+
+   ```toml
+   [project.entry-points."herdmap.plugins"]
+   acme-tags = "acme_tags.plugin:create_plugin"
+   ```
+3. Install your package next to herdmap (for example `uv tool install --editable . --with
+   <your package>`). A plugin may use herdmap's `core`, `utils` and `data` modules.
+
+## Worktrees
+
+The `worktree` plugin ships with herdmap and loads like any other plugin. It shows which
+session works in which git worktree, and removes worktrees that are safe to remove.
+
+It looks at the repositories that hold a live session's folder, plus each repository in a
+configured root (the root itself and the folders directly under it), each repository once.
+A session owns the deepest worktree that holds its folder; an owner is live while its
+terminal runs, and gone when it has finished or no terminal is there.
+
+### herdmap worktree ls [--orphans] [--size] [--check-prs] [--json]
+
+```
+REPO       BRANCH         OWNER     DIRTY  AHEAD  MERGED  SIZE   PATH
+acme-shop  main           t7 live   0      0      yes     -      /home/dev/acme-shop  (main)
+acme-shop  checkout-flow  t48 live  2      3      no      -      /home/dev/acme-shop-checkout
+acme-shop  old-search     -         0      0      yes     -      /home/dev/acme-shop-search  (orphan)
+```
+
+- DIRTY counts uncommitted entries as `git status` shows them (untracked files count, an
+  untracked folder counts once, ignored files do not); `worktree rm` lists every file.
+- A count git could not read (a failure or a timeout) shows as `?` (null in JSON): it is
+  unknown, never zero, and such a worktree is never an orphan.
+- AHEAD counts commits that are not on the default branch: origin/HEAD's branch, else
+  `main`, else `master`.
+- MERGED means the branch tip (read as `refs/heads/<branch>`, so a same-named tag never
+  stands in for it) is on the default branch. With `--check-prs`, a merged GitHub pull request
+  for the branch also counts (`yes (PR)`), so squash merges are found, but only when the pull
+  request's head commit is the tip or comes after it: a branch name re-used for new work stays
+  unmerged. This asks `gh pr list --head <branch> --state merged --json number,headRefOid`
+  (read only).
+- `--size` measures each worktree with `du -sk` and keeps the result for an hour in
+  `~/.herdmap/cache/sizes.json`.
+- An **orphan** is not the main worktree, is not on the default branch, has no live owner, is
+  merged, and has no uncommitted files (all of it known, nothing `?`). `--orphans` lists only
+  those.
+- `--json` prints `{"version": 1, "worktrees": [...]}`, one object per worktree with `repo`,
+  `path`, `branch` (null when detached), `head`, `is_main`, `missing`, `uncommitted`,
+  `default_branch`, `ahead`, `merged`, `merged_by` (`git`, `pull_request` or null),
+  `owner` and `owners` (`{address, name, live}`), `orphan` and `size_kib`. Counts are null
+  when they could not be read.
+
+Every git call here only reads, and `git status` runs with `--no-optional-locks` so a session
+working in the repository is never blocked.
+
+### herdmap worktree rm <path> [--force] [--yes]
+
+1. Prints exactly what would be lost: the uncommitted files, each commit not on the default
+   branch, the branch, and whether the branch will be deleted too.
+2. Refuses (exit 8), even with `--force`, when a live session's folder is inside the worktree
+   (it names the session), and for a repository's main worktree.
+3. Refuses (exit 7) when there are uncommitted files or unmerged commits, unless `--force`.
+4. Asks y/N (also with `--force`); `--yes` skips the question for scripts.
+5. Removes it with `git worktree remove` (`--force` only when you gave it); never by deleting
+   the folder.
+6. Deletes the local branch only when it is merged, with `git branch -d` (never `-D`); never
+   the default branch or a branch checked out in another worktree. Otherwise it keeps the
+   branch and says why.
+
+Anything git could not read (uncommitted files, commits not on the default branch) is shown as
+unknown and makes the removal unsafe: refused without `--force` (exit 7). A worktree whose
+folder is already gone (`(missing)` in `ls`) is not removed: herdmap says so and suggests
+`git worktree prune` in its repository (exit 11).
+
+When the host cannot be read, removal is refused (exit 3): herdmap cannot check for live
+sessions.
+
+On page cards, a session in a worktree gets a badge with its branch and "N uncommitted"
+(amber) or "clean".
+
+Cost: with the plugin on, `map`, `show` and `page` also run a few git reads per repository
+holding a session and a `git status` per worktree holding one (in parallel). The page asks
+every 5 seconds, so the plugin reuses what it read for 10 seconds while the set of worktrees
+holding sessions stays the same; a badge may lag by that much. Disable the plugin in the
+config (`"plugins": []`) to drop the cost.
 
 ## Logging
 

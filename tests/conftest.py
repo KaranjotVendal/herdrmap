@@ -4,15 +4,15 @@ from pathlib import Path
 
 import pytest
 
-from herdmap.utils import logging as herdmap_logging
-from herdmap.utils.config import ATTENTION_ENV, CONFIG_ENV, HOST_ENV
+from herdrmap.utils import logging as herdrmap_logging
+from herdrmap.utils.config import ATTENTION_ENV, CONFIG_ENV, HOST_ENV
 
 
 @pytest.fixture(autouse=True)
 def _isolated_environment(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    # Log records go to a throwaway file instead of ~/.herdmap/logs, and no test picks up a
+    # Log records go to a throwaway file instead of ~/.herdrmap/logs, and no test picks up a
     # host or attention source chosen in the developer's own shell.
-    monkeypatch.setattr(herdmap_logging, "LOG_FILE", tmp_path / "logs" / "herdmap.log")
+    monkeypatch.setattr(herdrmap_logging, "LOG_FILE", tmp_path / "logs" / "herdrmap.log")
     monkeypatch.delenv(HOST_ENV, raising=False)
     monkeypatch.delenv(ATTENTION_ENV, raising=False)
     # No test reads the developer's config file or git config.

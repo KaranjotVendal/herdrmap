@@ -6,7 +6,7 @@ from pathlib import Path
 import pytest
 
 # ruff's PLC2701 does not flag a private import inside the same top-level package, so this
-# test enforces private-by-default within `herdmap` (decisions/0001-layers.md): a name with a
+# test enforces private-by-default within `herdrmap` (decisions/0001-layers.md): a name with a
 # leading underscore is used only by the module that defines it.
 _SOURCE_ROOT = Path(__file__).resolve().parents[2] / "src"
 
@@ -110,7 +110,7 @@ def _module_uses(source_root: Path, path: Path, package: str) -> list[tuple[int,
     return uses
 
 
-def private_name_uses(source_root: Path, package: str = "herdmap") -> list[str]:
+def private_name_uses(source_root: Path, package: str = "herdrmap") -> list[str]:
     """Every use of another `package` module's private name, as `file:line: description`."""
     return [
         f"{path.relative_to(source_root)}:{line}: {description}"
@@ -119,21 +119,21 @@ def private_name_uses(source_root: Path, package: str = "herdmap") -> list[str]:
     ]
 
 
-def test_no_herdmap_module_uses_another_modules_private_names() -> None:
+def test_no_herdrmap_module_uses_another_modules_private_names() -> None:
     assert private_name_uses(_SOURCE_ROOT) == []
 
 
 @pytest.mark.parametrize(
     "source, caught",
     [
-        ("from herdmap.a import _hidden\n", True),
+        ("from herdrmap.a import _hidden\n", True),
         ("from .a import _hidden\n", True),
-        ("import herdmap._internal\n", True),
-        ("from herdmap import a\n\na._hidden()\n", True),
-        ("import herdmap.a as a_module\n\na_module._hidden()\n", True),
-        ("from herdmap.plugins.worktrees.git import _run\n", True),
-        ("from herdmap.a import shown\n", False),
-        ("from herdmap.a import __version__\n", False),
+        ("import herdrmap._internal\n", True),
+        ("from herdrmap import a\n\na._hidden()\n", True),
+        ("import herdrmap.a as a_module\n\na_module._hidden()\n", True),
+        ("from herdrmap.plugins.worktrees.git import _run\n", True),
+        ("from herdrmap.a import shown\n", False),
+        ("from herdrmap.a import __version__\n", False),
         ("from os import _exit\n", False),
     ],
     ids=[
@@ -145,13 +145,13 @@ def test_no_herdmap_module_uses_another_modules_private_names() -> None:
         "plugin-module",
         "public-name",
         "dunder-name",
-        "outside-herdmap",
+        "outside-herdrmap",
     ],
 )
 def test_private_name_uses_catches_another_modules_private_names(
     tmp_path: Path, source: str, caught: bool
 ) -> None:
-    package = tmp_path / "herdmap"
+    package = tmp_path / "herdrmap"
     package.mkdir()
     (package / "__init__.py").write_text("")
     (package / "a.py").write_text("shown = 1\n_hidden = 2\n_hidden_alone = _hidden\n")
@@ -159,6 +159,6 @@ def test_private_name_uses_catches_another_modules_private_names(
 
     offenders = private_name_uses(tmp_path)
 
-    assert [offender.startswith("herdmap/b.py:") for offender in offenders] == (
+    assert [offender.startswith("herdrmap/b.py:") for offender in offenders] == (
         [True] if caught else []
     )

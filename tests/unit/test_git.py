@@ -5,7 +5,7 @@ from pathlib import Path
 
 import pytest
 
-from herdmap.data.git import current_branch
+from herdrmap.data.git import current_branch
 
 
 def _git(folder: Path, *args: str) -> None:

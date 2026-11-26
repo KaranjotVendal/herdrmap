@@ -6,7 +6,7 @@ from pathlib import Path
 
 import pytest
 import typer
-from herdmap_fakes import (
+from herdrmap_fakes import (
     FakeAttentionSource,
     FakeBranchReader,
     FakeTerminalHost,
@@ -14,12 +14,12 @@ from herdmap_fakes import (
 )
 from typer.testing import CliRunner, Result
 
-from herdmap.backend.herd_map import build_map
-from herdmap.backend.links import is_valid_name, is_valid_thread
-from herdmap.backend.project_map import map_projects
-from herdmap.core.errors import HostWriteError
-from herdmap.core.models import AgentStatus, Place, Terminal, TerminalState
-from herdmap.frontend.app import create_app
+from herdrmap.backend.herd_map import build_map
+from herdrmap.backend.links import is_valid_name, is_valid_thread
+from herdrmap.backend.project_map import map_projects
+from herdrmap.core.errors import HostWriteError
+from herdrmap.core.models import AgentStatus, Place, Terminal, TerminalState
+from herdrmap.frontend.app import create_app
 
 _SHOP = Path("/home/dev/acme-shop")
 
@@ -229,7 +229,7 @@ def test_a_host_write_failure_exits_12(args: list[str]) -> None:
     result = _invoke(host, *args)
 
     assert result.exit_code == 12
-    assert result.stderr == "herdmap: label refused\n"
+    assert result.stderr == "herdrmap: label refused\n"
 
 
 def test_a_linked_thread_beats_the_workset_line(tmp_path: Path) -> None:

@@ -3,10 +3,10 @@ from __future__ import annotations
 from pathlib import Path
 
 import pytest
-from herdmap_fakes import make_terminal
+from herdrmap_fakes import make_terminal
 
-from herdmap.backend.project_map import is_agent_session, map_projects
-from herdmap.core.models import (
+from herdrmap.backend.project_map import is_agent_session, map_projects
+from herdrmap.core.models import (
     AgentStatus,
     Place,
     ProjectPlace,

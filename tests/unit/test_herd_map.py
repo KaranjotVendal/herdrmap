@@ -3,10 +3,10 @@ from __future__ import annotations
 from pathlib import Path
 
 import pytest
-from herdmap_fakes import FakeBranchReader, make_terminal
+from herdrmap_fakes import FakeBranchReader, make_terminal
 
-from herdmap.backend.herd_map import build_map
-from herdmap.core.models import AgentStatus, Place, SessionRole, TerminalState
+from herdrmap.backend.herd_map import build_map
+from herdrmap.core.models import AgentStatus, Place, SessionRole, TerminalState
 
 
 def _write_workset(folder: Path, stream: str, goal: str) -> None:

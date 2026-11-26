@@ -7,10 +7,10 @@ from collections.abc import Callable
 from pathlib import Path
 
 import pytest
-from herdmap_fakes import RecordingHandler
+from herdrmap_fakes import RecordingHandler
 
-from herdmap.core.errors import HostWriteError
-from herdmap.data.hc import HcTerminalHost, HostLinks, start_arguments, terminals_from_listing
+from herdrmap.core.errors import HostWriteError
+from herdrmap.data.hc import HcTerminalHost, HostLinks, start_arguments, terminals_from_listing
 
 
 def _stand_in_hc(folder: Path, *, linked: list[str], labels: dict[str, dict[str, str]]) -> Path:
@@ -64,9 +64,9 @@ def test_links_are_read_from_marked_terminals_only_and_the_label_wins(tmp_path: 
         linked=["t48"],
         labels={
             "t48": {
-                "herdmap.linked": "1",
-                "herdmap.parent": "t7",
-                "herdmap.inbox-thread": "msg_01A",
+                "herdrmap.linked": "1",
+                "herdrmap.parent": "t7",
+                "herdrmap.inbox-thread": "msg_01A",
             }
         },
     )
@@ -80,7 +80,7 @@ def test_links_are_read_from_marked_terminals_only_and_the_label_wins(tmp_path: 
     assert terminals["t48"].inbox_thread == "msg_01A"
     assert _calls(tmp_path) == [
         "ls --all --json",
-        "ls --all --json --label herdmap.linked=1",
+        "ls --all --json --label herdrmap.linked=1",
         "get t48 --json",
     ]
 
@@ -122,7 +122,7 @@ def test_a_link_read_failure_is_reported_once(tmp_path: Path) -> None:
     )
     script.chmod(script.stat().st_mode | stat.S_IXUSR)
     handler = RecordingHandler()
-    hc_logger = logging.getLogger("herdmap.data.hc")
+    hc_logger = logging.getLogger("herdrmap.data.hc")
     hc_logger.addHandler(handler)
     host = HcTerminalHost(binary=str(script))
     try:
@@ -141,15 +141,15 @@ def test_a_link_read_failure_is_reported_once(tmp_path: Path) -> None:
     [
         (
             lambda host: host.set_links("t48", "t7", "msg_01A"),
-            "label t48 herdmap.linked=1 herdmap.parent=t7 herdmap.inbox-thread=msg_01A",
+            "label t48 herdrmap.linked=1 herdrmap.parent=t7 herdrmap.inbox-thread=msg_01A",
         ),
         (
             lambda host: host.set_links("t48", "t7", None),
-            "label t48 herdmap.linked=1 herdmap.parent=t7",
+            "label t48 herdrmap.linked=1 herdrmap.parent=t7",
         ),
         (
             lambda host: host.clear_links("t48"),
-            "label t48 herdmap.linked= herdmap.parent= herdmap.inbox-thread=",
+            "label t48 herdrmap.linked= herdrmap.parent= herdrmap.inbox-thread=",
         ),
     ],
     ids=["link-with-thread", "link", "unlink"],
@@ -174,7 +174,7 @@ def test_start_runs_hc_in_the_background_with_parent_and_labels(tmp_path: Path) 
     assert address == "t9z"
     assert _calls(tmp_path) == [
         "run --bg --json --name stream-docs --cwd /home/dev/docs --parent t7 "
-        "--label herdmap.linked=1 --label herdmap.parent=t7 --label herdmap.inbox-thread=msg_01A "
+        "--label herdrmap.linked=1 --label herdrmap.parent=t7 --label herdrmap.inbox-thread=msg_01A "
         "-- claude --model opus"
     ]
 
@@ -189,9 +189,9 @@ def test_start_runs_hc_in_the_background_with_parent_and_labels(tmp_path: Path) 
                 "--parent",
                 "t7",
                 "--label",
-                "herdmap.linked=1",
+                "herdrmap.linked=1",
                 "--label",
-                "herdmap.parent=t7",
+                "herdrmap.parent=t7",
                 "--",
                 "bash",
             ],
@@ -205,9 +205,9 @@ def test_start_runs_hc_in_the_background_with_parent_and_labels(tmp_path: Path) 
                 "--on",
                 "build-box",
                 "--label",
-                "herdmap.linked=1",
+                "herdrmap.linked=1",
                 "--label",
-                "herdmap.parent=build-box/t7",
+                "herdrmap.parent=build-box/t7",
                 "--",
                 "bash",
             ],

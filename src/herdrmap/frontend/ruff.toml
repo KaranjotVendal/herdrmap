@@ -1,0 +1,4 @@
+extend = "../../../pyproject.toml"
+
+[lint.flake8-tidy-imports.banned-api]
+"herdrmap.plugins".msg = "frontend must not import a plugin; plugins load through entry points (see decisions/0002-plugins.md)"

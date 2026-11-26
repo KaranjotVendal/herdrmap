@@ -1,0 +1,6 @@
+extend = "../../../pyproject.toml"
+
+[lint.flake8-tidy-imports.banned-api]
+"herdrmap.backend".msg = "data must not import backend (see decisions/0001-layers.md)"
+"herdrmap.frontend".msg = "data must not import frontend (see decisions/0001-layers.md)"
+"herdrmap.plugins".msg = "data must not import a plugin; plugins load through entry points (see decisions/0002-plugins.md)"

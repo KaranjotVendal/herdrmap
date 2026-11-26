@@ -5,19 +5,19 @@ from pathlib import Path
 
 import pytest
 
-from herdmap.utils import logging as herdmap_logging
-from herdmap.utils.logging import LOG_LEVEL_ENV, initialise_logger
+from herdrmap.utils import logging as herdrmap_logging
+from herdrmap.utils.logging import LOG_LEVEL_ENV, initialise_logger
 
 
 def test_the_log_folder_is_made_on_the_first_record_only(tmp_path: Path) -> None:
-    log_file = tmp_path / "logs" / "herdmap.log"
-    logger = initialise_logger("herdmap.test_lazy_folder")
+    log_file = tmp_path / "logs" / "herdrmap.log"
+    logger = initialise_logger("herdrmap.test_lazy_folder")
 
     assert not log_file.parent.exists()
     logger.debug("first record")
 
     assert "DEBUG | first record |" in log_file.read_text()
-    assert log_file == herdmap_logging.LOG_FILE
+    assert log_file == herdrmap_logging.LOG_FILE
 
 
 @pytest.mark.parametrize(
@@ -36,7 +36,7 @@ def test_the_console_level_comes_from_the_environment(
     if level_name is not None:
         monkeypatch.setenv(LOG_LEVEL_ENV, level_name)
 
-    logger = initialise_logger(f"herdmap.test_console_level_{level_name}")
+    logger = initialise_logger(f"herdrmap.test_console_level_{level_name}")
 
     assert [handler.level for handler in logger.handlers] == [logging.DEBUG, expected]
 
@@ -46,8 +46,8 @@ def test_an_unwritable_log_file_is_silently_turned_off(
 ) -> None:
     blocker = tmp_path / "not-a-folder"
     blocker.write_text("")
-    monkeypatch.setattr(herdmap_logging, "LOG_FILE", blocker / "logs" / "herdmap.log")
-    logger = initialise_logger("herdmap.test_unwritable")
+    monkeypatch.setattr(herdrmap_logging, "LOG_FILE", blocker / "logs" / "herdrmap.log")
+    logger = initialise_logger("herdrmap.test_unwritable")
 
     logger.debug("first record")
     logger.debug("second record")
@@ -58,17 +58,17 @@ def test_an_unwritable_log_file_is_silently_turned_off(
 def test_the_log_file_rotates_and_keeps_three_backups(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    monkeypatch.setattr(herdmap_logging, "LOG_MAX_BYTES", 300)
-    logger = initialise_logger("herdmap.test_rotation")
+    monkeypatch.setattr(herdrmap_logging, "LOG_MAX_BYTES", 300)
+    logger = initialise_logger("herdrmap.test_rotation")
 
     for idx in range(40):
         logger.debug(f"record {idx}")
 
     log_folder = tmp_path / "logs"
     assert sorted(path.name for path in log_folder.iterdir()) == [
-        "herdmap.log",
-        "herdmap.log.1",
-        "herdmap.log.2",
-        "herdmap.log.3",
+        "herdrmap.log",
+        "herdrmap.log.1",
+        "herdrmap.log.2",
+        "herdrmap.log.3",
     ]
-    assert "record 39" in (log_folder / "herdmap.log").read_text()
+    assert "record 39" in (log_folder / "herdrmap.log").read_text()

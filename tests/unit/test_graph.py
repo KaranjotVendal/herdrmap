@@ -3,10 +3,10 @@ from __future__ import annotations
 from pathlib import Path
 
 import pytest
-from herdmap_fakes import FakeAttentionSource, FakeBranchReader, FakeTerminalHost, make_terminal
+from herdrmap_fakes import FakeAttentionSource, FakeBranchReader, FakeTerminalHost, make_terminal
 
-from herdmap.backend.graph import build_graph, card_title, read_graph, thread_links
-from herdmap.core.models import (
+from herdrmap.backend.graph import build_graph, card_title, read_graph, thread_links
+from herdrmap.core.models import (
     AgentStatus,
     Attention,
     Card,

@@ -6,10 +6,10 @@ import stat
 from pathlib import Path
 
 import pytest
-from herdmap_fakes import RecordingHandler
+from herdrmap_fakes import RecordingHandler
 
-from herdmap.core.models import Attention, ThreadLink
-from herdmap.data.plannotator import PlannotatorAttentionSource, attention_from_listing
+from herdrmap.core.models import Attention, ThreadLink
+from herdrmap.data.plannotator import PlannotatorAttentionSource, attention_from_listing
 
 
 def _listing(*threads: object) -> str:
@@ -95,7 +95,7 @@ def test_a_failed_read_degrades_to_unknown_attention_with_a_warning(
 
 
 def test_a_missing_program_degrades_to_unknown_attention() -> None:
-    source = PlannotatorAttentionSource(binary="herdmap-test-missing-plannotator")
+    source = PlannotatorAttentionSource(binary="herdrmap-test-missing-plannotator")
     links = [ThreadLink(thread_id="msg_01A", folder=Path("/home/dev/acme-shop"))]
 
     assert source.thread_attention(links) == {}
@@ -105,9 +105,9 @@ def test_a_missing_program_degrades_to_unknown_attention() -> None:
 def test_a_missing_program_is_reported_once_across_folders_and_calls() -> None:
     handler = RecordingHandler()
     records = handler.records
-    plannotator_logger = logging.getLogger("herdmap.data.plannotator")
+    plannotator_logger = logging.getLogger("herdrmap.data.plannotator")
     plannotator_logger.addHandler(handler)
-    source = PlannotatorAttentionSource(binary="herdmap-test-missing-plannotator")
+    source = PlannotatorAttentionSource(binary="herdrmap-test-missing-plannotator")
     links = [
         ThreadLink(thread_id=f"msg_01T{idx}", folder=Path(f"/home/dev/project-{idx}"))
         for idx in range(6)
@@ -119,5 +119,5 @@ def test_a_missing_program_is_reported_once_across_folders_and_calls() -> None:
         plannotator_logger.removeHandler(handler)
 
     assert [record.getMessage() for record in records] == [
-        "herdmap-test-missing-plannotator not found on PATH; Inbox attention unknown"
+        "herdrmap-test-missing-plannotator not found on PATH; Inbox attention unknown"
     ]

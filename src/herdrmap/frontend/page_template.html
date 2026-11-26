@@ -1,0 +1,325 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>herdrmap</title>
+<style>
+  :root {
+    --background: #101010;
+    --card: #181818;
+    --card-border: #2c2c2c;
+    --text: #f2f2f2;
+    --muted: #8d8d8d;
+    --pill: #262626;
+    --accent: #ff6a1a;
+    --building: #8fb4ff;
+    --edge: #3a3a3a;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    background-color: var(--background);
+    background-image: radial-gradient(#1d1d1d 1px, transparent 1px);
+    background-size: 22px 22px;
+    color: var(--text);
+    font: 14px/1.4 -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif;
+  }
+  header {
+    display: flex; align-items: center; gap: 18px;
+    padding: 14px 24px; border-bottom: 1px solid #1f1f1f;
+  }
+  header h1 { margin: 0; font-size: 16px; font-weight: 600; letter-spacing: 0.02em; }
+  header .meta { color: var(--muted); font-size: 12px; }
+  header label { margin-left: auto; color: var(--muted); font-size: 12px; cursor: pointer; }
+  #problem {
+    display: none; margin: 12px 24px 0; padding: 8px 12px; border-radius: 8px;
+    border: 1px solid var(--accent); color: var(--accent); font-size: 12px;
+  }
+  main { padding: 8px 24px 48px; }
+  .group-title {
+    margin: 26px 0 10px; color: var(--muted); font-size: 12px; font-weight: 600;
+    text-transform: uppercase; letter-spacing: 0.08em;
+  }
+  .project-frame { overflow-x: auto; overflow-y: hidden; padding-bottom: 6px; }
+  .canvas { position: relative; transform-origin: 0 0; }
+  .canvas svg { position: absolute; left: 0; top: 0; overflow: visible; }
+  .card {
+    position: absolute; width: 300px; height: 140px; padding: 12px 14px;
+    display: flex; flex-direction: column;
+    background: var(--card); border: 1px solid var(--card-border); border-radius: 12px;
+  }
+  .standalone-grid { display: flex; flex-wrap: wrap; gap: 20px; }
+  .standalone-grid .card { position: relative; }
+  .card.needs-you { border: 2px solid var(--accent); box-shadow: 0 0 0 1px rgba(255, 106, 26, 0.15); }
+  .card.building { border: 2px solid var(--building); }
+  .card .top { display: flex; align-items: center; justify-content: space-between; }
+  .card .kind { color: var(--muted); font-size: 11px; font-weight: 600; letter-spacing: 0.08em; }
+  .card .pill {
+    background: var(--pill); color: var(--muted); border-radius: 999px;
+    padding: 2px 10px; font-size: 12px; font-weight: 600;
+  }
+  .card.building .pill { color: var(--building); background: #1c2536; }
+  .card.needs-you .pill { color: var(--text); }
+  .card .title {
+    margin-top: 6px; font-weight: 600; font-size: 13.5px;
+    display: -webkit-box; -webkit-line-clamp: 3; -webkit-box-orient: vertical; overflow: hidden;
+  }
+  .card .badges { margin-top: 6px; display: flex; gap: 6px; overflow: hidden; white-space: nowrap; }
+  .card .badge {
+    border: 1px solid #333; border-radius: 6px; padding: 0 7px; font-size: 11px; color: var(--muted);
+    overflow: hidden; text-overflow: ellipsis; max-width: 100%;
+  }
+  .card .badge.warn { color: #f2b84b; border-color: #5a4520; }
+  .card .badge.good { color: #6fcf8e; border-color: #24503a; }
+  .card.with-badges .title { -webkit-line-clamp: 2; }
+  .card .bottom {
+    margin-top: auto; display: flex; justify-content: space-between; align-items: baseline;
+    font-size: 12px;
+  }
+  .card .setup { color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .card .unblocks { color: var(--accent); font-weight: 600; white-space: nowrap; margin-left: 8px; }
+  .empty { color: var(--muted); margin-top: 32px; }
+</style>
+</head>
+<body>
+<header>
+  <h1>herdrmap</h1>
+  <span class="meta" id="updated"></span>
+  <label><input type="checkbox" id="show-standalone"> standalone sessions</label>
+</header>
+<div id="problem"></div>
+<main id="graph"></main>
+<script id="graph-data" type="application/json">__GRAPH__</script>
+<script id="page-settings" type="application/json">__SETTINGS__</script>
+<script>
+"use strict";
+(function () {
+  const CARD_WIDTH = 300, CARD_HEIGHT = 140, GAP_X = 36, GAP_Y = 84;
+  // A tree wider than the window is scaled down to fit, but never below this; past it the
+  // project scrolls sideways instead.
+  const MIN_SCALE = 0.55;
+  const SVG = "http://www.w3.org/2000/svg";
+  const STANDALONE_KEY = "herdrmap.showStandalone";
+  const settings = JSON.parse(document.getElementById("page-settings").textContent);
+  let graph = JSON.parse(document.getElementById("graph-data").textContent);
+  const root = document.getElementById("graph");
+  const toggle = document.getElementById("show-standalone");
+  const problem = document.getElementById("problem");
+  const updated = document.getElementById("updated");
+
+  function element(tag, className, text) {
+    const node = document.createElement(tag);
+    if (className) node.className = className;
+    if (text !== undefined && text !== null) node.textContent = String(text);
+    return node;
+  }
+
+  function statusText(status) {
+    switch (status.kind) {
+      case "needs_you": return "Needs you";
+      case "building": return "Building";
+      case "waiting": return "Waiting " + status.done_children + "/" + status.live_children;
+      case "done": return "Done";
+      default: return "Idle";
+    }
+  }
+
+  function cardNode(card) {
+    const classes = ["card"];
+    if (card.status.kind === "needs_you") classes.push("needs-you");
+    if (card.status.kind === "building") classes.push("building");
+    const node = element("div", classes.join(" "));
+    node.title = card.address + (card.inbox_thread ? "  " + card.inbox_thread : "");
+    const top = element("div", "top");
+    top.append(element("span", "kind", card.kind.toUpperCase()), element("span", "pill", statusText(card.status)));
+    const setup = [card.agent || "unknown agent"];
+    if (card.model) setup.push(card.model);
+    const bottom = element("div", "bottom");
+    bottom.append(element("span", "setup", setup.join(" · ")));
+    if (card.unblocks > 0) bottom.append(element("span", "unblocks", "unblocks " + card.unblocks));
+    node.append(top, element("div", "title", card.title));
+    const badges = card.badges || [];
+    if (badges.length > 0) {
+      node.classList.add("with-badges");
+      const row = element("div", "badges");
+      badges.forEach(badge => row.append(element("span", "badge " + (badge.tone || "neutral"), badge.label)));
+      node.append(row);
+    }
+    node.append(bottom);
+    return node;
+  }
+
+  function layout(cards) {
+    // A tidy tree: leaves take the next free column, a parent sits centred over its children.
+    const byAddress = new Map(cards.map(card => [card.address, card]));
+    const children = new Map();
+    const roots = [];
+    for (const card of cards) {
+      if (card.parent && byAddress.has(card.parent)) {
+        if (!children.has(card.parent)) children.set(card.parent, []);
+        children.get(card.parent).push(card.address);
+      } else {
+        roots.push(card.address);
+      }
+    }
+    const positions = new Map();
+    let nextColumn = 0, deepest = 0;
+    function place(address, level) {
+      deepest = Math.max(deepest, level);
+      const kids = children.get(address) || [];
+      let x;
+      if (kids.length === 0) {
+        x = nextColumn * (CARD_WIDTH + GAP_X);
+        nextColumn += 1;
+      } else {
+        kids.forEach(kid => place(kid, level + 1));
+        x = (positions.get(kids[0]).x + positions.get(kids[kids.length - 1]).x) / 2;
+      }
+      positions.set(address, { x: x, y: level * (CARD_HEIGHT + GAP_Y) });
+    }
+    roots.forEach(address => place(address, 0));
+    return {
+      positions: positions,
+      width: Math.max(nextColumn, 1) * (CARD_WIDTH + GAP_X) - GAP_X,
+      height: (deepest + 1) * (CARD_HEIGHT + GAP_Y) - GAP_Y,
+    };
+  }
+
+  function edgePath(from, to) {
+    const middle = (from.y + to.y) / 2;
+    return "M " + from.x + " " + from.y + " C " + from.x + " " + middle + ", " + to.x + " " + middle + ", " + to.x + " " + to.y;
+  }
+
+  function projectNode(project) {
+    const placed = layout(project.cards);
+    const byAddress = new Map(project.cards.map(card => [card.address, card]));
+    const canvas = element("div", "canvas");
+    canvas.style.width = placed.width + "px";
+    canvas.style.height = placed.height + "px";
+    const svg = document.createElementNS(SVG, "svg");
+    svg.setAttribute("width", placed.width);
+    svg.setAttribute("height", placed.height);
+    const definitions = document.createElementNS(SVG, "defs");
+    const marker = document.createElementNS(SVG, "marker");
+    marker.setAttribute("id", "arrow-" + project.root.replace(/[^A-Za-z0-9_-]/g, "_"));
+    marker.setAttribute("viewBox", "0 0 10 10");
+    marker.setAttribute("refX", "5"); marker.setAttribute("refY", "5");
+    marker.setAttribute("markerWidth", "7"); marker.setAttribute("markerHeight", "7");
+    marker.setAttribute("orient", "auto-start-reverse");
+    const arrow = document.createElementNS(SVG, "path");
+    arrow.setAttribute("d", "M 1 1 L 9 5 L 1 9");
+    arrow.setAttribute("fill", "none"); arrow.setAttribute("stroke", "var(--accent)"); arrow.setAttribute("stroke-width", "1.6");
+    marker.append(arrow); definitions.append(marker); svg.append(definitions);
+    for (const edge of project.edges) {
+      const source = placed.positions.get(edge.source), target = placed.positions.get(edge.target);
+      if (!source || !target) continue;
+      const path = document.createElementNS(SVG, "path");
+      if (edge.style === "dashed") {
+        // From the child head's top up to its parent's bottom.
+        path.setAttribute("d", edgePath(
+          { x: source.x + CARD_WIDTH / 2, y: source.y },
+          { x: target.x + CARD_WIDTH / 2, y: target.y + CARD_HEIGHT + 4 }));
+        path.setAttribute("stroke", "var(--accent)");
+        path.setAttribute("stroke-dasharray", "6 5");
+        path.setAttribute("marker-end", "url(#" + marker.getAttribute("id") + ")");
+      } else {
+        const child = byAddress.get(edge.target);
+        path.setAttribute("d", edgePath(
+          { x: source.x + CARD_WIDTH / 2, y: source.y + CARD_HEIGHT },
+          { x: target.x + CARD_WIDTH / 2, y: target.y }));
+        path.setAttribute("stroke", child && child.status.kind === "needs_you" ? "var(--accent)" : "var(--edge)");
+      }
+      path.setAttribute("fill", "none");
+      path.setAttribute("stroke-width", "2");
+      svg.append(path);
+    }
+    canvas.append(svg);
+    for (const card of project.cards) {
+      const node = cardNode(card);
+      const position = placed.positions.get(card.address);
+      node.style.left = position.x + "px";
+      node.style.top = position.y + "px";
+      canvas.append(node);
+    }
+    // Fit the tree to the window's width (down to MIN_SCALE); the frame scrolls beyond that.
+    const frame = element("div", "project-frame");
+    const rootStyle = getComputedStyle(root);
+    const inner = root.clientWidth - parseFloat(rootStyle.paddingLeft) - parseFloat(rootStyle.paddingRight);
+    const available = Math.max(inner, CARD_WIDTH);
+    const scale = Math.max(MIN_SCALE, Math.min(1, available / placed.width));
+    canvas.style.transform = "scale(" + scale + ")";
+    const sizer = element("div");
+    sizer.style.width = Math.ceil(placed.width * scale) + "px";
+    sizer.style.height = Math.ceil(placed.height * scale) + "px";
+    sizer.append(canvas);
+    frame.append(sizer);
+    return frame;
+  }
+
+  function draw() {
+    root.replaceChildren();
+    if (!graph) return;
+    for (const project of graph.projects) {
+      root.append(element("div", "group-title", project.label), projectNode(project));
+    }
+    if (toggle.checked && graph.standalone.length > 0) {
+      const grid = element("div", "standalone-grid");
+      graph.standalone.forEach(card => grid.append(cardNode(card)));
+      root.append(element("div", "group-title", "standalone"), grid);
+    }
+    if (graph.projects.length === 0 && !(toggle.checked && graph.standalone.length > 0)) {
+      root.append(element("div", "empty", "No projects: no session has started a live agent session."));
+    }
+  }
+
+  function showProblem(message) {
+    problem.textContent = message || "";
+    problem.style.display = message ? "block" : "none";
+  }
+
+  // One fetch at a time: the next is scheduled only after the current one settles, and a
+  // response older than one already drawn is dropped.
+  let latestRequest = 0, drawnRequest = 0;
+  async function refresh() {
+    latestRequest += 1;
+    const request = latestRequest;
+    try {
+      const response = await fetch("graph.json", { cache: "no-store" });
+      const body = await response.json();
+      if (!response.ok) throw new Error(body.error || ("HTTP " + response.status));
+      if (request > drawnRequest) {
+        drawnRequest = request;
+        graph = body;
+        showProblem("");
+        updated.textContent = "updated " + new Date().toLocaleTimeString();
+        draw();
+      }
+    } catch (error) {
+      if (request >= drawnRequest) {
+        showProblem("Could not refresh: " + error.message + " (showing the last graph)");
+      }
+    } finally {
+      setTimeout(refresh, settings.refresh_seconds * 1000);
+    }
+  }
+
+  let resizeTimer = null;
+  window.addEventListener("resize", function () {
+    clearTimeout(resizeTimer);
+    resizeTimer = setTimeout(draw, 150);
+  });
+
+  toggle.checked = localStorage.getItem(STANDALONE_KEY) === "1";
+  toggle.addEventListener("change", function () {
+    localStorage.setItem(STANDALONE_KEY, toggle.checked ? "1" : "0");
+    draw();
+  });
+  showProblem(settings.problem);
+  updated.textContent = settings.live ? "refreshes every " + settings.refresh_seconds + "s" : "snapshot";
+  draw();
+  if (settings.live) setTimeout(refresh, settings.refresh_seconds * 1000);
+})();
+</script>
+</body>
+</html>

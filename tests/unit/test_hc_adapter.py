@@ -6,9 +6,9 @@ from pathlib import Path
 
 import pytest
 
-from herdmap.core.errors import HostError
-from herdmap.core.models import AgentStatus, Place, TerminalDetails, TerminalState
-from herdmap.data.hc import (
+from herdrmap.core.errors import HostError
+from herdrmap.core.models import AgentStatus, Place, TerminalDetails, TerminalState
+from herdrmap.data.hc import (
     HcTerminalHost,
     details_from_entry,
     model_from_argv,
@@ -142,7 +142,7 @@ def test_unreadable_output_is_a_host_error(listing: str) -> None:
 
 
 @pytest.mark.parametrize(
-    "binary", ["herdmap-test-missing-binary", "false"], ids=["missing", "fails"]
+    "binary", ["herdrmap-test-missing-binary", "false"], ids=["missing", "fails"]
 )
 def test_a_host_program_that_cannot_list_is_a_host_error(binary: str) -> None:
     with pytest.raises(HostError):

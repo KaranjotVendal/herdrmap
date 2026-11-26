@@ -1,0 +1,5 @@
+extend = "../../../pyproject.toml"
+
+[lint.flake8-tidy-imports.banned-api]
+"herdrmap.backend".msg = "a plugin may use core, utils and data only (see decisions/0002-plugins.md)"
+"herdrmap.frontend".msg = "a plugin may use core, utils and data only (see decisions/0002-plugins.md)"

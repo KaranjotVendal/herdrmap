@@ -6,15 +6,15 @@ from pathlib import Path
 
 import pytest
 import typer
-from herdmap_fakes import FakeAttentionSource, FakeBranchReader, FakeTerminalHost, make_terminal
+from herdrmap_fakes import FakeAttentionSource, FakeBranchReader, FakeTerminalHost, make_terminal
 from typer.testing import CliRunner, Result
 from worktree_repos import add_worktree, branches, commit, git, make_repository
 
-from herdmap.core.errors import HostError
-from herdmap.core.models import Settings, Terminal, TerminalState
-from herdmap.frontend.app import create_app
-from herdmap.plugins.worktrees import git as worktree_git
-from herdmap.plugins.worktrees.plugin import WorktreePlugin
+from herdrmap.core.errors import HostError
+from herdrmap.core.models import Settings, Terminal, TerminalState
+from herdrmap.frontend.app import create_app
+from herdrmap.plugins.worktrees import git as worktree_git
+from herdrmap.plugins.worktrees.plugin import WorktreePlugin
 
 
 def _app(terminals: list[Terminal], tmp_path: Path, roots: list[Path] | None = None) -> typer.Typer:

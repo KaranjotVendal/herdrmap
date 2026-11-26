@@ -4,14 +4,14 @@ Status: accepted
 
 ## Context
 
-herdmap reads one terminal host today (hc, herdr-core) and is expected to read another later
+herdrmap reads one terminal host today (hc, herdr-core) and is expected to read another later
 (Rex, which has no parent links of its own). If host details leak into the map rules or the
-CLI, the second host means edits everywhere. herdmap also follows the layering of the pan
+CLI, the second host means edits everywhere. herdrmap also follows the layering of the pan
 project, where it started as a prototype.
 
 ## Decision
 
-`src/herdmap` is split into five packages. Imports may only point down this list:
+`src/herdrmap` is split into five packages. Imports may only point down this list:
 
     frontend -> backend -> data -> utils -> core
 
@@ -23,7 +23,7 @@ project, where it started as a prototype.
 | `backend` | `project_map`, `herd_map`, `graph` |
 | `frontend` | `app`, `render`, `page` |
 
-Plugins (`src/herdmap/plugins/`) sit beside the layers, not in them: they may import `core`,
+Plugins (`src/herdrmap/plugins/`) sit beside the layers, not in them: they may import `core`,
 `utils` and `data`, and no layer imports them (decisions/0002-plugins.md). `data` also holds
 `settings` (the config file) and `plugins` (the entry point loader).
 
@@ -44,19 +44,19 @@ The host seam:
   another machine, and the natural order terminals come back in (which decides where a parent
   cycle is cut).
 - Parent links come through the adapter: it fills `Terminal.parent`. A host without parent
-  links (Rex) will fill the same field from a links file herdmap keeps, so the map builder does
+  links (Rex) will fill the same field from a links file herdrmap keeps, so the map builder does
   not change.
-- The seam also has three writes, used only by `herdmap link`, `unlink` and `start`:
+- The seam also has three writes, used only by `herdrmap link`, `unlink` and `start`:
   `set_links(address, parent, thread)`, `clear_links(address)` and
   `start(name, parent, cwd, argv, thread) -> address`. The hc adapter keeps links in hc labels
-  (`herdmap.parent`, `herdmap.inbox-thread`, marker `herdmap.linked=1`) and reports the
+  (`herdrmap.parent`, `herdrmap.inbox-thread`, marker `herdrmap.linked=1`) and reports the
   linked parent exactly as stored as `Terminal.linked_parent` beside hc's own
   `Terminal.parent`, and the thread as `Terminal.inbox_thread`. The backend
   (`project_map.effective_parent`) lets the link win (the person's decision) while it names a
   live agent session, and falls back to the host's parent for a stale link. A Rex adapter implements the same three methods with its
   own links file keyed by block id; nothing above `data/` changes.
 - `data/hosts.HOSTS` is the one registry and the only place that names hosts. The CLI's global
-  `--host` option (or `HERDMAP_HOST`) picks an entry; the default is `hc`.
+  `--host` option (or `HERDRMAP_HOST`) picks an entry; the default is `hc`.
 
 The attention seam (added with the page view):
 
@@ -65,7 +65,7 @@ The attention seam (added with the page view):
   workset named it), it returns `Attention` (open questions, actions) by thread id. A thread
   it cannot read is left out (unknown attention); it never raises.
 - The Plannotator adapter lives in `data/plannotator.py`; `data/attention.ATTENTION_SOURCES`
-  is its one registry (`--attention` or `HERDMAP_ATTENTION`; default `plannotator`, plus
+  is its one registry (`--attention` or `HERDRMAP_ATTENTION`; default `plannotator`, plus
   `none`). Nothing outside `data/` names Plannotator.
 - Thread links come from the stream's workset ("Inbox thread: msg_..."); a later link command
   can fill the same `Session.inbox_thread` field.
@@ -77,7 +77,7 @@ frontend only renders them and maps errors to exit codes.
 
 Lint rules follow pan's set (its decisions/0003-lint-rules.md), including the preview rule
 `PLC2701`, with ruff pinned to a minor version. Private names are private to their module:
-`tests/unit/test_private_names.py` fails on cross-module use inside `herdmap`.
+`tests/unit/test_private_names.py` fails on cross-module use inside `herdrmap`.
 
 ## Options considered
 

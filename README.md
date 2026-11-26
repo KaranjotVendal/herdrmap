@@ -1,8 +1,8 @@
-# herdmap
+# herdrmap
 
-herdmap maps your coding-agent sessions into projects. A project is one orchestrator session
+herdrmap maps your coding-agent sessions into projects. A project is one orchestrator session
 plus the "stream" sessions it started; everything else is a standalone session. For each
-session herdmap shows its address, name, agent, state, git branch and, for a stream, the goal
+session herdrmap shows its address, name, agent, state, git branch and, for a stream, the goal
 from its workset file.
 
 It prints a plain-text tree for people, JSON for programs (other tools, orchestrators,
@@ -16,17 +16,17 @@ never stops or messages a session.
 Requires Python 3.14 and [uv](https://docs.astral.sh/uv/).
 
 ```
-git clone <this repository> herdmap
-cd herdmap
+git clone <this repository> herdrmap
+cd herdrmap
 uv tool install --editable .
 ```
 
-This puts `herdmap` on your PATH. Installing straight from the git URL
+This puts `herdrmap` on your PATH. Installing straight from the git URL
 (`uv tool install git+<url>`) will work once the repository is published.
 
 ## Commands
 
-### herdmap map [--json] [--all]
+### herdrmap map [--json] [--all]
 
 A tree per project (the orchestrator, its streams indented under it, a stream's own streams
 indented further), then a `standalone` section with the agent sessions that are in no
@@ -46,17 +46,17 @@ standalone
   t30               docs-site        pi           idle     main
 ```
 
-### herdmap show <selector> [--json]
+### herdrmap show <selector> [--json]
 
 Shows one project or one session. The selector is tried, in order, as a session address
 (`t48`, `build-box/t3`), a project label (`acme-shop`), then an exact session name
 (`stream-checkout`). Every terminal can be found by address or name, non-agent and finished
 ones included. A label shared by several projects, or a name shared by several sessions (a live
-one and a finished one, say), is ambiguous: herdmap lists the candidates and exits 5; use an
+one and a finished one, say), is ambiguous: herdrmap lists the candidates and exits 5; use an
 address instead.
 
 ```
-$ herdmap show t48
+$ herdrmap show t48
 t48  stream-checkout  claude-code  working  checkout-flow  Ship the one-page checkout.
   role: stream
   project: acme-shop
@@ -64,7 +64,7 @@ t48  stream-checkout  claude-code  working  checkout-flow  Ship the one-page che
   folder: /home/dev/acme-shop-checkout
 ```
 
-### herdmap page [--port N] [--once] [--attention NAME]
+### herdrmap page [--port N] [--once] [--attention NAME]
 
 Serves the session graph on `http://127.0.0.1:N/` (default port 8765; `--port 0` picks a free
 one). The server listens on 127.0.0.1 only and answers only requests addressed to
@@ -93,7 +93,7 @@ header adds the standalone sessions). Each session is a card:
 
 A stream links to its Inbox thread through an `Inbox thread: msg_...` line in its workset
 (anything after the id, such as `(thread name ...)`, is ignored). Attention is read with
-`--attention` (or `HERDMAP_ATTENTION`): `plannotator` (default) runs
+`--attention` (or `HERDRMAP_ATTENTION`): `plannotator` (default) runs
 `plannotator inbox call read_thread '{"asked_by": "anyone", "project_path": <folder>}'` once
 per project folder, where the folder is the one whose workset named the thread; `none` reads
 nothing. A failed, slow (10 seconds) or missing read leaves that attention unknown and logs a
@@ -148,11 +148,11 @@ standalone card. Cards are in tree order, each right after its parent.
 
 ### Link and start
 
-These are the only commands that change anything on the host. herdmap records its links in
-hc labels on the terminal (`herdmap.parent`, `herdmap.inbox-thread`, and the marker
-`herdmap.linked=1`); hc cannot re-parent a running terminal.
+These are the only commands that change anything on the host. herdrmap records its links in
+hc labels on the terminal (`herdrmap.parent`, `herdrmap.inbox-thread`, and the marker
+`herdrmap.linked=1`); hc cannot re-parent a running terminal.
 
-- `herdmap link <session> --to <orchestrator> [--thread msg_...] [--json]` records the
+- `herdrmap link <session> --to <orchestrator> [--thread msg_...] [--json]` records the
   orchestrator (and the Inbox thread) for a session. Both are a session address or an exact
   name; a name shared with finished or non-agent terminals means the one live agent session
   that has it. The orchestrator is stored as its full address (`machine/t7` for another
@@ -162,11 +162,11 @@ hc labels on the terminal (`herdmap.parent`, `herdmap.inbox-thread`, and the mar
   stored one (the output shows the thread actually stored). It refuses (exit 13) when the
   orchestrator is the session itself or one of its descendants (a cycle), or when either side
   is not a live agent session.
-- `herdmap unlink <session> [--json]` removes both links (orchestrator and thread); the
+- `herdrmap unlink <session> [--json]` removes both links (orchestrator and thread); the
   session falls back to hc's parent. It matches any session by address or name, and refuses
   (exit 13) when hc's parent sits under the session through the current links, since falling
   back would make a cycle.
-- `herdmap start <name> --under <orchestrator> [--cwd DIR] [--thread msg_...] [--json] --
+- `herdrmap start <name> --under <orchestrator> [--cwd DIR] [--thread msg_...] [--json] --
   <command...>` starts the command in a new terminal under the orchestrator (`hc run --bg
   --parent`, with the link labels set), in the orchestrator's folder unless `--cwd` says
   otherwise. For a local orchestrator `--cwd` may be relative or start with `~`; for one on
@@ -178,15 +178,15 @@ hc labels on the terminal (`herdmap.parent`, `herdmap.inbox-thread`, and the mar
 A linked Inbox thread comes before a workset's "Inbox thread:" line, on the page as well; its
 project folder is the orchestrator's, else the session's own (the local one), as for worksets.
 
-How herdmap reads links cheaply: `hc ls --json` does not carry labels, and `hc ls --label`
-only matches an exact value. So every link also sets the fixed marker `herdmap.linked=1`; one
-`hc ls --all --json --label herdmap.linked=1` finds the linked terminals, and one `hc get` each
+How herdrmap reads links cheaply: `hc ls --json` does not carry labels, and `hc ls --label`
+only matches an exact value. So every link also sets the fixed marker `herdrmap.linked=1`; one
+`hc ls --all --json --label herdrmap.linked=1` finds the linked terminals, and one `hc get` each
 reads their labels. Without links, that is one extra listing per command.
 
 ### Global option: --host
 
-`herdmap --host <name> map` picks the terminal host to read. The default is `hc`; the
-environment variable `HERDMAP_HOST` sets it too (the option wins). An unknown name is a usage
+`herdrmap --host <name> map` picks the terminal host to read. The default is `hc`; the
+environment variable `HERDRMAP_HOST` sets it too (the option wins). An unknown name is a usage
 error.
 
 ## How sessions are placed
@@ -217,7 +217,7 @@ error.
 Both commands print an object with `"version": 1`. The version changes only when a key is
 removed or changes meaning; new keys may appear without a bump.
 
-`herdmap map --json`:
+`herdrmap map --json`:
 
 ```json
 {
@@ -282,7 +282,7 @@ A session:
 | `inbox_folder` | The folder whose workset named that thread (the thread's project), or null. |
 | `extras` | What plugins add, keyed by plugin name (`{}` without plugins). Additive: a plugin's keys may grow without a version change. |
 
-`herdmap show --json` prints either a project or a session:
+`herdrmap show --json` prints either a project or a session:
 
 ```json
 {"version": 1, "kind": "project", "project": {"label": "acme-shop", "root": "t7", "sessions": [...]}}
@@ -296,8 +296,8 @@ For a session, `project` is the label of its project, or null when it is in none
 | Code | Meaning |
 | --- | --- |
 | 0 | Success. |
-| 1 | Not herdmap's: an unexpected Python error (a bug; please report it). |
-| 2 | Not herdmap's: a usage error from Typer, such as an unknown option or `--host`. |
+| 1 | Not herdrmap's: an unexpected Python error (a bug; please report it). |
+| 2 | Not herdrmap's: a usage error from Typer, such as an unknown option or `--host`. |
 | 3 | The host could not be read: its program is missing, failed, timed out or printed unreadable output. |
 | 4 | `show`: nothing matches the selector. `worktree rm`: the path is not a git worktree. |
 | 5 | `show`: the selector is the label of more than one project or the exact name of more than one session (the candidates are listed on stderr). |
@@ -306,7 +306,7 @@ For a session, `project` is the label of its project, or null when it is in none
 | 8 | `worktree rm`: always refused, even with `--force`: a live session is inside the worktree, or it is the main worktree. |
 | 9 | `worktree rm`: you answered no at the prompt; nothing was removed. |
 | 10 | `worktree rm`: git could not remove the worktree. |
-| 11 | `worktree rm`: the worktree's folder is already gone from disk; run `git worktree prune` in its repository to tidy git's record (herdmap does not run it). |
+| 11 | `worktree rm`: the worktree's folder is already gone from disk; run `git worktree prune` in its repository to tidy git's record (herdrmap does not run it). |
 | 12 | `link`, `unlink`, `start`: the host refused or failed the change. |
 | 13 | `link`, `start`: refused: it would make a cycle, or a side is not a live agent session. |
 
@@ -314,16 +314,16 @@ Errors go to stderr as one line; stdout stays empty.
 
 ## Hosts
 
-herdmap reads terminals through one small seam, `TerminalHost` (in `src/herdmap/core/seams.py`).
+herdrmap reads terminals through one small seam, `TerminalHost` (in `src/herdrmap/core/seams.py`).
 
-- `hc` (herdr-core): the only host today. herdmap runs `hc ls --all --json` (`--all` so
+- `hc` (herdr-core): the only host today. herdrmap runs `hc ls --all --json` (`--all` so
   finished terminals are listed too) and, for the page, `hc get <address> --json`; nothing
   else.
 - Rex: planned, behind the same seam. It will be one more adapter; nothing else changes.
 
 ### Adding a host
 
-1. Write `src/herdmap/data/<host>.py` with a class whose `list_terminals()` returns
+1. Write `src/herdrmap/data/<host>.py` with a class whose `list_terminals()` returns
    `core.models.Terminal` values in the host's natural order, and whose
    `describe_terminals(addresses)` returns a title and model per terminal it can describe
    (an empty dict is fine). The adapter owns everything
@@ -331,23 +331,23 @@ herdmap reads terminals through one small seam, `TerminalHost` (in `src/herdmap/
    setting `machine`, and resolving each `parent` to a full address (or filling it from a
    links file when the host has no parent links). Raise `HostError` when the host cannot be
    read.
-2. Add one entry to `HOSTS` in `src/herdmap/data/hosts.py`.
+2. Add one entry to `HOSTS` in `src/herdrmap/data/hosts.py`.
 3. Add adapter tests under `tests/unit/` that feed it made-up output.
 
 An attention source (what a linked thread asks of the person) works the same way: implement
 `core.seams.AttentionSource` in a `data/` module and add one entry to `ATTENTION_SOURCES` in
-`src/herdmap/data/attention.py`.
+`src/herdrmap/data/attention.py`.
 
 ## Plugins
 
-A plugin adds to herdmap without changing it: fields on each session (`extras` in the map
+A plugin adds to herdrmap without changing it: fields on each session (`extras` in the map
 and show JSON, keyed by the plugin's name), short badges on page cards, and its own commands
-(`herdmap <plugin name> ...`). A plugin that fails to load or fails while running is skipped
+(`herdrmap <plugin name> ...`). A plugin that fails to load or fails while running is skipped
 with a warning; map, show and page still work.
 
 ### Configuration
 
-An optional JSON file at `~/.config/herdmap/config.json` (`HERDMAP_CONFIG` points
+An optional JSON file at `~/.config/herdrmap/config.json` (`HERDRMAP_CONFIG` points
 elsewhere):
 
 ```json
@@ -358,13 +358,13 @@ elsewhere):
 ```
 
 `plugins` lists the enabled plugins; leave it out to enable every installed one, or use `[]`
-for none. `worktree_roots` are folders the worktree plugin also scans. herdmap never writes
+for none. `worktree_roots` are folders the worktree plugin also scans. herdrmap never writes
 this file.
 
 ### Writing a plugin
 
 1. Write a class with a `name` property, `contribute(terminals)` and `command_group()` (see
-   `Plugin` in `src/herdmap/core/seams.py`). `contribute` gets every terminal the host lists
+   `Plugin` in `src/herdrmap/core/seams.py`). `contribute` gets every terminal the host lists
    and returns a `PluginContribution`: `extras` (JSON-ready values by session address) and
    `badges` (a list of `Badge(label, tone)` by session address). `command_group` returns a
    Typer app or None; its commands find the chosen host through
@@ -373,15 +373,15 @@ this file.
    your package's `pyproject.toml`:
 
    ```toml
-   [project.entry-points."herdmap.plugins"]
+   [project.entry-points."herdrmap.plugins"]
    acme-tags = "acme_tags.plugin:create_plugin"
    ```
-3. Install your package next to herdmap (for example `uv tool install --editable . --with
-   <your package>`). A plugin may use herdmap's `core`, `utils` and `data` modules.
+3. Install your package next to herdrmap (for example `uv tool install --editable . --with
+   <your package>`). A plugin may use herdrmap's `core`, `utils` and `data` modules.
 
 ## Worktrees
 
-The `worktree` plugin ships with herdmap and loads like any other plugin. It shows which
+The `worktree` plugin ships with herdrmap and loads like any other plugin. It shows which
 session works in which git worktree, and removes worktrees that are safe to remove.
 
 It looks at the repositories that hold a live session's folder, plus each repository in a
@@ -389,7 +389,7 @@ configured root (the root itself and the folders directly under it), each reposi
 A session owns the deepest worktree that holds its folder; an owner is live while its
 terminal runs, and gone when it has finished or no terminal is there.
 
-### herdmap worktree ls [--orphans] [--size] [--check-prs] [--json]
+### herdrmap worktree ls [--orphans] [--size] [--check-prs] [--json]
 
 ```
 REPO       BRANCH         OWNER     DIRTY  AHEAD  MERGED  SIZE   PATH
@@ -411,7 +411,7 @@ acme-shop  old-search     -         0      0      yes     -      /home/dev/acme-
   unmerged. This asks `gh pr list --head <branch> --state merged --json number,headRefOid`
   (read only).
 - `--size` measures each worktree with `du -sk` and keeps the result for an hour in
-  `~/.herdmap/cache/sizes.json`.
+  `~/.herdrmap/cache/sizes.json`.
 - An **orphan** is not the main worktree, is not on the default branch, has no live owner, is
   merged, and has no uncommitted files (all of it known, nothing `?`). `--orphans` lists only
   those.
@@ -424,7 +424,7 @@ acme-shop  old-search     -         0      0      yes     -      /home/dev/acme-
 Every git call here only reads, and `git status` runs with `--no-optional-locks` so a session
 working in the repository is never blocked.
 
-### herdmap worktree rm <path> [--force] [--yes]
+### herdrmap worktree rm <path> [--force] [--yes]
 
 1. Prints exactly what would be lost: the uncommitted files, each commit not on the default
    branch, the branch, and whether the branch will be deleted too.
@@ -440,10 +440,10 @@ working in the repository is never blocked.
 
 Anything git could not read (uncommitted files, commits not on the default branch) is shown as
 unknown and makes the removal unsafe: refused without `--force` (exit 7). A worktree whose
-folder is already gone (`(missing)` in `ls`) is not removed: herdmap says so and suggests
+folder is already gone (`(missing)` in `ls`) is not removed: herdrmap says so and suggests
 `git worktree prune` in its repository (exit 11).
 
-When the host cannot be read, removal is refused (exit 3): herdmap cannot check for live
+When the host cannot be read, removal is refused (exit 3): herdrmap cannot check for live
 sessions.
 
 On page cards, a session in a worktree gets a badge with its branch and "N uncommitted"
@@ -457,10 +457,10 @@ config (`"plugins": []`) to drop the cost.
 
 ## Logging
 
-Warnings and errors go to stderr; set `HERDMAP_LOG_LEVEL` (for example `DEBUG` or `INFO`)
-to see more. Everything, down to DEBUG, is appended to `~/.herdmap/logs/herdmap.log`; the
+Warnings and errors go to stderr; set `HERDRMAP_LOG_LEVEL` (for example `DEBUG` or `INFO`)
+to see more. Everything, down to DEBUG, is appended to `~/.herdrmap/logs/herdrmap.log`; the
 folder is created on the first record. The file rotates at about 1 MB and keeps three older
-copies (`herdmap.log.1` to `herdmap.log.3`). If the file cannot be written (a read-only home,
+copies (`herdrmap.log.1` to `herdrmap.log.3`). If the file cannot be written (a read-only home,
 a sandbox), file logging turns itself off for that run without any message.
 
 ## Development

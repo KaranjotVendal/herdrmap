@@ -4,8 +4,8 @@ from pathlib import Path
 
 import pytest
 
-from herdmap.core.models import Workset
-from herdmap.data.workset import goal_from_text, inbox_thread_from_text, read_workset
+from herdrmap.core.models import Workset
+from herdrmap.data.workset import goal_from_text, inbox_thread_from_text, read_workset
 
 
 @pytest.mark.parametrize(

@@ -7,7 +7,7 @@ from pathlib import Path
 
 import pytest
 import typer
-from herdmap_fakes import (
+from herdrmap_fakes import (
     FakeAttentionSource,
     FakeBranchReader,
     FakeTerminalHost,
@@ -16,8 +16,8 @@ from herdmap_fakes import (
 )
 from typer.testing import CliRunner
 
-from herdmap.backend.graph import read_graph
-from herdmap.core.models import (
+from herdrmap.backend.graph import read_graph
+from herdrmap.core.models import (
     Badge,
     BadgeTone,
     Place,
@@ -25,11 +25,11 @@ from herdmap.core.models import (
     Settings,
     Terminal,
 )
-from herdmap.data.plugins import load_plugins
-from herdmap.data.settings import read_settings
-from herdmap.frontend.app import create_app
-from herdmap.frontend.page import page_html
-from herdmap.utils.config import CONFIG_ENV
+from herdrmap.data.plugins import load_plugins
+from herdrmap.data.settings import read_settings
+from herdrmap.frontend.app import create_app
+from herdrmap.frontend.page import page_html
+from herdrmap.utils.config import CONFIG_ENV
 
 
 @dataclass
@@ -125,14 +125,14 @@ def test_the_config_enables_plugins_by_name(enabled: list[str] | None, expected:
     ids=["import-fails", "factory-raises", "not-a-plugin", "not-callable"],
 )
 def test_a_broken_plugin_is_skipped_with_a_warning(target: object) -> None:
-    handler = _recording("herdmap.data.plugins")
+    handler = _recording("herdrmap.data.plugins")
     try:
         plugins = load_plugins(
             Settings(),
             lambda: [FakeEntryPoint("broken", target), FakeEntryPoint("tagger", _factory)],
         )
     finally:
-        logging.getLogger("herdmap.data.plugins").removeHandler(handler)
+        logging.getLogger("herdrmap.data.plugins").removeHandler(handler)
 
     assert [plugin.name for plugin in plugins] == ["tagger"]
     warnings = [
@@ -158,7 +158,7 @@ def test_a_broken_plugin_is_skipped_with_a_warning(target: object) -> None:
 def test_settings_come_from_the_config_file_named_by_the_environment(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, content: str | None, expected: Settings
 ) -> None:
-    config = tmp_path / "herdmap-config.json"
+    config = tmp_path / "herdrmap-config.json"
     if content is not None:
         config.write_text(content)
     monkeypatch.setenv(CONFIG_ENV, str(config))
@@ -203,13 +203,13 @@ def test_show_json_carries_plugin_extras() -> None:
 
 
 def test_a_plugin_that_fails_is_skipped_and_the_map_still_prints() -> None:
-    handler = _recording("herdmap.backend.herd_map")
+    handler = _recording("herdrmap.backend.herd_map")
     try:
         result = CliRunner().invoke(
             _app(FakePlugin(plugin_name="broken", fails=True), FakePlugin()), ["map", "--json"]
         )
     finally:
-        logging.getLogger("herdmap.backend.herd_map").removeHandler(handler)
+        logging.getLogger("herdrmap.backend.herd_map").removeHandler(handler)
 
     assert result.exit_code == 0
     sessions = json.loads(result.stdout)["projects"][0]["sessions"]
@@ -260,14 +260,14 @@ def test_a_plugin_named_like_a_built_in_command_does_not_replace_it() -> None:
 
 
 def test_a_second_plugin_with_the_same_name_is_skipped_with_a_warning() -> None:
-    handler = _recording("herdmap.data.plugins")
+    handler = _recording("herdrmap.data.plugins")
     try:
         plugins = load_plugins(
             Settings(),
             lambda: [FakeEntryPoint("tagger", _factory), FakeEntryPoint("tagger-copy", _factory)],
         )
     finally:
-        logging.getLogger("herdmap.data.plugins").removeHandler(handler)
+        logging.getLogger("herdrmap.data.plugins").removeHandler(handler)
 
     assert [plugin.name for plugin in plugins] == ["tagger"]
     assert any("'tagger-copy' skipped" in record.getMessage() for record in handler.records)
@@ -276,14 +276,14 @@ def test_a_second_plugin_with_the_same_name_is_skipped_with_a_warning() -> None:
 def test_a_config_file_that_is_not_utf8_falls_back_to_the_defaults(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    config = tmp_path / "herdmap-config.json"
+    config = tmp_path / "herdrmap-config.json"
     config.write_bytes(b'{"plugins": ["\xff\xfe"]}')
     monkeypatch.setenv(CONFIG_ENV, str(config))
-    handler = _recording("herdmap.data.settings")
+    handler = _recording("herdrmap.data.settings")
     try:
         settings = read_settings()
     finally:
-        logging.getLogger("herdmap.data.settings").removeHandler(handler)
+        logging.getLogger("herdrmap.data.settings").removeHandler(handler)
 
     assert settings == Settings()
     assert any("using defaults" in record.getMessage() for record in handler.records)

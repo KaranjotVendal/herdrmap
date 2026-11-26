@@ -10,10 +10,10 @@ from collections.abc import Callable, Generator
 from contextlib import contextmanager
 
 import pytest
-from herdmap_fakes import RecordingHandler
+from herdrmap_fakes import RecordingHandler
 
-from herdmap.core.errors import HostError
-from herdmap.core.models import (
+from herdrmap.core.errors import HostError
+from herdrmap.core.models import (
     Card,
     CardKind,
     CardStatus,
@@ -21,7 +21,7 @@ from herdmap.core.models import (
     GraphProject,
     SessionGraph,
 )
-from herdmap.frontend.page import create_page_server, page_html
+from herdrmap.frontend.page import create_page_server, page_html
 
 _HOSTILE_TITLE = '</script><script>alert("owned")</script><img src=x onerror=alert(1)> & co'
 
@@ -174,7 +174,7 @@ def test_requests_outside_the_two_routes_are_refused(
 
 def test_only_requests_that_are_not_answered_200_are_logged() -> None:
     handler = RecordingHandler()
-    page_logger = logging.getLogger("herdmap.frontend.page")
+    page_logger = logging.getLogger("herdrmap.frontend.page")
     page_logger.addHandler(handler)
     try:
         with _serving(_graph) as base_url:

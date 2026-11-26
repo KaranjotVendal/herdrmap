@@ -5,16 +5,16 @@ import stat
 from pathlib import Path
 
 import pytest
-from herdmap_fakes import make_terminal
+from herdrmap_fakes import make_terminal
 from worktree_repos import add_worktree, commit, git, make_repository
 
-from herdmap.core.models import Settings, TerminalState
-from herdmap.plugins.worktrees import git as worktree_git
-from herdmap.plugins.worktrees.inventory import inventory, is_orphan
-from herdmap.plugins.worktrees.models import MergedBy, Owner, Worktree
-from herdmap.plugins.worktrees.plugin import WorktreePlugin
-from herdmap.plugins.worktrees.render import worktree_table
-from herdmap.plugins.worktrees.sizes import SizeCache
+from herdrmap.core.models import Settings, TerminalState
+from herdrmap.plugins.worktrees import git as worktree_git
+from herdrmap.plugins.worktrees.inventory import inventory, is_orphan
+from herdrmap.plugins.worktrees.models import MergedBy, Owner, Worktree
+from herdrmap.plugins.worktrees.plugin import WorktreePlugin
+from herdrmap.plugins.worktrees.render import worktree_table
+from herdrmap.plugins.worktrees.sizes import SizeCache
 
 
 def _by_path(worktrees: list[Worktree]) -> dict[Path, Worktree]:

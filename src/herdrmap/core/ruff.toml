@@ -1,0 +1,8 @@
+extend = "../../../pyproject.toml"
+
+[lint.flake8-tidy-imports.banned-api]
+"herdrmap.utils".msg = "core must not import utils (see decisions/0001-layers.md)"
+"herdrmap.data".msg = "core must not import data (see decisions/0001-layers.md)"
+"herdrmap.backend".msg = "core must not import backend (see decisions/0001-layers.md)"
+"herdrmap.frontend".msg = "core must not import frontend (see decisions/0001-layers.md)"
+"herdrmap.plugins".msg = "core must not import a plugin; plugins load through entry points (see decisions/0002-plugins.md)"

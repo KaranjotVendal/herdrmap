@@ -6,13 +6,13 @@ from pathlib import Path
 
 import pytest
 import typer
-from herdmap_fakes import FakeAttentionSource, FakeBranchReader, FakeTerminalHost, make_terminal
+from herdrmap_fakes import FakeAttentionSource, FakeBranchReader, FakeTerminalHost, make_terminal
 from typer.testing import CliRunner, Result
 
-from herdmap.core.errors import HostError
-from herdmap.core.models import AgentStatus, Place, Terminal, TerminalState
-from herdmap.frontend.app import create_app
-from herdmap.utils.config import ATTENTION_ENV, HOST_ENV
+from herdrmap.core.errors import HostError
+from herdrmap.core.models import AgentStatus, Place, Terminal, TerminalState
+from herdrmap.frontend.app import create_app
+from herdrmap.utils.config import ATTENTION_ENV, HOST_ENV
 
 _SHOP = Path("/home/dev/acme-shop")
 _CHECKOUT = Path("/home/dev/acme-shop-checkout")
@@ -183,7 +183,7 @@ def test_a_host_failure_exits_3_without_a_traceback(args: list[str]) -> None:
     result = runner.invoke(_app(FakeTerminalHost()), ["--host", "broken", *args])
 
     assert result.exit_code == 3
-    assert result.stderr == "herdmap: down\n"
+    assert result.stderr == "herdrmap: down\n"
     assert result.exception is None or isinstance(result.exception, SystemExit)
 
 
@@ -213,7 +213,7 @@ def test_page_once_on_a_host_failure_exits_3() -> None:
     result = runner.invoke(_app(FakeTerminalHost()), ["--host", "broken", "page", "--once"])
 
     assert result.exit_code == 3
-    assert result.stderr == "herdmap: down\n"
+    assert result.stderr == "herdrmap: down\n"
 
 
 @pytest.mark.parametrize(

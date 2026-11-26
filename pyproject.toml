@@ -1,5 +1,5 @@
 [project]
-name = "herdmap"
+name = "herdrmap"
 version = "0.1.0"
 description = "Map your coding-agent sessions into projects: orchestrators, their streams, and standalone sessions"
 readme = "README.md"
@@ -13,12 +13,12 @@ dependencies = [
 ]
 
 [project.scripts]
-herdmap = "herdmap.frontend.app:app"
+herdrmap = "herdrmap.frontend.app:app"
 
 # Plugins are found through this group; the worktree plugin ships here but loads like any
 # other (see decisions/0002-plugins.md).
-[project.entry-points."herdmap.plugins"]
-worktree = "herdmap.plugins.worktrees.plugin:create_plugin"
+[project.entry-points."herdrmap.plugins"]
+worktree = "herdrmap.plugins.worktrees.plugin:create_plugin"
 
 [build-system]
 requires = ["uv_build>=0.11,<0.12"]
@@ -50,7 +50,7 @@ ignore = ["E501"]
 preview = true
 explicit-preview-rules = true
 
-# Layer import rules live in src/herdmap/<layer>/ruff.toml (see decisions/0001-layers.md).
+# Layer import rules live in src/herdrmap/<layer>/ruff.toml (see decisions/0001-layers.md).
 
 [tool.ruff.lint.per-file-ignores]
 # pytest passes parametrized values to a test by name, so a boolean test parameter has no

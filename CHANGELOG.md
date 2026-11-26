@@ -25,6 +25,18 @@ All notable changes to this project are recorded here. The format follows
 - Inbox attention from Plannotator (`plannotator inbox call read_thread`, read only), behind a
   new `AttentionSource` seam with its own registry (`--attention`, `HERDMAP_ATTENTION`).
 - `TerminalHost.describe_terminals`: session titles and models (hc: `hc get <address> --json`).
+- Plugins: found through the `herdmap.plugins` entry point group, enabled in
+  `~/.config/herdmap/config.json` (`HERDMAP_CONFIG`). A plugin adds session `extras` (in the
+  map and show JSON, keyed by plugin name; additive, still version 1), card badges and its own
+  commands. A broken plugin is skipped with a warning.
+- The `worktree` plugin: `herdmap worktree ls [--orphans] [--size] [--check-prs] [--json]` and
+  `herdmap worktree rm <path> [--force] [--yes]` (shows what would be lost, asks y/N, refuses
+  unsafe removals with exit 7 and live-session or main-worktree removals with exit 8; exit 9
+  declined, 10 git failed, 11 already gone from disk), plus a branch badge on page cards. It
+  never deletes the default branch or a branch checked out elsewhere, treats anything git
+  cannot read as unknown (never zero, never an orphan, unsafe to remove without `--force`),
+  counts a merged pull request only when its head commit holds the tip, and reuses what it
+  read for map, show and page for 10 seconds.
 - Logging to stderr (`HERDMAP_LOG_LEVEL`, WARNING by default) and to
   `~/.herdmap/logs/herdmap.log` (rotated at about 1 MB, three backups; silently off when it
   cannot be written).

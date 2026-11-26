@@ -4,7 +4,7 @@ from enum import StrEnum
 from pathlib import Path
 from typing import Literal
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, JsonValue
 
 # The version of the JSON that `herdmap map --json` and `herdmap show --json` print. Bump it
 # when a key is removed or changes meaning; adding a key keeps the version.
@@ -130,6 +130,9 @@ class Session(BaseModel, frozen=True):
     # folder whose workset named it (the thread's project); both None without a link.
     inbox_thread: str | None = None
     inbox_folder: str | None = None
+    # What plugins found out about this session, by plugin name (for example "worktree").
+    # Additive: a plugin's keys may grow without a JSON version change.
+    extras: dict[str, JsonValue] = Field(default_factory=dict)
 
 
 class Project(BaseModel, frozen=True):
@@ -166,6 +169,32 @@ class ShownSession(BaseModel, frozen=True):
 
 
 type ShowResult = ShownProject | ShownSession
+
+
+class BadgeTone(StrEnum):
+    # How a card badge is coloured: NEUTRAL (grey), GOOD (green), WARN (amber).
+    NEUTRAL = "neutral"
+    GOOD = "good"
+    WARN = "warn"
+
+
+class Badge(BaseModel, frozen=True):
+    label: str
+    tone: BadgeTone = BadgeTone.NEUTRAL
+
+
+class PluginContribution(BaseModel, frozen=True):
+    # What one plugin adds, by session address: JSON-ready details (shown under the session's
+    # `extras` keyed by the plugin's name) and card badges.
+    extras: dict[str, JsonValue] = Field(default_factory=dict)
+    badges: dict[str, list[Badge]] = Field(default_factory=dict)
+
+
+class Settings(BaseModel, frozen=True):
+    # The user's config file. `plugins` names the enabled plugins; None enables every
+    # installed one. `worktree_roots` are folders whose repos the worktree plugin scans.
+    plugins: list[str] | None = None
+    worktree_roots: list[Path] = Field(default_factory=list)
 
 
 class CardKind(StrEnum):
@@ -210,6 +239,8 @@ class Card(BaseModel, frozen=True):
     depth: int
     inbox_thread: str | None
     attention: Attention | None
+    # Short labels plugins put on the card, in plugin order.
+    badges: list[Badge] = Field(default_factory=list)
 
 
 class EdgeStyle(StrEnum):

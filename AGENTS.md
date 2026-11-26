@@ -13,15 +13,26 @@ Layers under `src/herdmap/`; imports point down only (decisions/0001-layers.md):
 | --- | --- | --- |
 | `core` | `models`, `errors`, `seams` | Host-neutral pydantic models (Terminal, Place, Session, Project, HerdMap, show results, the page graph: Card, Edge, SessionGraph), errors, the `TerminalHost`, `BranchReader` and `AttentionSource` protocols. No I/O. |
 | `utils` | `config`, `logging` | Constants and `initialise_logger`. |
-| `data` | `hc`, `hosts`, `git`, `workset`, `plannotator`, `attention` | The hc adapter and the host registry, the git branch read, the workset reader (goal, Inbox thread), the Plannotator attention adapter and the attention-source registry. |
+| `data` | `hc`, `hosts`, `git`, `workset`, `plannotator`, `attention`, `settings`, `plugins` | The config file reader, the plugin loader (the one place that reads entry points), the hc adapter and the host registry, the git branch read, the workset reader (goal, Inbox thread), the Plannotator attention adapter and the attention-source registry. |
 | `backend` | `project_map`, `herd_map`, `graph` | Roles and project labels; building the map and resolving `show` selectors; building the page graph (card kinds, statuses, unblocks, edges). |
 | `frontend` | `app`, `render`, `page`, `page_template.html` | The Typer CLI (parses arguments, maps results and errors to exit codes), the text rendering, the page server (127.0.0.1 only) and the page itself (inline CSS and vanilla JS, nothing remote). |
+| `plugins` | `worktrees/` (`models`, `git`, `inventory`, `removal`, `prs`, `sizes`, `render`, `cli`, `plugin`) | Plugins that ship with herdmap. Each loads only through its `herdmap.plugins` entry point, like an outside plugin. |
 
 Tests live in `tests/unit/`; `herdmap_fakes.py` has the fake host, branch reader and attention
 source. CLI tests build the app with `create_app(hosts=..., attention_sources=..., ...)` and pick
 the fake with `--host`. Adapter tests use small stand-in scripts, never the real programs.
 
 ## Rules
+
+- Plugins: `core`, `utils`, `data`, `backend` and `frontend` never import `herdmap.plugins`
+  (each layer's `ruff.toml` bans it); plugins load only through `data/plugins.load_plugins`.
+  A plugin may import `core`, `utils` and `data`, never `backend` or `frontend`
+  (`src/herdmap/plugins/ruff.toml`). See decisions/0002-plugins.md.
+- The worktree plugin only reads real repositories. `git worktree remove` and `git branch -d`
+  run only from `herdmap worktree rm`; tests run them only against throwaway repositories
+  under pytest's `tmp_path` (`tests/unit/worktree_repos.py`), with the developer's git config
+  shut out by `tests/conftest.py`. Never run `worktree rm` or `--check-prs` against a real
+  repository while developing.
 
 - Each layer folder has a `ruff.toml` banning imports from the layers above it. Moving a module
   across layers is a decision record.
@@ -41,6 +52,13 @@ the fake with `--host`. Adapter tests use small stand-in scripts, never the real
   (`acme-shop`, `stream-checkout`, `/home/dev/acme-shop`, machine `build-box`). Never copy
   real session names, paths, hostnames or machine names from a live host.
 - herdmap only reads. Never run a command that changes a host's sessions while developing.
+
+## Adding a plugin
+
+A package with a factory `(Settings) -> Plugin` declared under the `herdmap.plugins` entry
+point group; see README.md, "Writing a plugin". In this repository a plugin lives in
+`src/herdmap/plugins/<name>/` and is declared in `pyproject.toml`; run `uv sync` (or reinstall
+the tool) after adding the entry point.
 
 ## Adding a host or an attention source
 

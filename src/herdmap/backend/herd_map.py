@@ -2,11 +2,14 @@ from __future__ import annotations
 
 from pathlib import Path
 
+from pydantic import JsonValue
+
 from herdmap.backend.project_map import is_live_agent_session, map_projects
 from herdmap.core.errors import AmbiguousSelectorError, SelectorNotFoundError
 from herdmap.core.models import (
     FoundWorkset,
     HerdMap,
+    PluginContribution,
     Project,
     ProjectPlace,
     Session,
@@ -16,7 +19,7 @@ from herdmap.core.models import (
     ShowResult,
     Terminal,
 )
-from herdmap.core.seams import BranchReader, TerminalHost
+from herdmap.core.seams import BranchReader, Plugin, TerminalHost
 from herdmap.data.workset import read_workset
 from herdmap.utils.config import STREAM_NAME_PREFIX, WORKSET_RELATIVE_PATH
 from herdmap.utils.logging import initialise_logger
@@ -71,6 +74,34 @@ def stream_workset(stream: Terminal, root: Terminal) -> FoundWorkset | None:
     return FoundWorkset(goal=goal, inbox_thread=inbox_thread, inbox_folder=inbox_folder)
 
 
+def _extras_of(address: str, contributions: dict[str, PluginContribution]) -> dict[str, JsonValue]:
+    # The session's extras from each plugin that has some, keyed by plugin name.
+    return {
+        plugin_name: contribution.extras[address]
+        for plugin_name, contribution in contributions.items()
+        if address in contribution.extras
+    }
+
+
+def plugin_contributions(
+    plugins: list[Plugin], terminals: list[Terminal]
+) -> dict[str, PluginContribution]:
+    # Each plugin's contribution, by plugin name. A plugin that raises is skipped with a
+    # warning: a plugin never breaks map, show or page.
+    contributions: dict[str, PluginContribution] = {}
+    for plugin in plugins:
+        try:
+            contribution = plugin.contribute(terminals)
+        except Exception as e:  # noqa: BLE001 - a broken plugin must never stop herdmap
+            logger.warning(f"plugin {plugin.name!r} skipped: it failed: {e!r}")
+            continue
+        if not isinstance(contribution, PluginContribution):
+            logger.warning(f"plugin {plugin.name!r} skipped: it returned {type(contribution)}")
+            continue
+        contributions[plugin.name] = contribution
+    return contributions
+
+
 def _depth_of(address: str, places: dict[str, ProjectPlace]) -> int:
     depth = 0
     parent = places[address].parent
@@ -87,6 +118,7 @@ def _session(
     depth: int,
     branch: str | None,
     found: FoundWorkset | None,
+    extras: dict[str, JsonValue],
 ) -> Session:
     return Session(
         address=terminal.address,
@@ -108,6 +140,7 @@ def _session(
             if found is not None and found.inbox_folder is not None
             else None
         ),
+        extras=extras,
     )
 
 
@@ -123,7 +156,11 @@ def _tree_order(root: str, children: dict[str, list[str]]) -> list[str]:
 
 
 def build_map(
-    terminals: list[Terminal], branch_reader: BranchReader, *, include_other: bool
+    terminals: list[Terminal],
+    branch_reader: BranchReader,
+    *,
+    include_other: bool,
+    contributions: dict[str, PluginContribution] | None = None,
 ) -> HerdMap:
     # Projects (an orchestrator and its streams) in the host's order of their orchestrators,
     # then standalone agent sessions, then (with include_other) every other terminal.
@@ -145,6 +182,7 @@ def build_map(
             depth=_depth_of(terminal.address, places),
             branch=branches.branch_of(terminal),
             found=found,
+            extras=_extras_of(terminal.address, contributions or {}),
         )
 
     children: dict[str, list[str]] = {}
@@ -219,15 +257,46 @@ def _select(herd_map: HerdMap, selector: str) -> Project | Session:
     raise SelectorNotFoundError(f"no project label, session address or session name {selector!r}")
 
 
-def read_map(host: TerminalHost, branch_reader: BranchReader, *, include_other: bool) -> HerdMap:
+def read_map_with_contributions(
+    host: TerminalHost,
+    branch_reader: BranchReader,
+    *,
+    include_other: bool,
+    plugins: list[Plugin],
+) -> tuple[HerdMap, dict[str, PluginContribution]]:
+    # The map, with plugin extras on its sessions, and what each plugin contributed. Plugins
+    # see every terminal the host lists. Raises HostError when the host cannot be read.
+    terminals = host.list_terminals()
+    contributions = plugin_contributions(plugins, terminals)
+    herd_map = build_map(
+        terminals, branch_reader, include_other=include_other, contributions=contributions
+    )
+    return herd_map, contributions
+
+
+def read_map(
+    host: TerminalHost,
+    branch_reader: BranchReader,
+    *,
+    include_other: bool,
+    plugins: list[Plugin] | None = None,
+) -> HerdMap:
     # The map of every terminal the host lists. Raises HostError when the host cannot be read.
-    return build_map(host.list_terminals(), branch_reader, include_other=include_other)
+    herd_map, _contributions = read_map_with_contributions(
+        host, branch_reader, include_other=include_other, plugins=plugins or []
+    )
+    return herd_map
 
 
-def show(host: TerminalHost, branch_reader: BranchReader, selector: str) -> ShowResult:
+def show(
+    host: TerminalHost,
+    branch_reader: BranchReader,
+    selector: str,
+    plugins: list[Plugin] | None = None,
+) -> ShowResult:
     # The project or session `selector` names, looked up among every terminal (non-agent and
     # finished ones included). Raises SelectorNotFoundError, AmbiguousSelectorError or HostError.
-    herd_map = read_map(host, branch_reader, include_other=True)
+    herd_map = read_map(host, branch_reader, include_other=True, plugins=plugins)
     selected = _select(herd_map, selector)
     if isinstance(selected, Project):
         return ShownProject(project=selected)

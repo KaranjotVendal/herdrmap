@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Mapping
-from enum import IntEnum
 from typing import NoReturn
 
 import typer
@@ -9,11 +8,14 @@ import typer
 from herdmap.backend.graph import read_graph
 from herdmap.backend.herd_map import read_map, show
 from herdmap.core.errors import AmbiguousSelectorError, HostError, SelectorNotFoundError
+from herdmap.core.exit_codes import ExitCode
 from herdmap.core.models import SessionGraph
-from herdmap.core.seams import AttentionSource, BranchReader, TerminalHost
+from herdmap.core.seams import AttentionSource, BranchReader, CommandContext, Plugin, TerminalHost
 from herdmap.data.attention import ATTENTION_SOURCES, DEFAULT_ATTENTION_SOURCE
 from herdmap.data.git import GitBranchReader
 from herdmap.data.hosts import DEFAULT_HOST, HOSTS
+from herdmap.data.plugins import load_plugins
+from herdmap.data.settings import read_settings
 from herdmap.frontend.page import create_page_server, page_html, serve_until_interrupted
 from herdmap.frontend.render import map_text, show_text
 from herdmap.utils.config import ATTENTION_ENV, HOST_ENV, PAGE_BIND_ADDRESS, PAGE_DEFAULT_PORT
@@ -24,14 +26,7 @@ logger = initialise_logger(__name__)
 _JSON_HELP = "Print JSON (schema in README)."
 
 
-class ExitCode(IntEnum):
-    # Documented in README.md. The codes avoid 1 (an unexpected Python error) and 2 (Typer's
-    # usage errors, such as a bad option or an unknown --host).
-    OK = 0
-    HOST_FAILED = 3
-    NOT_FOUND = 4
-    AMBIGUOUS = 5
-    PORT_UNAVAILABLE = 6
+_BUILT_IN_COMMANDS = frozenset({"map", "show", "page"})
 
 
 def _fail(message: str, exit_code: ExitCode) -> NoReturn:
@@ -40,11 +35,13 @@ def _fail(message: str, exit_code: ExitCode) -> NoReturn:
 
 
 def _host(context: typer.Context) -> TerminalHost:
-    open_host: Callable[[], TerminalHost] = context.obj
-    return open_host()
+    command_context = context.find_object(CommandContext)
+    if command_context is None:
+        raise RuntimeError("herdmap commands run under the root app, which sets CommandContext")
+    return command_context.open_host()
 
 
-def _add_map_command(app: typer.Typer, branch_reader: BranchReader) -> None:
+def _add_map_command(app: typer.Typer, branch_reader: BranchReader, plugins: list[Plugin]) -> None:
     @app.command("map")
     def map_command(
         context: typer.Context,
@@ -55,13 +52,15 @@ def _add_map_command(app: typer.Typer, branch_reader: BranchReader) -> None:
     ) -> None:
         """Show every project (orchestrator and streams) and the standalone sessions."""
         try:
-            herd_map = read_map(_host(context), branch_reader, include_other=include_other)
+            herd_map = read_map(
+                _host(context), branch_reader, include_other=include_other, plugins=plugins
+            )
         except HostError as e:
             _fail(str(e), ExitCode.HOST_FAILED)
         typer.echo(herd_map.model_dump_json(indent=2) if as_json else map_text(herd_map))
 
 
-def _add_show_command(app: typer.Typer, branch_reader: BranchReader) -> None:
+def _add_show_command(app: typer.Typer, branch_reader: BranchReader, plugins: list[Plugin]) -> None:
     @app.command("show")
     def show_command(
         context: typer.Context,
@@ -70,7 +69,7 @@ def _add_show_command(app: typer.Typer, branch_reader: BranchReader) -> None:
     ) -> None:
         """Show one project or one session."""
         try:
-            result = show(_host(context), branch_reader, selector)
+            result = show(_host(context), branch_reader, selector, plugins)
         except HostError as e:
             _fail(str(e), ExitCode.HOST_FAILED)
         except SelectorNotFoundError as e:
@@ -85,6 +84,7 @@ def _add_page_command(
     branch_reader: BranchReader,
     attention_sources: Mapping[str, Callable[[], AttentionSource]],
     default_attention_source: str,
+    plugins: list[Plugin],
 ) -> None:
     @app.command("page")
     def page_command(
@@ -113,7 +113,7 @@ def _add_page_command(
         attention_source = attention_sources[attention]()
 
         def load_graph() -> SessionGraph:
-            return read_graph(host, branch_reader, attention_source)
+            return read_graph(host, branch_reader, attention_source, plugins)
 
         if once:
             try:
@@ -140,9 +140,12 @@ def create_app(
     branch_reader: BranchReader,
     attention_sources: Mapping[str, Callable[[], AttentionSource]],
     default_attention_source: str,
+    plugins: list[Plugin] | None = None,
 ) -> typer.Typer:
     """The herdmap CLI, reading terminals from one of `hosts` (picked by --host) and, for the
-    page, thread attention from one of `attention_sources` (picked by --attention)."""
+    page, thread attention from one of `attention_sources` (picked by --attention). Each of
+    `plugins` adds session extras, card badges and, when it has one, `herdmap <name> ...`."""
+    loaded_plugins = plugins or []
     app = typer.Typer(
         no_args_is_help=True,
         add_completion=False,
@@ -163,12 +166,31 @@ def create_app(
             raise typer.BadParameter(
                 f"unknown host {host!r}; choose one of: {', '.join(hosts)}", param_hint="--host"
             )
-        context.obj = hosts[host]
+        context.obj = CommandContext(open_host=hosts[host])
 
-    _add_map_command(app, branch_reader)
-    _add_show_command(app, branch_reader)
-    _add_page_command(app, branch_reader, attention_sources, default_attention_source)
+    _add_map_command(app, branch_reader, loaded_plugins)
+    _add_show_command(app, branch_reader, loaded_plugins)
+    _add_page_command(
+        app, branch_reader, attention_sources, default_attention_source, loaded_plugins
+    )
+    _add_plugin_commands(app, loaded_plugins)
     return app
+
+
+def _add_plugin_commands(app: typer.Typer, plugins: list[Plugin]) -> None:
+    # Each plugin's sub-app as `herdmap <plugin name> ...`. One that fails to build, or whose
+    # name is a built-in command, is left out with a warning.
+    for plugin in plugins:
+        if plugin.name in _BUILT_IN_COMMANDS:
+            logger.warning(f"plugin {plugin.name!r} commands skipped: the name is a built-in")
+            continue
+        try:
+            group = plugin.command_group()
+        except Exception as e:  # noqa: BLE001 - a broken plugin must never stop herdmap
+            logger.warning(f"plugin {plugin.name!r} commands skipped: {e!r}")
+            continue
+        if group is not None:
+            app.add_typer(group, name=plugin.name)
 
 
 app = create_app(
@@ -177,4 +199,5 @@ app = create_app(
     branch_reader=GitBranchReader(),
     attention_sources=ATTENTION_SOURCES,
     default_attention_source=DEFAULT_ATTENTION_SOURCE,
+    plugins=load_plugins(read_settings()),
 )

@@ -1,9 +1,21 @@
 from __future__ import annotations
 
+from collections.abc import Callable
+from dataclasses import dataclass
 from pathlib import Path
-from typing import Protocol
+from typing import TYPE_CHECKING, Protocol, runtime_checkable
 
-from herdmap.core.models import Attention, Terminal, TerminalDetails, ThreadLink
+from herdmap.core.models import (
+    Attention,
+    PluginContribution,
+    Settings,
+    Terminal,
+    TerminalDetails,
+    ThreadLink,
+)
+
+if TYPE_CHECKING:
+    import typer
 
 
 class TerminalHost(Protocol):
@@ -29,3 +41,28 @@ class AttentionSource(Protocol):
     # not be read (a failure, a timeout, a missing program) is left out, which the page shows
     # as unknown attention. Never raises.
     def thread_attention(self, links: list[ThreadLink]) -> dict[str, Attention]: ...
+
+
+@runtime_checkable
+class Plugin(Protocol):
+    # An add-on found through the "herdmap.plugins" entry point group; the entry point names a
+    # factory called with the user's Settings. `name` keys its session extras and its command
+    # group (`herdmap <name> ...`). `contribute` gets every terminal the host lists, in the
+    # host's order; it may raise, and herdmap then skips the plugin with a warning.
+    @property
+    def name(self) -> str: ...
+
+    def contribute(self, terminals: list[Terminal]) -> PluginContribution: ...
+
+    # The plugin's Typer sub-app, or None when it adds no commands.
+    def command_group(self) -> typer.Typer | None: ...
+
+
+type PluginFactory = Callable[[Settings], Plugin]
+
+
+@dataclass(frozen=True)
+class CommandContext:
+    # What every command, plugin commands included, finds as its Typer context object
+    # (`context.find_object(CommandContext)`): the terminal host the person chose with --host.
+    open_host: Callable[[], TerminalHost]

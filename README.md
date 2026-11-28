@@ -26,27 +26,45 @@ This puts `herdrmap` on your PATH. Installing straight from the git URL
 
 ## Commands
 
-### herdrmap map [--json] [--all]
+### herdrmap map [--json] [--all] [--attention NAME]
 
 A tree per project (the orchestrator, its streams indented under it, a stream's own streams
 indented further), then a `standalone` section with the agent sessions that are in no
 project. With `--all`, an `other` section lists the terminals that are not agent sessions
-(shells, dev servers, finished terminals).
+(shells, dev servers, finished terminals, and view tabs as `view of <stream>`).
 
 Columns: address, name (else the space / tab it sits in, else its folder name), agent, state
-(the agent's status, or `finished`), branch (`-` when none) and the stream's goal.
+(the agent's status, or `finished`), branch (`-` when none) and the stream's goal. A session
+that needs you says so after its state: `blocked, needs you` or `error, needs you` (its agent
+is stuck), `idle, needs you (2 questions)` or `(1 action)` (its Inbox thread asks something).
 
 ```
 acme-shop
-  t7                acme-lead        claude-code  idle     main
-    t48             stream-checkout  claude-code  working  checkout-flow  Ship the one-page checkout.
-      build-box/t3  stream-build     claude-code  idle     -
+  t7                acme-lead        claude-code  blocked, needs you            -
+    t48             stream-checkout  claude-code  working                       checkout-flow  Ship the one-page checkout.
+      build-box/t3  stream-build     claude-code  idle, needs you (1 question)  -
 
 standalone
-  t30               docs-site        pi           idle     main
+  t30               docs-site        pi           idle                          main
 ```
 
-### herdrmap show <selector> [--json]
+`--attention` (or `HERDRMAP_ATTENTION`) picks where Inbox attention comes from, as for the
+page: `plannotator` (default) or `none`. It is read once per map (one `read_thread` per
+project folder, in parallel), for the live agent sessions with a linked thread. A failed or
+slow read leaves attention unknown with one warning; the map still prints.
+
+A live agent session on this machine whose folder is gone, or is no longer in a git work tree
+(a removed or pruned worktree), gets one
+warning line on stderr, for example
+`herdrmap: warning: t48 (stream-checkout): folder /home/dev/acme-shop-checkout no longer exists`.
+A folder that was never in a repository is fine. "No longer in a work tree" means a `.git` file
+whose gitdir target is gone, or git saying "not a git repository" for a folder with a `.git`
+at or above it; any other git failure (dubious ownership, a corrupt index) is treated as
+unknown and not warned about. Each folder is checked once, only when it has no branch, with
+`git --no-optional-locks rev-parse --is-inside-work-tree` (3 seconds), and only by `map` and
+`show` (not by the page, `link`, `unlink` or `start`).
+
+### herdrmap show <selector> [--json] [--attention NAME]
 
 Shows one project or one session. The selector is tried, in order, as a session address
 (`t48`, `build-box/t3`), a project label (`acme-shop`), then an exact session name
@@ -57,12 +75,20 @@ address instead.
 
 ```
 $ herdrmap show t48
-t48  stream-checkout  claude-code  working  checkout-flow  Ship the one-page checkout.
+t48  stream-checkout  claude-code  idle, needs you (1 question)  checkout-flow  Ship the one-page checkout.
   role: stream
   project: acme-shop
   parent: t7
   folder: /home/dev/acme-shop-checkout
+  inbox thread: msg_01EXAMPLE
+  attention: 1 open question, 0 actions
+  needs you: open question
 ```
+
+`inbox thread` and `attention` appear for a session with a linked thread (`attention: unknown`
+when it could not be read), `needs you` (`blocked`, `error`, `open question` or
+`open action`) when it applies, and `view of` for a view tab. A missing or stale folder is
+marked after the folder and warned about on stderr, as for `map`.
 
 ### herdrmap page [--port N] [--once] [--attention NAME]
 
@@ -76,8 +102,9 @@ The page draws one tree per project (projects only; a "standalone sessions" togg
 header adds the standalone sessions). Each session is a card:
 
 - HEAD when it has live agent children, otherwise THREAD.
-- One status pill, the first that applies: **Needs you** (its linked Inbox thread has open
-  questions or action items), **Building** (its agent is working), **Waiting n/m** (a HEAD with
+- One status pill, the first that applies: **Needs you** (its agent says it is blocked or hit an
+  error, or its linked Inbox thread has open questions or action items; the pill names which:
+  "Needs you: blocked", "error", "question" or "action"), **Building** (its agent is working), **Waiting n/m** (a HEAD with
   m live agent children, n of them done, n below m), then **Done** (its agent reported done)
   or **Idle** (anything else). A HEAD whose children are all done is not waiting: it shows its
   own Done or Idle.
@@ -91,21 +118,27 @@ header adds the standalone sessions). Each session is a card:
   to its parent (a head waiting on a head).
 - Needs-you cards have an orange border; building cards a blue one.
 
-A stream links to its Inbox thread through an `Inbox thread: msg_...` line in its workset
-(anything after the id, such as `(thread name ...)`, is ignored). Attention is read with
+A stream links to its Inbox thread through a line in its workset labelled "Inbox thread": after
+any list bullet or heading marks, the line starts with "Inbox thread" (in bold or not,
+optionally followed by a word or two) and a colon, as in `Inbox thread: msg_...`,
+`- Inbox thread owned: msg_... (name ...)` or ``**Inbox thread:** `msg_...` ``. The first such
+line with a `msg_...` id wins, and the first id on it. Only when no labelled line has an id
+does any line that mentions "Inbox thread" (any case) and has an id count, so a goal that
+mentions another thread does not win over the stream's own label line. Attention is read with
 `--attention` (or `HERDRMAP_ATTENTION`): `plannotator` (default) runs
 `plannotator inbox call read_thread '{"asked_by": "anyone", "project_path": <folder>}'` once
 per project folder, where the folder is the one whose workset named the thread; `none` reads
 nothing. A failed, slow (10 seconds) or missing read leaves that attention unknown and logs a
-warning; the page still draws. Titles and models come from one `hc get <address> --json` per
-project session (several at once, 3 seconds each).
+warning (once per run); the page still draws. Titles and models come from the same hc snapshot
+the terminals come from (see Hosts); only when that snapshot could not be read does herdrmap ask
+`hc get <address> --json` per project session (several at once, 3 seconds each).
 
 `GET /graph.json` returns the graph (a host failure gives HTTP 503 with
-`{"version": 1, "error": "..."}`):
+`{"version": 2, "error": "..."}`):
 
 ```json
 {
-  "version": 1,
+  "version": 2,
   "projects": [
     {
       "label": "acme-shop",
@@ -130,7 +163,7 @@ A card:
   "title": "Ship the one-page checkout.",
   "agent": "claude-code",
   "model": "opus",
-  "status": {"kind": "waiting", "done_children": 1, "live_children": 2},
+  "status": {"kind": "waiting", "done_children": 1, "live_children": 2, "reason": null},
   "unblocks": 1,
   "project": "acme-shop",
   "parent": "t7",
@@ -142,7 +175,8 @@ A card:
 ```
 
 `kind` is `head` or `thread`; `status.kind` is `needs_you`, `building`, `waiting`, `idle` or
-`done` (the child counts are null unless it is `waiting`); `badges` are the plugins' short labels (`tone` is `neutral`, `good` or `warn`). `attention` is null when the
+`done` (the child counts are null unless it is `waiting`; `reason` is null unless it is
+`needs_you`, then `blocked`, `error`, `open_question` or `open_action`); `badges` are the plugins' short labels (`tone` is `neutral`, `good` or `warn`). `attention` is null when the
 session has no linked thread or its thread could not be read; `project` is null for a
 standalone card. Cards are in tree order, each right after its parent.
 
@@ -173,15 +207,16 @@ hc labels on the terminal (`herdrmap.parent`, `herdrmap.inbox-thread`, and the m
   another machine it is passed on unchanged and must be absolute (a usage error otherwise).
   Like any hc child it ends when its orchestrator ends. The name is 1-32 characters of
   `a-z 0-9 - _`. It prints the new address; `--json` prints
-  `{"version": 1, "address": ..., "name": ..., "parent": ..., "cwd": ...}`.
+  `{"version": 2, "address": ..., "name": ..., "parent": ..., "cwd": ...}`.
 
 A linked Inbox thread comes before a workset's "Inbox thread:" line, on the page as well; its
 project folder is the orchestrator's, else the session's own (the local one), as for worksets.
 
-How herdrmap reads links cheaply: `hc ls --json` does not carry labels, and `hc ls --label`
-only matches an exact value. So every link also sets the fixed marker `herdrmap.linked=1`; one
-`hc ls --all --json --label herdrmap.linked=1` finds the linked terminals, and one `hc get` each
-reads their labels. Without links, that is one extra listing per command.
+How herdrmap reads links: the hc snapshot (see Hosts) carries every terminal's labels, so
+links are read from it directly, marker or not. Every link still sets the fixed marker
+`herdrmap.linked=1`: the fallback read (`hc ls --json` carries no labels, and `hc ls --label`
+only matches an exact value) uses one `hc ls --all --json --label herdrmap.linked=1` to find the
+linked terminals and one `hc get` each to read their labels.
 
 ### Global option: --host
 
@@ -191,9 +226,20 @@ error.
 
 ## How sessions are placed
 
-- Only agent sessions take part: a terminal whose agent reports a status, or whose program is
-  a known agent (`claude-code`, `claude`, `pi`) that has not reported yet. Shells, dev
-  servers and the like never join a project.
+- Only agent sessions take part: a terminal whose agent reports a status, whose program is
+  a known agent (`claude-code`, `claude`, `pi`) that has not reported yet, or whose
+  foreground program is one. The foreground program counts when its basename is a known agent
+  (`claude --resume` run from a shell, which hc may still list as `zsh` with no status), or
+  when it is `node` or `bun` and its script (the first argument that is not an option) has a
+  known agent's basename or ends in a known entry point (`.../claude-code/cli.js`,
+  `.../pi-coding-agent/dist/cli.js`). Nothing else on the command line is looked at. Such a
+  session shows the agent it runs (`claude`) rather than the shell, whatever status it reports. Shells, dev servers and
+  the like never join a project.
+- A view tab is never a session: a terminal labelled `view-of=<stream>`, or whose foreground
+  program is `hc attach <terminal>`. hc reports it as the agent it shows, with that agent's
+  status, but herdrmap gives it the role `view`: never a stream, never standalone, never a
+  parent. With `--all` it is listed under `other` as `view of <stream>` (the label's value,
+  else the attach target, as written: a name or an address).
 - A session's parent is the terminal that started it, as the host reports it. A parent that is
   gone, finished or not an agent session counts as no parent.
 - An orchestrator has live agent children and no live parent; a stream has a live parent; any
@@ -209,19 +255,33 @@ error.
   `### Must`, `- Ship it.` gives "Ship it."), cut to 120 characters.
 - The branch is read once per distinct local folder, for live agent sessions only, with a 3
   second limit. Sessions on another machine never get a branch.
+- A live agent session needs you when its agent says `blocked` or `error` (first), or its
+  linked Inbox thread has open questions, then open action items.
 - Finished terminals never join a project and never count as a parent; they appear only in
   `other` (with `--all`) and can be found with `show`.
 
 ## JSON
 
-Both commands print an object with `"version": 1`. The version changes only when a key is
-removed or changes meaning; new keys may appear without a bump.
+Both commands print an object with `"version": 2` (as do `link`, `unlink` and `start` with
+`--json`, and the page's `/graph.json`). The version changes only when a key is removed or
+changes meaning; new keys may appear without a bump. `worktree ls --json` has its own version,
+still 1.
+
+Changes from version 1:
+
+- `needs_you` (new on sessions) and the card status `needs_you` also cover an agent that says
+  `blocked` or `error`, not only open Inbox questions or actions; the card status gains
+  `reason`.
+- `agent` can name the agent running in a terminal's foreground (`claude`) where version 1
+  showed the program the host names (`zsh`).
+- `role` has the new value `view`, for view tabs, which version 1 listed as sessions.
+- New session keys: `attention`, `needs_you`, `view_of`, `folder_problem`.
 
 `herdrmap map --json`:
 
 ```json
 {
-  "version": 1,
+  "version": 2,
   "projects": [
     {
       "label": "acme-shop",
@@ -256,6 +316,10 @@ A session:
   "goal": "Ship the one-page checkout.",
   "inbox_thread": "msg_01EXAMPLE",
   "inbox_folder": "/home/dev/acme-shop",
+  "attention": {"open_questions": 1, "actions": 0},
+  "needs_you": "open_question",
+  "view_of": null,
+  "folder_problem": null,
   "extras": {
     "worktree": {"path": "/home/dev/acme-shop-checkout", "repo": "acme-shop", "branch": "checkout-flow",
                  "is_main": false, "uncommitted": 2, "ahead": 3, "merged": false}
@@ -270,23 +334,27 @@ A session:
 | `place` | Where the host shows it (`space`, `tab`, each nullable), or null. |
 | `cwd` | The folder it started in. |
 | `machine` | null on this machine, else the other machine's name. |
-| `agent` | The program the host names, or null. |
+| `agent` | The program the host names, or null; the agent running in the foreground when the host names a shell that resumed one. |
 | `status` | `idle`, `working`, `blocked`, `done`, `error`, `none` (reports none) or `unknown`. |
 | `state` | `live` or `finished`. |
-| `role` | `orchestrator`, `stream` or `standalone`. |
+| `role` | `orchestrator`, `stream`, `standalone` or `view` (a view tab, only in `other`). |
 | `parent` | The live parent's address, or null. |
 | `depth` | 0 for an orchestrator or a session outside a project, 1 for its streams, and so on. |
 | `branch` | The checked-out git branch, or null. |
 | `goal` | A stream's workset goal, or null. |
 | `inbox_thread` | A stream's Inbox thread id from its workset, or null. |
 | `inbox_folder` | The folder whose workset named that thread (the thread's project), or null. |
+| `attention` | `{"open_questions", "actions"}` of its Inbox thread, or null (no thread, not read, or `--attention none`). |
+| `needs_you` | `blocked`, `error`, `open_question`, `open_action` or null; set for live agent sessions only. |
+| `view_of` | For a view tab, the session it shows (a name or an address as written), else null. |
+| `folder_problem` | `missing`, `not_a_work_tree` or null; checked for live agent sessions on this machine. |
 | `extras` | What plugins add, keyed by plugin name (`{}` without plugins). Additive: a plugin's keys may grow without a version change. |
 
 `herdrmap show --json` prints either a project or a session:
 
 ```json
-{"version": 1, "kind": "project", "project": {"label": "acme-shop", "root": "t7", "sessions": [...]}}
-{"version": 1, "kind": "session", "session": {<session>}, "project": "acme-shop"}
+{"version": 2, "kind": "project", "project": {"label": "acme-shop", "root": "t7", "sessions": [...]}}
+{"version": 2, "kind": "session", "session": {<session>}, "project": "acme-shop"}
 ```
 
 For a session, `project` is the label of its project, or null when it is in none.
@@ -316,9 +384,18 @@ Errors go to stderr as one line; stdout stays empty.
 
 herdrmap reads terminals through one small seam, `TerminalHost` (in `src/herdrmap/core/seams.py`).
 
-- `hc` (herdr-core): the only host today. herdrmap runs `hc ls --all --json` (`--all` so
-  finished terminals are listed too) and, for the page, `hc get <address> --json`; nothing
-  else.
+- `hc` (herdr-core): the only host today. herdrmap runs `hc events --json`, reads its first
+  line (a snapshot of every terminal here and on connected machines, finished ones too, with
+  labels, command line, foreground program and title) within 5 seconds, and then stops it (it
+  is killed and reaped on every path; a helper that keeps its output open cannot hang the
+  read). That one read gives the map, the links and the page's titles and models. When it fails
+  (an error, no line in time, a line that is not a snapshot) herdrmap warns once and falls back
+  to `hc ls --all --json`, the link-marker listing and `hc get` per linked terminal (and per
+  project session for the page). A snapshot read that timed out, could not start or printed
+  something that is not a snapshot is not tried again for the rest of that run, so the page
+  does not pay 5 seconds on each refresh. In the fallback, view tabs and resumed shells cannot
+  be told apart, since `hc ls` carries no labels and no foreground program. Writes (`link`,
+  `unlink`, `start`) are unchanged.
 - Rex: planned, behind the same seam. It will be one more adapter; nothing else changes.
 
 ### Adding a host

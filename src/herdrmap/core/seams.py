@@ -7,6 +7,7 @@ from typing import TYPE_CHECKING, Protocol, runtime_checkable
 
 from herdrmap.core.models import (
     Attention,
+    FolderProblem,
     PluginContribution,
     Settings,
     Terminal,
@@ -22,7 +23,8 @@ class TerminalHost(Protocol):
     # A program that runs terminals and can list them. Read-only here: herdrmap never starts,
     # stops or messages a terminal through it. An adapter returns terminals in the host's
     # natural order (it decides cycle cuts and listing order), resolves each parent to a full
-    # address, and raises HostError when the host cannot be read.
+    # address, and raises HostError when the host cannot be read. It fills each terminal's
+    # labels, foreground program and view_of when the host can tell them.
     def list_terminals(self) -> list[Terminal]: ...
 
     # Title and model for each of `addresses` the host can describe; a terminal it cannot
@@ -49,6 +51,10 @@ class BranchReader(Protocol):
     # The checked-out branch of a local folder; None outside a repository, on a detached HEAD,
     # or when the read fails or times out.
     def current_branch(self, folder: Path) -> str | None: ...
+
+    # What is wrong with a local folder (gone, or no longer a git work tree); None when nothing
+    # is, when it was never in a repository, or when the read fails or times out. Read only.
+    def folder_problem(self, folder: Path) -> FolderProblem | None: ...
 
 
 class AttentionSource(Protocol):

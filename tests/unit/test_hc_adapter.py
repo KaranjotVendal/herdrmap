@@ -1,20 +1,31 @@
 from __future__ import annotations
 
+import contextlib
 import json
+import logging
+import os
+import signal
 import stat
+import time
 from pathlib import Path
 
 import pytest
+from herdrmap_fakes import RecordingHandler
 
 from herdrmap.core.errors import HostError
 from herdrmap.core.models import AgentStatus, Place, TerminalDetails, TerminalState
 from herdrmap.data.hc import (
     HcTerminalHost,
+    LineFailure,
+    attach_target,
     details_from_entry,
+    first_line,
     model_from_argv,
     place_from_where,
+    snapshot_from_line,
     terminals_from_listing,
     title_from,
+    view_of,
 )
 
 
@@ -77,6 +88,10 @@ def test_an_entry_maps_to_a_host_neutral_terminal() -> None:
         "parent": None,
         "linked_parent": None,
         "inbox_thread": None,
+        "labels": {},
+        "foreground_argv": [],
+        "view_of": None,
+        "details": None,
     }
 
 
@@ -250,3 +265,336 @@ def test_terminals_are_described_one_get_each_and_failures_left_out(tmp_path: Pa
     details = HcTerminalHost(binary=str(stand_in)).describe_terminals(["t1", "t2", "t3"])
 
     assert details == {"t1": TerminalDetails(title="Lead the shop", model="opus")}
+
+
+def _snapshot_entry(address: str, **fields: object) -> dict[str, object]:
+    # One terminal as the first line of `hc events --json` carries it (hc's Terminal schema).
+    return {
+        "address": address,
+        "argv": ["zsh", "-l"],
+        "cwd": "/home/dev/acme-shop",
+        "state": "live",
+        "labels": {"where": "acme-shop / 1"},
+        "name": None,
+        "parent": None,
+        "status": None,
+        "title": "",
+        "foreground": {
+            "argv": ["zsh", "-l"],
+            "cwd": "/home/dev/acme-shop",
+            "name": "zsh",
+            "pid": 1,
+        },
+        **fields,
+    }
+
+
+def _snapshot_line(*entries: dict[str, object]) -> str:
+    return json.dumps({"channel": None, "seq": 42, "terminals": list(entries)}) + "\n"
+
+
+def test_a_snapshot_entry_carries_labels_links_foreground_and_details() -> None:
+    snapshot = snapshot_from_line(
+        _snapshot_line(
+            _snapshot_entry(
+                "build-box/t13",
+                name="stream-checkout",
+                argv=["claude", "--model", "opus"],
+                parent="t5",
+                status={"app": "claude-code", "state": "working"},
+                title="\u2733 Checkout work",
+                labels={
+                    "where": "acme-shop / 7",
+                    "herdrmap.linked": "1",
+                    "herdrmap.parent": "t7",
+                    "herdrmap.inbox-thread": "msg_01A",
+                },
+                foreground={
+                    "argv": ["claude", "--model", "opus"],
+                    "cwd": "/home/dev/acme-shop",
+                    "name": "2.1.0",
+                    "pid": 7,
+                },
+            ),
+            _snapshot_entry("build-box/t5"),
+        )
+    )
+
+    assert snapshot is not None
+    terminal = next(terminal for terminal in snapshot if terminal.address.endswith("13"))
+    assert terminal.model_dump() == {
+        "address": "build-box/t13",
+        "name": "stream-checkout",
+        "place": {"space": "acme-shop", "tab": "7"},
+        "cwd": Path("/home/dev/acme-shop"),
+        "machine": "build-box",
+        "agent": "claude-code",
+        "status": AgentStatus.WORKING,
+        "state": TerminalState.LIVE,
+        "parent": "build-box/t5",
+        "linked_parent": "t7",
+        "inbox_thread": "msg_01A",
+        "labels": {
+            "where": "acme-shop / 7",
+            "herdrmap.linked": "1",
+            "herdrmap.parent": "t7",
+            "herdrmap.inbox-thread": "msg_01A",
+        },
+        "foreground_argv": ["claude", "--model", "opus"],
+        "view_of": None,
+        "details": {"title": "Checkout work", "model": "opus"},
+    }
+
+
+@pytest.mark.parametrize(
+    "fields, expected_agent, expected_status",
+    [
+        ({"status": {"app": "pi", "state": "done"}}, "pi", AgentStatus.DONE),
+        ({"status": None, "argv": ["/bin/zsh", "-l"]}, "zsh", AgentStatus.NONE),
+        ({"status": {"state": "blocked"}, "argv": ["claude"]}, "claude", AgentStatus.BLOCKED),
+        ({"status": {"app": "pi", "state": "napping"}}, "pi", AgentStatus.UNKNOWN),
+        ({"status": None, "argv": []}, None, AgentStatus.NONE),
+    ],
+    ids=["status-app", "program-basename", "status-without-app", "unlisted-state", "no-argv"],
+)
+def test_a_snapshot_entry_names_its_agent_as_hc_ls_does(
+    fields: dict[str, object], expected_agent: str | None, expected_status: AgentStatus
+) -> None:
+    snapshot = snapshot_from_line(_snapshot_line(_snapshot_entry("t1", **fields)))
+
+    assert snapshot is not None
+    [terminal] = snapshot
+    assert (terminal.agent, terminal.status) == (expected_agent, expected_status)
+
+
+@pytest.mark.parametrize(
+    "line",
+    [
+        "not json\n",
+        json.dumps({"terminals": []}) + "\n",
+        json.dumps({"seq": True, "terminals": []}) + "\n",
+        json.dumps({"seq": 1, "terminals": {}}) + "\n",
+        json.dumps({"jsonrpc": "2.0", "method": "event", "params": {}}) + "\n",
+        json.dumps([1, 2]) + "\n",
+    ],
+    ids=["invalid-json", "no-seq", "boolean-seq", "terminals-not-a-list", "an-event", "a-list"],
+)
+def test_a_line_that_is_not_a_snapshot_is_none(line: str) -> None:
+    assert snapshot_from_line(line) is None
+
+
+@pytest.mark.parametrize(
+    "argv, expected",
+    [
+        (["hc", "attach", "stream-checkout"], "stream-checkout"),
+        (["/usr/local/bin/hc", "attach", "build-box/t13"], "build-box/t13"),
+        (["hc", "attach", "--observe", "--history", "50", "t48"], "t48"),
+        (["hc", "attach"], None),
+        (["hc", "ls", "--json"], None),
+        (["claude", "attach", "t48"], None),
+        ([], None),
+    ],
+    ids=[
+        "by-name",
+        "full-path-remote",
+        "with-options",
+        "no-target",
+        "other-command",
+        "not-hc",
+        "empty",
+    ],
+)
+def test_attach_target(argv: list[str], expected: str | None) -> None:
+    assert attach_target(argv) == expected
+
+
+@pytest.mark.parametrize(
+    "labels, foreground_argv, expected",
+    [
+        ({"view-of": "stream-checkout"}, ["zsh"], "stream-checkout"),
+        ({}, ["hc", "attach", "stream-checkout"], "stream-checkout"),
+        ({"view-of": "stream-checkout"}, ["hc", "attach", "t48"], "stream-checkout"),
+        ({"view-of": ""}, ["zsh"], None),
+        ({}, ["claude", "--resume"], None),
+    ],
+    ids=["label", "attach", "label-wins", "empty-label", "not-a-view"],
+)
+def test_a_view_tab_is_found_by_its_label_or_its_attach(
+    labels: dict[str, str], foreground_argv: list[str], expected: str | None
+) -> None:
+    assert view_of(labels, foreground_argv) == expected
+
+
+def _script(folder: Path, body: str) -> Path:
+    script = folder / "hc"
+    script.write_text(f"#!/bin/sh\n{body}\n")
+    script.chmod(script.stat().st_mode | stat.S_IXUSR)
+    return script
+
+
+def _is_running(pid: int) -> bool:
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    return True
+
+
+def test_the_snapshot_is_one_line_read_and_then_the_command_is_stopped(tmp_path: Path) -> None:
+    # A stand-in hc whose `events --json` prints a snapshot line and then hangs, as the real
+    # one does while it waits for events. It records every call and its own process id.
+    calls = tmp_path / "calls.txt"
+    pid_file = tmp_path / "events.pid"
+    line = _snapshot_line(_snapshot_entry("t1"), _snapshot_entry("t2", state="finished"))
+    stand_in = _script(
+        tmp_path,
+        f'printf "%s\\n" "$*" >> {calls}\n'
+        '[ "$*" = "events --json" ] || exit 9\n'
+        f"echo $$ > {pid_file}\n"
+        f"cat <<'SNAPSHOT'\n{line}SNAPSHOT\n"
+        "exec sleep 30",
+    )
+
+    started = time.monotonic()
+    terminals = HcTerminalHost(binary=str(stand_in)).list_terminals()
+
+    assert time.monotonic() - started < 10
+    assert [(terminal.address, terminal.state) for terminal in terminals] == [
+        ("t1", TerminalState.LIVE),
+        ("t2", TerminalState.FINISHED),
+    ]
+    assert calls.read_text().splitlines() == ["events --json"]
+    assert not _is_running(int(pid_file.read_text()))
+
+
+@pytest.mark.parametrize(
+    "events_body",
+    ["echo 'events are down' >&2; exit 1", "echo $$ > {pid_file}; exec sleep 30", "echo '{{}}'"],
+    ids=["fails", "hangs-without-a-line", "not-a-snapshot"],
+)
+def test_without_a_snapshot_the_listing_is_read_with_one_warning(
+    tmp_path: Path, events_body: str
+) -> None:
+    pid_file = tmp_path / "events.pid"
+    listing = _listing(_entry("t1"), _entry("t2", state="finished"))
+    stand_in = _script(
+        tmp_path,
+        'if [ "$1" = "events" ]; then\n'
+        f"  {events_body.format(pid_file=pid_file)}\n"
+        "fi\n"
+        '[ "$*" = "ls --all --json" ] || { echo \'{"terminals": []}\'; exit 0; }\n'
+        f"cat <<'LISTING'\n{listing}\nLISTING",
+    )
+    handler = RecordingHandler()
+    hc_logger = logging.getLogger("herdrmap.data.hc")
+    hc_logger.addHandler(handler)
+    host = HcTerminalHost(binary=str(stand_in), snapshot_timeout=0.5)
+    try:
+        first = host.list_terminals()
+        second = host.list_terminals()
+    finally:
+        hc_logger.removeHandler(handler)
+
+    assert [terminal.address for terminal in first] == ["t1", "t2"]
+    assert second == first
+    warnings = [
+        record.getMessage() for record in handler.records if record.levelno == logging.WARNING
+    ]
+    assert [message for message in warnings if "falling back" in message] == [
+        f"{stand_in} events --json gave no snapshot; falling back to {stand_in} ls --all --json"
+    ]
+    if pid_file.exists():
+        assert not _is_running(int(pid_file.read_text()))
+
+
+def _hc_with_events(folder: Path, events_body: str) -> tuple[Path, Path]:
+    # A stand-in hc that records every call; `events` runs `events_body`, `ls` lists one
+    # terminal (and no linked ones).
+    calls = folder / "calls.txt"
+    listing = _listing(_entry("t1"))
+    stand_in = _script(
+        folder,
+        f'printf "%s\\n" "$*" >> {calls}\n'
+        'if [ "$1" = "events" ]; then\n'
+        f"  {events_body}\n"
+        "fi\n"
+        '[ "$*" = "ls --all --json" ] || { echo \'{"terminals": []}\'; exit 0; }\n'
+        f"cat <<'LISTING'\n{listing}\nLISTING",
+    )
+    return stand_in, calls
+
+
+def test_a_helper_holding_the_output_open_does_not_hang_the_read(tmp_path: Path) -> None:
+    # `events` forks a helper that inherits stdout and keeps it open after hc itself is
+    # killed, and prints nothing: herdrmap must give up on the reader and fall back.
+    helper_pid = tmp_path / "helper.pid"
+    stand_in, _calls = _hc_with_events(
+        tmp_path, f"sleep 30 & echo $! > {helper_pid}; exec sleep 30"
+    )
+    handler = RecordingHandler()
+    hc_logger = logging.getLogger("herdrmap.data.hc")
+    hc_logger.addHandler(handler)
+    try:
+        started = time.monotonic()
+        terminals = HcTerminalHost(binary=str(stand_in), snapshot_timeout=0.5).list_terminals()
+        elapsed = time.monotonic() - started
+    finally:
+        hc_logger.removeHandler(handler)
+        if helper_pid.exists():
+            with contextlib.suppress(ProcessLookupError):
+                os.kill(int(helper_pid.read_text()), signal.SIGKILL)
+
+    assert [terminal.address for terminal in terminals] == ["t1"]
+    assert elapsed < 6
+    assert any("still held open" in record.getMessage() for record in handler.records)
+
+
+@pytest.mark.parametrize(
+    "events_body, expected_events_calls",
+    [
+        ("exec sleep 30", 1),
+        ("echo 'not a snapshot'; exit 0", 1),
+        ("echo 'events are down' >&2; exit 1", 2),
+    ],
+    ids=["timed-out-is-not-retried", "unusable-is-not-retried", "a-quick-failure-is-retried"],
+)
+def test_a_slow_or_unusable_snapshot_is_not_tried_again_by_the_same_host(
+    tmp_path: Path, events_body: str, expected_events_calls: int
+) -> None:
+    stand_in, calls = _hc_with_events(tmp_path, events_body)
+    host = HcTerminalHost(binary=str(stand_in), snapshot_timeout=0.5)
+
+    host.list_terminals()
+    started = time.monotonic()
+    host.list_terminals()
+
+    assert calls.read_text().splitlines().count("events --json") == expected_events_calls
+    assert time.monotonic() - started < 0.5
+
+
+def test_a_missing_program_is_not_tried_again(tmp_path: Path) -> None:
+    host = HcTerminalHost(binary=str(tmp_path / "no-such-hc"))
+
+    for _attempt in range(2):
+        with pytest.raises(HostError):
+            host.list_terminals()
+
+    assert first_line([str(tmp_path / "no-such-hc")], 1.0) is LineFailure.START
+
+
+def test_snapshot_terminals_carry_their_page_details(tmp_path: Path) -> None:
+    calls = tmp_path / "calls.txt"
+    line = _snapshot_line(
+        _snapshot_entry("t1", title="Lead the shop", argv=["claude", "--model", "opus"])
+    )
+    stand_in = _script(
+        tmp_path,
+        f'printf "%s\\n" "$*" >> {calls}\n'
+        '[ "$1" = "events" ] || exit 1\n'
+        f"cat <<'SNAPSHOT'\n{line}SNAPSHOT",
+    )
+
+    [terminal] = HcTerminalHost(binary=str(stand_in)).list_terminals()
+
+    assert terminal.details == TerminalDetails(title="Lead the shop", model="opus")
+    assert calls.read_text().splitlines() == ["events --json"]

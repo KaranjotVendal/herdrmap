@@ -10,7 +10,14 @@ from herdrmap_fakes import FakeAttentionSource, FakeBranchReader, FakeTerminalHo
 from typer.testing import CliRunner, Result
 
 from herdrmap.core.errors import HostError
-from herdrmap.core.models import AgentStatus, Place, Terminal, TerminalState
+from herdrmap.core.models import (
+    AgentStatus,
+    Attention,
+    FolderProblem,
+    Place,
+    Terminal,
+    TerminalState,
+)
 from herdrmap.frontend.app import create_app
 from herdrmap.utils.config import ATTENTION_ENV, HOST_ENV
 
@@ -89,7 +96,7 @@ def test_map_json_has_a_version_and_the_documented_shape(
 ) -> None:
     document = json.loads(_invoke(*args).stdout)
 
-    assert document["version"] == 1
+    assert document["version"] == 2
     assert set(document) == {"version", "projects", "standalone", "other"}
     [project] = document["projects"]
     assert (project["label"], project["root"]) == ("acme-shop", "t7")
@@ -118,7 +125,7 @@ def test_show_finds_a_project_label_an_address_or_an_exact_name(
 
     document = json.loads(result.stdout)
     assert result.exit_code == 0
-    assert document["version"] == 1
+    assert document["version"] == 2
     assert document["kind"] == expected_kind
     found = (
         document["project"]["label"]
@@ -241,3 +248,120 @@ def test_page_on_a_port_in_use_exits_6() -> None:
 
     assert result.exit_code == 6
     assert f"127.0.0.1:{port}" in result.stderr
+
+
+_INBOX_ATTENTION = {"msg_01A": Attention(open_questions=2, actions=0)}
+_NEEDS_YOU_TERMINALS = [
+    make_terminal(
+        "t7",
+        name="acme-lead",
+        place=Place(space="acme-shop"),
+        cwd=_SHOP,
+        status=AgentStatus.BLOCKED,
+    ),
+    make_terminal(
+        "t48", name="stream-checkout", cwd=_CHECKOUT, parent="t7", inbox_thread="msg_01A"
+    ),
+    make_terminal("t60", name="checkout-view", cwd=_SHOP, view_of="stream-checkout"),
+]
+
+
+def _invoke_with(
+    *args: str,
+    terminals: list[Terminal],
+    problems: dict[Path, FolderProblem] | None = None,
+) -> Result:
+    app = create_app(
+        hosts={"fake": lambda: FakeTerminalHost(terminals=terminals)},
+        default_host="fake",
+        branch_reader=FakeBranchReader(branches=_BRANCHES, problems=problems or {}),
+        attention_sources={
+            "inbox": lambda: FakeAttentionSource(attention=_INBOX_ATTENTION),
+            "none": FakeAttentionSource,
+        },
+        default_attention_source="inbox",
+    )
+    return runner.invoke(app, ["--host", "fake", *args])
+
+
+def test_map_marks_the_sessions_that_need_you_and_lists_views_under_other() -> None:
+    result = _invoke_with("map", "--all", terminals=_NEEDS_YOU_TERMINALS)
+
+    assert result.exit_code == 0
+    assert result.stdout.splitlines() == [
+        "acme-shop",
+        "  t7     acme-lead        claude-code  blocked, needs you             main",
+        "    t48  stream-checkout  claude-code  idle, needs you (2 questions)  checkout-flow",
+        "",
+        "other",
+        "  t60    checkout-view    claude-code  idle                           -              view of stream-checkout",
+    ]
+
+
+@pytest.mark.parametrize(
+    "attention, expected_needs_you, expected_attention",
+    [
+        ("inbox", "open_question", {"open_questions": 2, "actions": 0}),
+        ("none", None, None),
+    ],
+    ids=["attention-read", "attention-off"],
+)
+def test_map_json_carries_attention_needs_you_and_views(
+    attention: str, expected_needs_you: str | None, expected_attention: dict[str, int] | None
+) -> None:
+    result = _invoke_with(
+        "map", "--json", "--all", "--attention", attention, terminals=_NEEDS_YOU_TERMINALS
+    )
+
+    document = json.loads(result.stdout)
+    orchestrator, stream = document["projects"][0]["sessions"]
+    assert (orchestrator["needs_you"], orchestrator["attention"]) == ("blocked", None)
+    assert (stream["needs_you"], stream["attention"]) == (expected_needs_you, expected_attention)
+    [view] = document["other"]
+    assert (view["role"], view["view_of"], view["needs_you"]) == ("view", "stream-checkout", None)
+
+
+def test_show_prints_the_inbox_thread_and_its_attention() -> None:
+    result = _invoke_with("show", "t48", terminals=_NEEDS_YOU_TERMINALS)
+
+    assert result.exit_code == 0
+    lines = result.stdout.splitlines()
+    assert "  inbox thread: msg_01A" in lines
+    assert "  attention: 2 open questions, 0 actions" in lines
+    assert "  needs you: open question" in lines
+
+
+@pytest.mark.parametrize(
+    "args", [["map"], ["map", "--json"], ["show", "t48"]], ids=["map", "map-json", "show"]
+)
+def test_a_missing_folder_is_a_warning_on_stderr_and_a_json_field(args: list[str]) -> None:
+    gone = Path("/home/dev/acme-shop-gone")
+    terminals = [
+        make_terminal("t7", name="acme-lead", place=Place(space="acme-shop"), cwd=_SHOP),
+        make_terminal("t48", name="stream-checkout", cwd=gone, parent="t7"),
+    ]
+
+    result = _invoke_with(*args, terminals=terminals, problems={gone: FolderProblem.MISSING})
+
+    assert result.exit_code == 0
+    assert result.stderr == (
+        "herdrmap: warning: t48 (stream-checkout): folder /home/dev/acme-shop-gone "
+        "no longer exists\n"
+    )
+    if "--json" in args:
+        sessions = json.loads(result.stdout)["projects"][0]["sessions"]
+        assert [session["folder_problem"] for session in sessions] == [None, "missing"]
+
+
+@pytest.mark.parametrize("command", ["map", "show"])
+def test_an_unknown_attention_source_on_map_or_show_is_a_usage_error(command: str) -> None:
+    args = (
+        [command, "--attention", "nope"]
+        if command == "map"
+        else [command, "t7", "--attention", "nope"]
+    )
+
+    result = _invoke_with(*args, terminals=_NEEDS_YOU_TERMINALS)
+
+    assert result.exit_code == 2
+    assert "unknown attention source 'nope'" in result.stderr

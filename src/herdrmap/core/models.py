@@ -6,9 +6,12 @@ from typing import Literal
 
 from pydantic import BaseModel, Field, JsonValue
 
-# The version of the JSON that `herdrmap map --json` and `herdrmap show --json` print. Bump it
-# when a key is removed or changes meaning; adding a key keeps the version.
-JSON_SCHEMA_VERSION = 1
+# The version of the JSON that `herdrmap map --json`, `show --json`, `link`, `unlink` and
+# `start --json` and the page's graph.json print. Bump it when a key is removed or changes
+# meaning; adding a key keeps the version. 2: needs_you also covers an agent that is blocked or
+# hit an error, `agent` can name the agent running in a shell's foreground, and `role` has the
+# value "view".
+JSON_SCHEMA_VERSION = 2
 
 
 class AgentStatus(StrEnum):
@@ -31,11 +34,31 @@ class TerminalState(StrEnum):
 
 class SessionRole(StrEnum):
     # An orchestrator started live streams and has no live parent of its own; a stream was
-    # started by a live session; a standalone session is neither. Terminals that are not live
-    # agent sessions (shells, dev servers) are always standalone.
+    # started by a live session; a standalone session is neither. A VIEW is a terminal that
+    # only shows another session (Terminal.view_of): never a stream, never a parent. Other
+    # terminals that are not live agent sessions (shells, dev servers) are standalone.
     ORCHESTRATOR = "orchestrator"
     STREAM = "stream"
     STANDALONE = "standalone"
+    VIEW = "view"
+
+
+class NeedsYouReason(StrEnum):
+    # Why a session needs the person, the first that applies: its agent says it is BLOCKED or
+    # hit an ERROR, or its Inbox thread has an OPEN_QUESTION or an OPEN_ACTION.
+    BLOCKED = "blocked"
+    ERROR = "error"
+    OPEN_QUESTION = "open_question"
+    OPEN_ACTION = "open_action"
+
+
+class FolderProblem(StrEnum):
+    # What is wrong with a session's local folder: it is MISSING, or it still points into a git
+    # repository (a .git entry at or above it) that git can no longer read, so it is NOT A WORK
+    # TREE any more (a removed or pruned worktree). A folder that was never in a repository has
+    # no problem.
+    MISSING = "missing"
+    NOT_A_WORK_TREE = "not_a_work_tree"
 
 
 class Place(BaseModel, frozen=True):
@@ -43,6 +66,13 @@ class Place(BaseModel, frozen=True):
     # without spaces or tabs leaves the terminal's place empty.
     space: str | None = None
     tab: str | None = None
+
+
+class TerminalDetails(BaseModel, frozen=True):
+    # What a host can tell about one terminal beyond its listing: the title its program set
+    # and the model it was started with. Either is None when the host does not know it.
+    title: str | None = None
+    model: str | None = None
 
 
 class Terminal(BaseModel, frozen=True):
@@ -65,13 +95,16 @@ class Terminal(BaseModel, frozen=True):
     # while it names a live agent session (backend.project_map.effective_parent).
     linked_parent: str | None = None
     inbox_thread: str | None = None
-
-
-class TerminalDetails(BaseModel, frozen=True):
-    # What a host can tell about one terminal beyond its listing: the title its program set
-    # and the model it was started with. Either is None when the host does not know it.
-    title: str | None = None
-    model: str | None = None
+    # The host's key=value labels on the terminal ({} when the host has none or did not say),
+    # and the command line of the program running in its foreground right now ([] when
+    # unknown). The foreground program can differ from `agent`: a shell that resumed an agent.
+    labels: dict[str, str] = Field(default_factory=dict)
+    foreground_argv: list[str] = Field(default_factory=list)
+    # The session this terminal only shows (a view tab), as the host names it (an address or a
+    # name); None for any other terminal. The adapter decides what a view is.
+    view_of: str | None = None
+    # Its title and model when the listing already told them (None: ask describe_terminals).
+    details: TerminalDetails | None = None
 
 
 class Workset(BaseModel, frozen=True):
@@ -135,6 +168,14 @@ class Session(BaseModel, frozen=True):
     # folder whose workset named it (the thread's project); both None without a link.
     inbox_thread: str | None = None
     inbox_folder: str | None = None
+    # What the thread asks of the person (None without a thread, when it could not be read or
+    # attention was not read), and why the session needs the person, if it does.
+    attention: Attention | None = None
+    needs_you: NeedsYouReason | None = None
+    # The session this terminal only shows (role VIEW), else None.
+    view_of: str | None = None
+    # What is wrong with its local folder, checked for live agent sessions on this machine.
+    folder_problem: FolderProblem | None = None
     # What plugins found out about this session, by plugin name (for example "worktree").
     # Additive: a plugin's keys may grow without a JSON version change.
     extras: dict[str, JsonValue] = Field(default_factory=dict)
@@ -226,8 +267,8 @@ class CardKind(StrEnum):
 
 
 class CardStatusKind(StrEnum):
-    # One status per card, the first that applies in this order: NEEDS_YOU (its Inbox thread
-    # has open questions or actions), BUILDING (its agent is working), WAITING (a HEAD with at
+    # One status per card, the first that applies in this order: NEEDS_YOU (its agent is
+    # blocked or hit an error, or its Inbox thread has open questions or actions), BUILDING (its agent is working), WAITING (a HEAD with at
     # least one live agent child that is not done), then IDLE or DONE from the agent status.
     # A HEAD whose children are all done is not waiting: it shows its own IDLE or DONE.
     NEEDS_YOU = "needs_you"
@@ -239,10 +280,11 @@ class CardStatusKind(StrEnum):
 
 class CardStatus(BaseModel, frozen=True):
     # For WAITING, `done_children` of `live_children` live agent children are done; both are
-    # None for every other status.
+    # None for every other status. `reason` says why for NEEDS_YOU and is None otherwise.
     kind: CardStatusKind
     done_children: int | None = None
     live_children: int | None = None
+    reason: NeedsYouReason | None = None
 
 
 class Card(BaseModel, frozen=True):

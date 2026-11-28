@@ -118,7 +118,7 @@ def test_unlink_clears_the_links_of_any_session() -> None:
     assert result.exit_code == 0, result.output
     assert host.writes == [("clear_links", "t31")]
     assert json.loads(result.stdout) == {
-        "version": 1,
+        "version": 2,
         "address": "t31",
         "parent": None,
         "inbox_thread": None,
@@ -177,7 +177,7 @@ def test_start_json_names_the_new_address() -> None:
     result = _invoke(host, "start", "stream-docs", "--under", "t7", "--json", "--", "claude")
 
     document = json.loads(result.stdout)
-    assert (document["version"], document["address"]) == (1, "t99")
+    assert (document["version"], document["address"]) == (2, "t99")
 
 
 @pytest.mark.parametrize(

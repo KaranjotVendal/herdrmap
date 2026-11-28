@@ -5,7 +5,8 @@ from pathlib import Path
 import pytest
 from herdrmap_fakes import FakeAttentionSource, FakeBranchReader, FakeTerminalHost, make_terminal
 
-from herdrmap.backend.graph import build_graph, card_title, read_graph, thread_links
+from herdrmap.backend.graph import build_graph, card_title, read_graph
+from herdrmap.backend.herd_map import needs_you_reason, thread_links
 from herdrmap.core.models import (
     AgentStatus,
     Attention,
@@ -15,7 +16,9 @@ from herdrmap.core.models import (
     CardStatusKind,
     Edge,
     EdgeStyle,
+    FolderProblem,
     HerdMap,
+    NeedsYouReason,
     Place,
     Project,
     Session,
@@ -38,6 +41,7 @@ def _session(
     inbox_thread: str | None = None,
     machine: str | None = None,
     cwd: str = _SHOP,
+    attention: Attention | None = None,
 ) -> Session:
     return Session(
         address=address,
@@ -54,14 +58,14 @@ def _session(
         branch=None,
         goal=goal,
         inbox_thread=inbox_thread,
+        attention=attention,
+        needs_you=needs_you_reason(status, attention),
     )
 
 
-def _graph_cards(
-    *sessions: Session, attention: dict[str, Attention] | None = None
-) -> dict[str, Card]:
+def _graph_cards(*sessions: Session) -> dict[str, Card]:
     project = Project(label="acme-shop", root=sessions[0].address, sessions=list(sessions))
-    graph = build_graph(HerdMap(projects=[project]), {}, attention or {})
+    graph = build_graph(HerdMap(projects=[project]), {})
     return {card.address: card for card in graph.projects[0].cards}
 
 
@@ -79,26 +83,39 @@ def test_a_card_with_live_agent_children_is_a_head() -> None:
 
 
 @pytest.mark.parametrize(
-    "status, attention, has_child, expected",
+    "status, attention, has_child, expected, expected_reason",
     [
-        (AgentStatus.WORKING, _NEEDS_YOU, True, CardStatusKind.NEEDS_YOU),
-        (AgentStatus.IDLE, Attention(open_questions=0, actions=2), False, CardStatusKind.NEEDS_YOU),
+        (AgentStatus.WORKING, _NEEDS_YOU, True, CardStatusKind.NEEDS_YOU, "open_question"),
+        (
+            AgentStatus.IDLE,
+            Attention(open_questions=0, actions=2),
+            False,
+            CardStatusKind.NEEDS_YOU,
+            "open_action",
+        ),
+        (AgentStatus.BLOCKED, None, True, CardStatusKind.NEEDS_YOU, "blocked"),
+        (AgentStatus.ERROR, None, False, CardStatusKind.NEEDS_YOU, "error"),
+        (AgentStatus.BLOCKED, _NEEDS_YOU, False, CardStatusKind.NEEDS_YOU, "blocked"),
         (
             AgentStatus.WORKING,
             Attention(open_questions=0, actions=0),
             True,
             CardStatusKind.BUILDING,
+            None,
         ),
-        (AgentStatus.WORKING, None, False, CardStatusKind.BUILDING),
-        (AgentStatus.IDLE, None, True, CardStatusKind.WAITING),
-        (AgentStatus.DONE, None, True, CardStatusKind.WAITING),
-        (AgentStatus.DONE, None, False, CardStatusKind.DONE),
-        (AgentStatus.IDLE, None, False, CardStatusKind.IDLE),
-        (AgentStatus.BLOCKED, None, False, CardStatusKind.IDLE),
+        (AgentStatus.WORKING, None, False, CardStatusKind.BUILDING, None),
+        (AgentStatus.IDLE, None, True, CardStatusKind.WAITING, None),
+        (AgentStatus.DONE, None, True, CardStatusKind.WAITING, None),
+        (AgentStatus.DONE, None, False, CardStatusKind.DONE, None),
+        (AgentStatus.IDLE, None, False, CardStatusKind.IDLE, None),
+        (AgentStatus.UNKNOWN, None, False, CardStatusKind.IDLE, None),
     ],
     ids=[
         "needs-you-beats-building-and-waiting",
         "actions-alone-need-you",
+        "blocked-needs-you-and-beats-waiting",
+        "error-needs-you",
+        "the-agents-own-state-comes-first",
         "building-beats-waiting",
         "building",
         "a-head-waits",
@@ -113,15 +130,19 @@ def test_the_first_matching_status_wins(
     attention: Attention | None,
     has_child: bool,
     expected: CardStatusKind,
+    expected_reason: str | None,
 ) -> None:
-    sessions = [_session("t1", status=status, inbox_thread="msg_01HEAD")]
+    sessions = [_session("t1", status=status, inbox_thread="msg_01HEAD", attention=attention)]
     if has_child:
         sessions.append(_session("t2", parent="t1"))
-    thread_attention = {} if attention is None else {"msg_01HEAD": attention}
 
-    cards = _graph_cards(*sessions, attention=thread_attention)
+    cards = _graph_cards(*sessions)
 
     assert cards["t1"].status.kind is expected
+    assert cards["t1"].status.reason == (
+        NeedsYouReason(expected_reason) if expected_reason is not None else None
+    )
+    assert cards["t1"].attention == attention
 
 
 @pytest.mark.parametrize(
@@ -197,7 +218,7 @@ def test_a_thread_child_hangs_from_a_solid_edge_and_a_head_child_points_up_dashe
         sessions=[_session("t1"), _session("t2", parent="t1"), _session("t3", parent="t2")],
     )
 
-    graph = build_graph(HerdMap(projects=[project]), {}, {})
+    graph = build_graph(HerdMap(projects=[project]), {})
 
     assert graph.projects[0].edges == [
         Edge(source="t2", target="t1", style=EdgeStyle.DASHED),
@@ -237,6 +258,15 @@ def test_read_graph_groups_standalone_sessions_apart_and_describes_project_sessi
     ]
 
 
+def test_a_blocked_standalone_session_needs_you() -> None:
+    host = FakeTerminalHost(terminals=[make_terminal("t30", status=AgentStatus.BLOCKED)])
+
+    graph = read_graph(host, FakeBranchReader(), FakeAttentionSource())
+
+    [card] = graph.standalone
+    assert card.status == CardStatus(kind=CardStatusKind.NEEDS_YOU, reason=NeedsYouReason.BLOCKED)
+
+
 def test_threads_are_read_from_the_folder_whose_workset_linked_them() -> None:
     linked = _session("t2", parent="t1", inbox_thread="msg_01CHECKOUT")
     linked = linked.model_copy(update={"inbox_folder": "/home/dev/acme-shop-checkout"})
@@ -250,3 +280,26 @@ def test_threads_are_read_from_the_folder_whose_workset_linked_them() -> None:
     assert thread_links(herd_map) == [
         ThreadLink(thread_id="msg_01CHECKOUT", folder=Path("/home/dev/acme-shop-checkout"))
     ]
+
+
+def test_the_page_asks_the_host_only_for_sessions_listed_without_details() -> None:
+    gone = Path("/home/dev/acme-shop-gone")
+    host = FakeTerminalHost(
+        terminals=[
+            make_terminal(
+                "t7",
+                place=Place(space="acme-shop"),
+                cwd=gone,
+                details=TerminalDetails(title="Lead the shop", model="opus"),
+            ),
+            make_terminal("t48", name="stream-checkout", cwd=gone, parent="t7"),
+        ],
+        details={"t48": TerminalDetails(title="Checkout work")},
+    )
+    branch_reader = FakeBranchReader(problems={gone: FolderProblem.MISSING})
+
+    graph = read_graph(host, branch_reader, FakeAttentionSource())
+
+    assert host.described == [["t48"]]
+    assert [card.title for card in graph.projects[0].cards] == ["Lead the shop", "Checkout work"]
+    assert branch_reader.checked == []

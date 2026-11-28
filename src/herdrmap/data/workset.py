@@ -17,11 +17,17 @@ _LINE_MARKERS = re.compile(r"^\s*(?:#+\s*)?(?:(?:[-*+]|\d+[.)])\s+)?")
 _GOAL_LINE = re.compile(
     r"^[*_]*goals?[*_]*(?:\s*\([^)]*\))?[*_]*\s*(?::[*_]*\s*(.*))?$", re.IGNORECASE
 )
-# A stream's link to its Inbox thread, once its line markers are gone: "Inbox thread: msg_X",
-# optionally followed by more text ("(thread name ...)"), in bold or with the id in backticks.
-_INBOX_THREAD_LINE = re.compile(
-    r"^[*_]*inbox thread[*_]*\s*:[*_]*\s*`?(msg_[A-Za-z0-9_]+)", re.IGNORECASE
+# A stream's link to its Inbox thread. Best: a line labelled "Inbox thread", once its list and
+# heading markers are gone: the label (in bold or not, optionally with a word or two after it,
+# as in "Inbox thread owned") then a colon ("Inbox thread: msg_X", "- Inbox thread owned: msg_X
+# (...)", "**Inbox thread:** `msg_X`"). Only without such a line: any line that mentions
+# "Inbox thread" (any case). Either way the id is the first msg_ id on the line, not part of a
+# longer word.
+_INBOX_THREAD_LABEL = re.compile(
+    r"^[*_]*inbox thread(?:\s+[A-Za-z-]+){0,2}[*_]*\s*:", re.IGNORECASE
 )
+_INBOX_THREAD_MENTION = re.compile(r"inbox thread", re.IGNORECASE)
+_THREAD_ID = re.compile(r"(?<![A-Za-z0-9_])(msg_[A-Za-z0-9_]+)")
 _HEADING_PREFIX = "#"
 _EMPHASIS_CHARACTERS = "*_ "
 _ELLIPSIS = "..."
@@ -90,13 +96,21 @@ def goal_from_text(text: str) -> str | None:
     return None
 
 
-def inbox_thread_from_text(text: str) -> str | None:
-    # The id on the first "Inbox thread:" line; None when there is none.
-    for line in text.splitlines():
-        match = _INBOX_THREAD_LINE.match(_without_markers(line))
+def _first_thread_id(lines: list[str]) -> str | None:
+    for line in lines:
+        match = _THREAD_ID.search(line)
         if match is not None:
             return match.group(1)
     return None
+
+
+def inbox_thread_from_text(text: str) -> str | None:
+    # The first msg_ id on the first "Inbox thread" label line that has one; else on the first
+    # line that merely mentions "Inbox thread" and has one; None when neither has an id.
+    lines = text.splitlines()
+    labelled = [line for line in lines if _INBOX_THREAD_LABEL.match(_without_markers(line))]
+    mentioning = [line for line in lines if _INBOX_THREAD_MENTION.search(line)]
+    return _first_thread_id(labelled) or _first_thread_id(mentioning)
 
 
 def read_workset(path: Path) -> Workset | None:

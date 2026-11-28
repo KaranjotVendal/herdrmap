@@ -188,7 +188,7 @@ def test_map_json_carries_plugin_extras_under_each_session_by_plugin_name() -> N
     result = CliRunner().invoke(_app(FakePlugin()), ["map", "--json"])
 
     document = json.loads(result.stdout)
-    assert document["version"] == 2
+    assert document["version"] == 3
     sessions = document["projects"][0]["sessions"]
     assert [session["extras"] for session in sessions] == [
         {"tagger": {"tag": "tag-t7"}},

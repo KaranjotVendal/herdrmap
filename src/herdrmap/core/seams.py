@@ -33,7 +33,8 @@ class TerminalHost(Protocol):
 
     # The only writes, for `herdrmap link`, `unlink` and `start`; each raises HostWriteError
     # when the host refuses or fails. A link records a terminal's orchestrator and Inbox thread
-    # (None leaves that one as it is); `list_terminals` then reports the linked parent as
+    # (None leaves that one as it is, so a None parent records only the thread and keeps any
+    # orchestrator link and name); `list_terminals` then reports the linked parent as
     # Terminal.linked_parent (the address, always recorded) and the thread as
     # Terminal.inbox_thread. With `parent_name` (given only when that name picks out `parent`
     # alone among the live terminals on its machine) the link also records the orchestrator's

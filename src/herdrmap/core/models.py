@@ -10,8 +10,9 @@ from pydantic import BaseModel, Field, JsonValue
 # `start --json` and the page's graph.json print. Bump it when a key is removed or changes
 # meaning; adding a key keeps the version. 2: needs_you also covers an agent that is blocked or
 # hit an error, `agent` can name the agent running in a shell's foreground, and `role` has the
-# value "view".
-JSON_SCHEMA_VERSION = 2
+# value "view". 3: `attention.open_questions` leaves out action items (they are only in
+# `actions`), and `link`'s `parent` is null when only --thread was given.
+JSON_SCHEMA_VERSION = 3
 
 
 class AgentStatus(StrEnum):
@@ -132,7 +133,8 @@ class ThreadLink(BaseModel, frozen=True):
 
 
 class Attention(BaseModel, frozen=True):
-    # What a thread asks of the person: open questions and open action items.
+    # What a thread asks of the person: open questions (action items not included) and open
+    # action items.
     open_questions: int
     actions: int
 

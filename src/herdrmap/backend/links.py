@@ -163,6 +163,23 @@ def link(
     return LinkResult(address=session.address, parent=target.address, inbox_thread=stored_thread)
 
 
+def link_thread(
+    host: TerminalHost, branch_reader: BranchReader, *, session_selector: str, thread: str
+) -> LinkResult:
+    """Records `thread` as the session's Inbox thread and nothing else: any orchestrator link
+    it has stays as it is, so an orchestrator (which has none) can carry its own thread. The
+    result's `parent` is None, since no orchestrator was given. Raises SelectorNotFoundError,
+    AmbiguousSelectorError, LinkRefusedError (the session is not a live agent session),
+    HostError or HostWriteError."""
+    herd_map, _ = _read(host, branch_reader)
+    session = _session(herd_map, session_selector, prefer_live_agents=True)
+    if not _is_live_agent(herd_map, session.address):
+        raise LinkRefusedError(f"the session {session.address} is not a live agent session")
+    host.set_links(session.address, None, thread)
+    logger.info(f"linked session={session.address} thread={thread} (orchestrator links kept)")
+    return LinkResult(address=session.address, parent=None, inbox_thread=thread)
+
+
 def unlink(host: TerminalHost, branch_reader: BranchReader, *, session_selector: str) -> LinkResult:
     """Removes the session's herdrmap links (orchestrator and Inbox thread); it falls back to
     the host's own parent. Refused when that parent sits under the session through the current

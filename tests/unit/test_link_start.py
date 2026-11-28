@@ -100,13 +100,85 @@ def test_link_refuses_cycles_and_sessions_that_are_not_live_agents(
         (["link", "t404", "--to", "t7"], 4),
         (["link", "acme-shop", "--to", "t7"], 4),
         (["link", "t30", "--to", "t7", "--thread", "not-a-thread"], 2),
+        (["link", "t30", "--thread", "not-a-thread"], 2),
+        (["link", "t404", "--thread", "msg_01A"], 4),
+        (["link", "t31", "--thread", "msg_01A"], 13),
+        (["link", "t32", "--thread", "msg_01A"], 13),
     ],
-    ids=["unknown-session", "project-label-is-not-a-session", "bad-thread-id"],
+    ids=[
+        "unknown-session",
+        "project-label-is-not-a-session",
+        "bad-thread-id",
+        "bad-thread-id-without-to",
+        "thread-only-unknown-session",
+        "thread-only-shell",
+        "thread-only-finished",
+    ],
 )
 def test_link_rejects_what_it_cannot_resolve(args: list[str], exit_code: int) -> None:
     host = FakeTerminalHost(terminals=_terminals())
 
     assert _invoke(host, *args).exit_code == exit_code
+    assert host.writes == []
+
+
+@pytest.mark.parametrize(
+    "session, terminal",
+    [
+        (
+            "stream-checkout",
+            make_terminal(
+                "t48",
+                name="stream-checkout",
+                parent="t7",
+                linked_parent="t30",
+                linked_parent_name="docs-lead",
+                inbox_thread="msg_01OLD",
+            ),
+        ),
+        ("t7", make_terminal("t7", name="acme-lead", place=Place(space="acme-shop"), cwd=_SHOP)),
+    ],
+    ids=["stream-with-a-parent-link", "orchestrator"],
+)
+def test_link_with_only_a_thread_records_the_thread_and_keeps_the_parent_links(
+    session: str, terminal: Terminal
+) -> None:
+    terminals = [
+        terminal if existing.address == terminal.address else existing for existing in _terminals()
+    ]
+    host = FakeTerminalHost(terminals=terminals)
+
+    result = _invoke(host, "link", session, "--thread", "msg_01NEW", "--json")
+
+    assert result.exit_code == 0, result.output
+    assert host.writes == [("set_links", terminal.address, None, "msg_01NEW")]
+    assert host.recorded_names == [None]
+    assert json.loads(result.stdout) == {
+        "version": 3,
+        "address": terminal.address,
+        "parent": None,
+        "inbox_thread": "msg_01NEW",
+    }
+
+
+def test_link_with_only_a_thread_says_so() -> None:
+    host = FakeTerminalHost(terminals=_terminals())
+
+    result = _invoke(host, "link", "acme-lead", "--thread", "msg_01LEAD")
+
+    assert result.exit_code == 0, result.output
+    assert result.stdout == "t7: Inbox thread msg_01LEAD\n"
+
+
+@pytest.mark.parametrize("extra", [[], ["--json"]], ids=["text", "json"])
+def test_link_with_neither_to_nor_thread_is_a_usage_error(extra: list[str]) -> None:
+    host = FakeTerminalHost(terminals=_terminals())
+
+    result = _invoke(host, "link", "t30", *extra)
+
+    assert result.exit_code == 2
+    assert "give --to, --thread or both" in result.stderr
+    assert "Invalid value" not in result.stderr
     assert host.writes == []
 
 
@@ -118,7 +190,7 @@ def test_unlink_clears_the_links_of_any_session() -> None:
     assert result.exit_code == 0, result.output
     assert host.writes == [("clear_links", "t31")]
     assert json.loads(result.stdout) == {
-        "version": 2,
+        "version": 3,
         "address": "t31",
         "parent": None,
         "inbox_thread": None,
@@ -177,7 +249,7 @@ def test_start_json_names_the_new_address() -> None:
     result = _invoke(host, "start", "stream-docs", "--under", "t7", "--json", "--", "claude")
 
     document = json.loads(result.stdout)
-    assert (document["version"], document["address"]) == (2, "t99")
+    assert (document["version"], document["address"]) == (3, "t99")
 
 
 @pytest.mark.parametrize(

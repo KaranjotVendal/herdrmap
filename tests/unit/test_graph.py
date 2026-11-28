@@ -258,6 +258,36 @@ def test_read_graph_groups_standalone_sessions_apart_and_describes_project_sessi
     ]
 
 
+@pytest.mark.parametrize(
+    "with_stream", [True, False], ids=["orchestrator-with-a-stream", "orchestrator-alone"]
+)
+def test_an_orchestrator_linked_to_its_own_thread_needs_you(*, with_stream: bool) -> None:
+    shop = Path("/home/dev/acme-shop")
+    terminals = [
+        make_terminal(
+            "t7",
+            name="acme-lead",
+            place=Place(space="acme-shop"),
+            cwd=shop,
+            inbox_thread="msg_01LEAD",
+        )
+    ]
+    if with_stream:
+        terminals.append(make_terminal("t48", name="stream-checkout", cwd=shop, parent="t7"))
+    attention_source = FakeAttentionSource(attention={"msg_01LEAD": _NEEDS_YOU})
+
+    graph = read_graph(FakeTerminalHost(terminals=terminals), FakeBranchReader(), attention_source)
+
+    assert attention_source.calls == [[ThreadLink(thread_id="msg_01LEAD", folder=shop)]]
+    cards = [*(card for project in graph.projects for card in project.cards), *graph.standalone]
+    lead = next(card for card in cards if card.address == "t7")
+    assert (lead.inbox_thread, lead.attention, lead.status) == (
+        "msg_01LEAD",
+        _NEEDS_YOU,
+        CardStatus(kind=CardStatusKind.NEEDS_YOU, reason=NeedsYouReason.OPEN_QUESTION),
+    )
+
+
 def test_a_blocked_standalone_session_needs_you() -> None:
     host = FakeTerminalHost(terminals=[make_terminal("t30", status=AgentStatus.BLOCKED)])
 

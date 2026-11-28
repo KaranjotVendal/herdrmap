@@ -6,11 +6,38 @@ All notable changes to this project are recorded here. The format follows
 
 ## [Unreleased]
 
+### Fixed
+
+- A stream linked to an Inbox thread that belongs to another Inbox project now gets its
+  attention and "Needs you": after the one `read_thread` per project folder, each linked
+  thread those listings lack is read by id (`{"thread_id", "asked_by": "anyone", "limit": 1}`;
+  its `open_questions` covers the whole thread whatever the limit), in parallel on the same
+  workers. The by-id reads share one deadline (one timeout), and none starts after one has
+  timed out or could not run. Its open entries are counted as the listing's `questions.open`
+  and `questions.actions` are. A failed read warns once as before; a thread id the Inbox does
+  not know stays unknown, logged at debug only. When a folder read could not run at all
+  (missing program, timeout, OS error), no by-id reads are made for that run.
+- A thread whose only open item is an action item now shows `open_action` ("needs you (1
+  action)") instead of an open question: `Attention.open_questions` (and JSON
+  `attention.open_questions`) now excludes action items, on both read paths. A listing row
+  with more actions than open items counts no open questions (logged at debug).
+- The JSON version is now 3 (`map`, `show`, `link`, `unlink`, `start` and the page's
+  `/graph.json`): `attention.open_questions` excludes action items, and `link`'s `parent` is
+  null when only `--thread` was given. `worktree ls --json` stays at its own version 1.
+
 ### Changed
+
+- `herdrmap link <session> --thread msg_...` works without `--to`: it records only the
+  thread (`herdrmap.inbox-thread` and the marker), keeps any `herdrmap.parent` and
+  `herdrmap.parent-name`, and prints `"parent": null` in its JSON. This links an
+  orchestrator to its own thread; `map`, `show` and the page then read it (a linked thread
+  wins over the workset for any session). `link` with neither `--to` nor `--thread` is a
+  usage error (exit 2). `TerminalHost.set_links` is unchanged: a `None` parent already left
+  the parent links as they were.
 
 - `herdrmap start` passes hc's `--outlive-parent`, so a stream keeps running when its
   orchestrator's program ends; `--end-with-orchestrator` keeps the old behaviour. Start JSON
-  gains `outlives_orchestrator` (still version 2). `TerminalHost.start` gains
+  gains `outlives_orchestrator` (an added key). `TerminalHost.start` gains
   `outlive_parent` (default True).
 - `link` and `start` also record the orchestrator's name in a new label,
   `herdrmap.parent-name` (`acme-lead`, or `build-box/box-lead` on another machine), when

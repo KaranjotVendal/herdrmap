@@ -100,7 +100,11 @@ stops the server. `--once` prints the page as one self-contained HTML file to st
 (it does not refresh), for tests or for attaching somewhere.
 
 The page draws one tree per project (projects only; a "standalone sessions" toggle in the
-header adds the standalone sessions). Each session is a card:
+header adds the standalone sessions). Cards are always drawn at full size: a card's children
+wrap onto as many rows under it as the window needs (children without children of their own
+first, then the HEADs with theirs), at every depth, and the page scrolls down instead of
+shrinking. Children on more than one row are indented, and their lines run down the gutter
+on the left. The layout is redone when the window's width changes. Each session is a card:
 
 - HEAD when it has live agent children, otherwise THREAD.
 - One status pill, the first that applies: **Needs you** (its agent says it is blocked or hit an

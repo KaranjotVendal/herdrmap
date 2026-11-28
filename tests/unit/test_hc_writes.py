@@ -217,6 +217,10 @@ def test_a_link_read_failure_is_reported_once(tmp_path: Path) -> None:
             "herdrmap.parent-name=build-box/box-lead",
         ),
         (
+            lambda host: host.set_links("t48", None, "msg_01A"),
+            "label t48 herdrmap.linked=1 herdrmap.inbox-thread=msg_01A",
+        ),
+        (
             lambda host: host.clear_links("t48"),
             "label t48 herdrmap.linked= herdrmap.parent= herdrmap.parent-name= "
             "herdrmap.inbox-thread=",
@@ -227,6 +231,7 @@ def test_a_link_read_failure_is_reported_once(tmp_path: Path) -> None:
         "link-removes-an-old-name",
         "link-by-name",
         "remote-link-by-name",
+        "thread-only-keeps-the-parent-labels",
         "unlink",
     ],
 )

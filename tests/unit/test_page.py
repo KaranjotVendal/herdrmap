@@ -126,7 +126,7 @@ def test_graph_json_serves_the_typed_graph() -> None:
 
     assert (status, content_type) == (200, "application/json")
     document = json.loads(body)
-    assert document["version"] == 2
+    assert document["version"] == 3
     assert document["projects"][0]["cards"][0]["title"] == "Ship the checkout flow."
     assert document["standalone"] == []
 
@@ -149,7 +149,7 @@ def test_a_host_failure_is_a_503_with_the_reason() -> None:
         page_status, _page_type, page = _get(f"{base_url}/")
 
     assert status == 503
-    assert json.loads(body) == {"version": 2, "error": "hc not found"}
+    assert json.loads(body) == {"version": 3, "error": "hc not found"}
     assert page_status == 200
     assert "hc not found" in page
 

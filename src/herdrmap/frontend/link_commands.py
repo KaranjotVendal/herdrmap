@@ -5,7 +5,14 @@ from typing import NoReturn
 
 import typer
 
-from herdrmap.backend.links import is_valid_name, is_valid_thread, link, start, unlink
+from herdrmap.backend.links import (
+    is_valid_name,
+    is_valid_thread,
+    link,
+    link_thread,
+    start,
+    unlink,
+)
 from herdrmap.core.errors import (
     AmbiguousSelectorError,
     HostError,
@@ -53,9 +60,13 @@ def _checked_thread(thread: str | None) -> str | None:
 
 def _link_text(result: LinkResult) -> str:
     if result.parent is None:
-        return f"{result.address}: herdrmap links removed"
+        return f"{result.address}: Inbox thread {result.inbox_thread}"
     thread = f", Inbox thread {result.inbox_thread}" if result.inbox_thread else ""
     return f"{result.address}: orchestrator {result.parent}{thread}"
+
+
+def _unlink_text(result: LinkResult) -> str:
+    return f"{result.address}: herdrmap links removed"
 
 
 def add_link_commands(
@@ -70,21 +81,38 @@ def add_link_commands(
     def link_command(
         context: typer.Context,
         session: str = typer.Argument(..., help="The session: an address or exact name."),
-        to: str = typer.Option(..., "--to", help="Its orchestrator: an address or exact name."),
+        to: str | None = typer.Option(
+            None, "--to", help="Its orchestrator: an address or exact name."
+        ),
         thread: str | None = typer.Option(None, "--thread", help=_THREAD_HELP),
         as_json: bool = typer.Option(False, "--json", help=_JSON_HELP),  # noqa: FBT001 - Typer, not a caller, passes CLI flags
     ) -> None:
-        """Record a session's orchestrator (and Inbox thread); it wins over the host's parent."""
+        """Record a session's orchestrator, its Inbox thread, or both; an orchestrator wins
+        over the host's parent. With only --thread, its orchestrator links stay as they are."""
         checked_thread = _checked_thread(thread)
-        result = _run(
-            lambda: link(
-                open_host(context),
-                branch_reader,
-                session_selector=session,
-                target_selector=to,
-                thread=checked_thread,
+        if to is None:
+            if checked_thread is None:
+                context.fail("give --to, --thread or both")
+            only_thread = checked_thread
+            result = _run(
+                lambda: link_thread(
+                    open_host(context),
+                    branch_reader,
+                    session_selector=session,
+                    thread=only_thread,
+                )
             )
-        )
+        else:
+            orchestrator = to
+            result = _run(
+                lambda: link(
+                    open_host(context),
+                    branch_reader,
+                    session_selector=session,
+                    target_selector=orchestrator,
+                    thread=checked_thread,
+                )
+            )
         typer.echo(result.model_dump_json(indent=2) if as_json else _link_text(result))
 
     @app.command("unlink")
@@ -95,7 +123,7 @@ def add_link_commands(
     ) -> None:
         """Remove a session's herdrmap links (orchestrator and Inbox thread)."""
         result = _run(lambda: unlink(open_host(context), branch_reader, session_selector=session))
-        typer.echo(result.model_dump_json(indent=2) if as_json else _link_text(result))
+        typer.echo(result.model_dump_json(indent=2) if as_json else _unlink_text(result))
 
     @app.command("start")
     def start_command(

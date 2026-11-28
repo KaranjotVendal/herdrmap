@@ -48,7 +48,8 @@ The host seam:
   links (Rex) will fill the same field from a links file herdrmap keeps, so the map builder does
   not change.
 - The seam also has three writes, used only by `herdrmap link`, `unlink` and `start`:
-  `set_links(address, parent, thread, *, parent_name)`, `clear_links(address)` and
+  `set_links(address, parent, thread, *, parent_name)` (a `None` parent or thread leaves that
+  link as it is, so `link --thread` alone records only the thread), `clear_links(address)` and
   `start(name, parent, cwd, argv, thread, *, parent_name, outlive_parent) -> address`. The
   backend gives `parent_name` only when that name picks the orchestrator out alone on its
   machine; `outlive_parent` (default True) keeps the started terminal running when its
@@ -74,11 +75,14 @@ The attention seam (added with the page view):
   `thread_attention(links)`: given `ThreadLink`s (a thread id and the local folder whose
   workset named it), it returns `Attention` (open questions, actions) by thread id. A thread
   it cannot read is left out (unknown attention); it never raises.
-- The Plannotator adapter lives in `data/plannotator.py`; `data/attention.ATTENTION_SOURCES`
-  is its one registry (`--attention` or `HERDRMAP_ATTENTION`; default `plannotator`, plus
+- The Plannotator adapter lives in `data/plannotator.py`. It reads one listing per folder and
+  then, by thread id, each linked thread no listing had (a thread of another Inbox project),
+  counting the by-id read's open questions as the listing counts them.
+  `data/attention.ATTENTION_SOURCES` is its one registry (`--attention` or `HERDRMAP_ATTENTION`; default `plannotator`, plus
   `none`). Nothing outside `data/` names Plannotator.
-- Thread links come from the stream's workset ("Inbox thread: msg_..."); a later link command
-  can fill the same `Session.inbox_thread` field.
+- Thread links come from `herdrmap link` (`Terminal.inbox_thread`, any session, orchestrators
+  included) and else from the stream's workset ("Inbox thread: msg_..."); both fill
+  `Session.inbox_thread`.
 
 Outputs are typed: the backend returns `HerdMap`, `ShownProject`, `ShownSession` or
 `SessionGraph` models and

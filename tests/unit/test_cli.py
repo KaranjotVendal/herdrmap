@@ -96,7 +96,7 @@ def test_map_json_has_a_version_and_the_documented_shape(
 ) -> None:
     document = json.loads(_invoke(*args).stdout)
 
-    assert document["version"] == 2
+    assert document["version"] == 3
     assert set(document) == {"version", "projects", "standalone", "other"}
     [project] = document["projects"]
     assert (project["label"], project["root"]) == ("acme-shop", "t7")
@@ -125,7 +125,7 @@ def test_show_finds_a_project_label_an_address_or_an_exact_name(
 
     document = json.loads(result.stdout)
     assert result.exit_code == 0
-    assert document["version"] == 2
+    assert document["version"] == 3
     assert document["kind"] == expected_kind
     found = (
         document["project"]["label"]
@@ -328,6 +328,36 @@ def test_show_prints_the_inbox_thread_and_its_attention() -> None:
     lines = result.stdout.splitlines()
     assert "  inbox thread: msg_01A" in lines
     assert "  attention: 2 open questions, 0 actions" in lines
+    assert "  needs you: open question" in lines
+
+
+_LINKED_LEAD_TERMINALS = [
+    make_terminal(
+        "t7", name="acme-lead", place=Place(space="acme-shop"), cwd=_SHOP, inbox_thread="msg_01A"
+    ),
+    make_terminal("t48", name="stream-checkout", cwd=_CHECKOUT, parent="t7"),
+]
+
+
+def test_map_marks_an_orchestrator_linked_to_its_own_thread() -> None:
+    text = _invoke_with("map", terminals=_LINKED_LEAD_TERMINALS)
+    document = json.loads(_invoke_with("map", "--json", terminals=_LINKED_LEAD_TERMINALS).stdout)
+
+    assert "  t7     acme-lead        claude-code  idle, needs you (2 questions)  main" in (
+        text.stdout.splitlines()
+    )
+    orchestrator, stream = document["projects"][0]["sessions"]
+    assert (orchestrator["inbox_thread"], orchestrator["needs_you"]) == ("msg_01A", "open_question")
+    assert orchestrator["attention"] == {"open_questions": 2, "actions": 0}
+    assert (stream["needs_you"], stream["attention"]) == (None, None)
+
+
+def test_show_reads_an_orchestrators_own_thread() -> None:
+    result = _invoke_with("show", "acme-lead", terminals=_LINKED_LEAD_TERMINALS)
+
+    assert result.exit_code == 0, result.output
+    lines = result.stdout.splitlines()
+    assert "  inbox thread: msg_01A" in lines
     assert "  needs you: open question" in lines
 
 

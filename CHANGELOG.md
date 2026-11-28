@@ -8,6 +8,8 @@ All notable changes to this project are recorded here. The format follows
 
 ### Fixed
 
+- The stale-fetch hint ignores an empty `FETCH_HEAD`: git truncates it when a fetch starts,
+  so a failed fetch no longer counts as a recent one.
 - A stream linked to an Inbox thread that belongs to another Inbox project now gets its
   attention and "Needs you": after the one `read_thread` per project folder, each linked
   thread those listings lack is read by id (`{"thread_id", "asked_by": "anyone", "limit": 1}`;
@@ -108,6 +110,30 @@ All notable changes to this project are recorded here. The format follows
 - Plannotator read failures warn once per run (later ones go to the log at debug).
 
 ### Added
+
+- `worktree ls` fetches each repository before reading merges, so squash merges made on the
+  remote since the last fetch are found. Only the default branch, only from the remotes it is
+  compared with (`git --git-dir <repo> fetch --no-tags --no-recurse-submodules --no-prune
+  --no-write-fetch-head --no-auto-maintenance --no-write-commit-graph --refmap= <remote>
+  +refs/heads/<default>:refs/remotes/<remote>/<default>`); repositories without a remote or a
+  remote-tracking default branch are skipped. Never interactive (`GIT_TERMINAL_PROMPT=0`, an
+  empty `GIT_ASKPASS`, no `SSH_ASKPASS`, `GCM_INTERACTIVE=never`, ssh in batch mode with a
+  10 second connect timeout; a user's `GIT_SSH_COMMAND` or `core.sshCommand` is kept, with
+  `-o BatchMode=yes` added only to a plain ssh command). Six at a time, 20 seconds each, 60
+  for the phase; a fetch past its time is killed with its children and reported. A failed
+  fetch prints `<repo>: fetch failed (<reason>); showing what git already knew` under the
+  table; JSON gains `fetched` and `fetch_error` (still version 1). `--no-fetch` and the
+  config key `worktree_fetch` (default true) turn it off; `--fetch` overrides the setting.
+  herdrmap never writes `FETCH_HEAD`; it records its successful fetches in
+  `~/.herdrmap/cache/fetches.json`, and the last fetch (the stale-fetch hint, JSON
+  `last_fetched`) is the newest of that and the non-empty `FETCH_HEAD` files. A repository
+  last fetched under 15 minutes ago is not fetched again, also with `--fetch` (JSON
+  `fetch_skipped: "recent"`, `fetched` null). Failure reasons: `authentication` (remote
+  phrases only), `network`, `ref locked (another git process is using it)`, a timeout with
+  the time the fetch had, or git's first fatal line. While fetching, one progress line
+  (counting the repositories due a fetch) goes to stderr when it is a terminal. A fetch that
+  ends on its own is never signalled. `map`, `show`, the page and
+  `worktree rm` never fetch. See decisions/0003-worktree-fetch.md.
 
 - `map` and `show` read Inbox attention like the page (`--attention`, `HERDRMAP_ATTENTION`;
   one read per map, failures degrade with one warning). The text map marks sessions that need

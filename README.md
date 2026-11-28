@@ -472,15 +472,17 @@ elsewhere):
   "plugins": ["worktree"],
   "worktree_roots": ["~/code", "~/work"],
   "scan_app_worktree_folder": true,
-  "app_worktree_folder": null
+  "app_worktree_folder": null,
+  "worktree_fetch": true
 }
 ```
 
 `plugins` lists the enabled plugins; leave it out to enable every installed one, or use `[]`
 for none. `worktree_roots` are folders the worktree plugin also scans. The plugin also scans
 the Herdr app's worktree folder (see Worktrees); `"scan_app_worktree_folder": false` turns
-that off and `app_worktree_folder` names a folder to use instead of the app's. herdrmap never
-writes this file.
+that off and `app_worktree_folder` names a folder to use instead of the app's.
+`"worktree_fetch": false` stops `worktree ls` fetching by default (see Fetching below).
+herdrmap never writes this file.
 
 ### Writing a plugin
 
@@ -514,7 +516,7 @@ or folder is fine; a malformed file logs one warning and the default folder is u
 A session owns the deepest worktree that holds its folder; an owner is live while its
 terminal runs, and gone when it has finished or no terminal is there.
 
-### herdrmap worktree ls [--orphans] [--size] [--check-prs] [--json]
+### herdrmap worktree ls [--orphans] [--size] [--check-prs] [--no-fetch] [--json]
 
 ```
 REPO       BRANCH         OWNER     DIRTY  AHEAD  MERGED    SIZE  PATH
@@ -533,7 +535,7 @@ acme-shop: 1 worktree folder is gone; run: git -C /home/dev/acme-shop worktree p
 - A count git could not read (a failure or a timeout) shows as `?` (null in JSON): it is
   unknown, never zero, and such a worktree is never an orphan.
 - The default branch is origin/HEAD's branch, else `main`, else `master`. A worktree is
-  compared with the newest of its refs, never fetching: the remote-tracking branch of the
+  compared with the newest of its refs, after the fetch (see Fetching): the remote-tracking branch of the
   remote the local default branch pulls from, origin's, and the local branch. A ref that shares
   no history with origin's (with the local branch when origin has none) is left out, so a
   remote holding an unrelated project is never compared with. When one contains another, only
@@ -558,10 +560,14 @@ acme-shop: 1 worktree folder is gone; run: git -C /home/dev/acme-shop worktree p
   but only when the pull request's head commit is the tip or comes after it: a branch name
   re-used for new work stays unmerged. This asks
   `gh pr list --head <branch> --state merged --json number,headRefOid` (read only).
-- Under the table, one line per repository whose remote was last fetched more than 7 days ago
-  (or never; the newest `FETCH_HEAD` time of the repository and its worktrees), since MERGED and AHEAD are only as fresh as the last
-  fetch, and one per repository with worktree folders that are gone (`(missing)`). Each names
-  the git command to run; herdrmap never runs it.
+- Under the table, one line per repository whose fetch this run failed
+  (`acme-shop: fetch failed (network); showing what git already knew`), one per repository
+  whose remote was last fetched more than 7 days ago (or never; the last fetch is the newest
+  of the repository's and its worktrees' non-empty `FETCH_HEAD` times and herdrmap's own
+  record of its fetches, as a failed fetch leaves `FETCH_HEAD` empty), since MERGED and AHEAD are only as fresh as the last fetch, and one per repository with
+  worktree folders that are gone (`(missing)`). A fetch this run that succeeded drops the
+  stale-fetch line. The last two name the git command to run; herdrmap never runs
+  `git worktree prune`.
 - `--size` measures each worktree with `du -sk` and keeps the result for an hour in
   `~/.herdrmap/cache/sizes.json`.
 - An **orphan** is not the main worktree, is not on the default branch, has no live owner, is
@@ -573,11 +579,61 @@ acme-shop: 1 worktree folder is gone; run: git -C /home/dev/acme-shop worktree p
   `squash`, `rebase`, `no_changes`, `pull_request` or null), `merged_into` (null unless
   merged, and for a pull request), `owner` and `owners`
   (`{address, name, live}`), `on_default_branch`, `orphan`, `size_kib`, `last_fetched` (the
-  repository's last fetch as an ISO time, or null) and `has_remote`. Counts are null when they
-  could not be read. The hints are text only. The version stays 1: the new keys and
-  `merged_by` values are additive, and no key changed meaning or went away.
+  repository's last fetch as an ISO time, or null), `has_remote`, `fetched` (true or false
+  when this run fetched the repository, null when it did not try) and `fetch_error` (the
+  short reason a fetch failed, else null) and `fetch_skipped` (`"recent"` when it was not
+  fetched because it was fetched in the last 15 minutes, else null). Counts are null when they could not be read. The
+  hints are text only. The version stays 1: the new keys and `merged_by` values are additive,
+  and no key changed meaning or went away.
 
-Every git call here only reads (never a fetch), each with `--no-optional-locks` so a session
+#### Fetching
+
+`worktree ls` fetches each repository once before reading merges, so a squash merged on the
+remote since your last fetch shows up. It is the only write `worktree ls` makes, and it is
+narrow:
+
+- Only the remotes the default branch is compared with (the remote the local default branch
+  pulls from and origin, each when its remote-tracking branch exists and shares history), and
+  only the default branch:
+  `git --git-dir <repo> fetch --no-tags --no-recurse-submodules --no-prune --no-write-fetch-head --no-auto-maintenance --no-write-commit-graph --refmap= <remote> +refs/heads/<default>:refs/remotes/<remote>/<default>`.
+  No tags, no prune, no other branch, no maintenance; local branches, the index and working
+  trees are never touched. Your `FETCH_HEAD` is never written, not even by a failed fetch
+  (so this also works with `fetch.writeFetchHEAD=false`): herdrmap records the time of each
+  successful fetch in `~/.herdrmap/cache/fetches.json` instead, by repository, and the last
+  fetch is the newest of that and the non-empty `FETCH_HEAD` files.
+- A repository with no remote, or whose default branch has no remote-tracking branch, is
+  skipped (`fetched` null, no line). One last fetched (as above) less than 15 minutes ago is
+  not fetched again (`fetched` null, `fetch_skipped` `"recent"`), also with
+  `--fetch`, so repeated runs are fast; run `git fetch` yourself to refresh sooner.
+- While fetching, one line goes to stderr when it is a terminal
+  (`Fetching 22 repositories (up to 60s)...`, counting only the repositories due a fetch;
+  nothing when none is); never to stdout, so `--json` stays clean.
+- Never interactive: the fetch runs with `GIT_TERMINAL_PROMPT=0`, an empty `GIT_ASKPASS`,
+  no `SSH_ASKPASS`, `GCM_INTERACTIVE=never`, no terminal and no stdin. `GIT_SSH_COMMAND` is
+  `ssh -o BatchMode=yes -o ConnectTimeout=10` unless you set your own: your
+  `GIT_SSH_COMMAND` (else `core.sshCommand`) is kept, with ` -o BatchMode=yes` appended
+  only when it is a plain `ssh` command (no shell characters or quotes, no BatchMode of its
+  own); anything else (plink, a wrapper script) is used as it is. With only `GIT_SSH` set,
+  herdrmap leaves ssh alone. A repository that would need a password fails at once and is
+  reported as `authentication`.
+- Up to 6 repositories fetch at once; each has 20 seconds (a timeout reports the time it
+  had), and the fetch phase 60, counted from its start and including the reads that decide
+  what to fetch. After that no fetch starts and the running ones are killed (with every
+  process they started) and reported, so the phase ends at about 60 seconds; a local git read
+  already running then can add up to its own 10 second timeout. A repository the phase did
+  not reach is reported as not started only when it would have been fetched. A fetch that
+  ends on its own is never signalled, so helpers it leaves running on purpose (an ssh
+  ControlPersist master) stay. The table still shows, from what git already knew.
+- A fetch of your own (or a session's) running at the same moment can make herdrmap's fail
+  briefly on the remote-tracking ref's lock; it is reported as `ref locked (another git
+  process is using it)`, and the next run fetches again. Your fetch is not affected.
+- `--no-fetch` skips it for one run; `"worktree_fetch": false` in the config makes that the
+  default, and `--fetch` then fetches anyway. The flag wins over the setting.
+- `map`, `show`, `page` (the badges) and `worktree rm` never fetch. See
+  decisions/0003-worktree-fetch.md.
+
+Patch-ids are cached by commit, so they stay valid when a fetch moves a remote-tracking
+branch. Every other git call here only reads, each with `--no-optional-locks` so a session
 working in the repository is never blocked.
 
 ### herdrmap worktree rm <path> [--force] [--yes]

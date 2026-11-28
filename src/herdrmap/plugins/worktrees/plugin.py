@@ -10,6 +10,7 @@ import typer
 from herdrmap.core.models import Badge, BadgeTone, PluginContribution, Settings, Terminal
 from herdrmap.data.app_worktrees import app_worktree_folder
 from herdrmap.plugins.worktrees.cli import create_command_group
+from herdrmap.plugins.worktrees.fetch_record import FetchRecord, default_fetch_record_path
 from herdrmap.plugins.worktrees.inventory import (
     app_worktree_checkouts,
     describe_scans,
@@ -62,6 +63,7 @@ class WorktreePlugin:
         settings: Settings,
         *,
         size_cache_path: Path | None = None,
+        fetch_record_path: Path | None = None,
         patch_id_cache_path: Path | None = None,
         gh_binary: str = "gh",
         contribution_ttl: float = CONTRIBUTION_TTL_SECONDS,
@@ -70,7 +72,9 @@ class WorktreePlugin:
         self._roots = list(settings.worktree_roots)
         self._scan_app_folder = settings.scan_app_worktree_folder
         self._app_folder = settings.app_worktree_folder
+        self._fetch_by_default = settings.worktree_fetch
         self._size_cache_path = size_cache_path
+        self._fetch_record_path = fetch_record_path
         self._patch_ids = PatchIdCache(patch_id_cache_path or default_patch_id_cache_path())
         self._gh_binary = gh_binary
         self._contribution_ttl = contribution_ttl
@@ -86,7 +90,8 @@ class WorktreePlugin:
 
     def contribute(self, terminals: list[Terminal]) -> PluginContribution:
         # Only the repositories holding the terminals' own folders are read here, and only the
-        # worktrees that hold a terminal are read in full (reused for a few seconds).
+        # worktrees that hold a terminal are read in full (reused for a few seconds). Never
+        # fetches: only `worktree ls` does.
         worktrees = self._owned_worktrees(terminals)
         extras: dict[str, object] = {}
         badges: dict[str, list[Badge]] = {}
@@ -127,7 +132,11 @@ class WorktreePlugin:
             checkouts=self._checkouts,
             size_cache=lambda: SizeCache(self._size_cache_path or default_size_cache_path()),
             patch_ids=lambda: self._patch_ids,
+            fetch_record=lambda: FetchRecord(
+                self._fetch_record_path or default_fetch_record_path()
+            ),
             gh_binary=self._gh_binary,
+            fetch_by_default=self._fetch_by_default,
         )
 
 

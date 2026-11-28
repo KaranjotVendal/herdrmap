@@ -16,7 +16,7 @@ Layers under `src/herdrmap/`; imports point down only (decisions/0001-layers.md)
 | `data` | `hc`, `hosts`, `git`, `workset`, `plannotator`, `attention`, `settings`, `plugins`, `app_worktrees` | The config file reader, the Herdr app's worktree folder (`app_worktrees`), the plugin loader (the one place that reads entry points), the hc adapter (one `hc events` snapshot line, `hc ls` fallback; view-tab detection) and the host registry, the git branch read and folder check, the workset reader (goal, Inbox thread), the Plannotator attention adapter and the attention-source registry. |
 | `backend` | `project_map`, `herd_map`, `graph`, `links` | What counts as an agent session, roles and project labels; building the map (attention, needs-you, folder problems) and resolving `show` selectors; building the page graph (card kinds, statuses, unblocks, edges). |
 | `frontend` | `app`, `link_commands`, `render`, `page`, `page_template.html` | The Typer CLI (parses arguments, maps results and errors to exit codes), the text rendering, the page server (127.0.0.1 only) and the page itself (inline CSS and vanilla JS, nothing remote). |
-| `plugins` | `worktrees/` (`models`, `git`, `inventory`, `squash`, `removal`, `prs`, `sizes`, `render`, `cli`, `plugin`) | Plugins that ship with herdrmap. Each loads only through its `herdrmap.plugins` entry point, like an outside plugin. |
+| `plugins` | `worktrees/` (`models`, `git`, `inventory`, `fetch`, `fetch_record`, `squash`, `removal`, `prs`, `sizes`, `render`, `cli`, `plugin`) | Plugins that ship with herdrmap. Each loads only through its `herdrmap.plugins` entry point, like an outside plugin. |
 
 Tests live in `tests/unit/`; `herdrmap_fakes.py` has the fake host, branch reader and attention
 source. CLI tests build the app with `create_app(hosts=..., attention_sources=..., ...)` and pick
@@ -28,11 +28,14 @@ the fake with `--host`. Adapter tests use small stand-in scripts, never the real
   (each layer's `ruff.toml` bans it); plugins load only through `data/plugins.load_plugins`.
   A plugin may import `core`, `utils` and `data`, never `backend` or `frontend`
   (`src/herdrmap/plugins/ruff.toml`). See decisions/0002-plugins.md.
-- The worktree plugin only reads real repositories. `git worktree remove` and `git branch -d`
-  run only from `herdrmap worktree rm`; tests run them only against throwaway repositories
-  under pytest's `tmp_path` (`tests/unit/worktree_repos.py`), with the developer's git config
-  shut out by `tests/conftest.py`. Never run `worktree rm` or `--check-prs` against a real
-  repository while developing.
+- The worktree plugin writes to real repositories only through `worktree rm` and the narrow
+  default-branch fetch in `worktree ls` (decisions/0003); everything else only reads.
+  `git worktree remove` and `git branch -d` run only from `herdrmap worktree rm`, and
+  `git fetch` only from `herdrmap worktree ls` (`fetch.py`); tests run them only against
+  throwaway repositories and bare remotes under pytest's `tmp_path`
+  (`tests/unit/worktree_repos.py`), with the developer's git config shut out by
+  `tests/conftest.py`. While developing, never run `worktree ls` without `--no-fetch`,
+  `worktree rm`, or `--check-prs` against a real repository.
 
 - Each layer folder has a `ruff.toml` banning imports from the layers above it. Moving a module
   across layers is a decision record.

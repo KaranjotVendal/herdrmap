@@ -165,8 +165,17 @@ def removal_summary(plan: RemovalPlan) -> str:
     return "\n".join(lines)
 
 
+def _fetch_failure(repository: Worktree) -> str | None:
+    if repository.fetched is not False:
+        return None
+    return (
+        f"{repository.repo}: fetch failed ({repository.fetch_error}); showing what git already knew"
+    )
+
+
 def _fetch_hint(repository: Worktree, path: Path, now: datetime) -> str | None:
-    if not repository.has_remote:
+    # Not after a fetch this run succeeded.
+    if not repository.has_remote or repository.fetched is True:
         return None
     command = f"run: git -C {shlex.quote(str(path))} fetch"
     if repository.last_fetched is None:
@@ -188,9 +197,9 @@ def _prune_hint(repository: Worktree, missing: int, path: Path) -> str | None:
 
 
 def repository_hints(worktrees: list[Worktree], now: datetime) -> list[str]:
-    # One line per repository, in listing order, for a stale (or missing) fetch and for
-    # worktree folders git still lists but that are gone; each names the git command to run
-    # in the main worktree. herdrmap itself never runs them.
+    # One line per repository, in listing order, for a fetch this run that failed, for a
+    # stale (or missing) fetch and for worktree folders git still lists but that are gone; the
+    # last two name the git command to run in the main worktree.
     by_repository: dict[Path, list[Worktree]] = {}
     for worktree in worktrees:
         by_repository.setdefault(worktree.common_dir, []).append(worktree)
@@ -202,7 +211,11 @@ def repository_hints(worktrees: list[Worktree], now: datetime) -> list[str]:
         missing = sum(1 for worktree in repository_worktrees if worktree.missing)
         hints.extend(
             hint
-            for hint in (_fetch_hint(first, path, now), _prune_hint(first, missing, path))
+            for hint in (
+                _fetch_failure(first),
+                _fetch_hint(first, path, now),
+                _prune_hint(first, missing, path),
+            )
             if hint is not None
         )
     return hints

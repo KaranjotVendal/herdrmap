@@ -8,6 +8,7 @@ from herdrmap.core.errors import HostError, HostWriteError
 from herdrmap.core.models import (
     AgentStatus,
     Attention,
+    FolderProblem,
     Place,
     Terminal,
     TerminalDetails,
@@ -29,6 +30,9 @@ def make_terminal(
     parent: str | None = None,
     linked_parent: str | None = None,
     inbox_thread: str | None = None,
+    foreground_argv: list[str] | None = None,
+    view_of: str | None = None,
+    details: TerminalDetails | None = None,
 ) -> Terminal:
     return Terminal(
         address=address,
@@ -42,6 +46,9 @@ def make_terminal(
         parent=parent,
         linked_parent=linked_parent,
         inbox_thread=inbox_thread,
+        foreground_argv=foreground_argv or [],
+        view_of=view_of,
+        details=details,
     )
 
 
@@ -85,13 +92,20 @@ class FakeTerminalHost:
 
 @dataclass
 class FakeBranchReader:
-    # Branches by folder (None for any other folder); records every folder it is asked about.
+    # Branches and folder problems by folder (None for any other folder); records every folder
+    # it is asked about, for each.
     branches: dict[Path, str] = field(default_factory=dict)
+    problems: dict[Path, FolderProblem] = field(default_factory=dict)
     calls: list[Path] = field(default_factory=list)
+    checked: list[Path] = field(default_factory=list)
 
     def current_branch(self, folder: Path) -> str | None:
         self.calls.append(folder)
         return self.branches.get(folder)
+
+    def folder_problem(self, folder: Path) -> FolderProblem | None:
+        self.checked.append(folder)
+        return self.problems.get(folder)
 
 
 @dataclass

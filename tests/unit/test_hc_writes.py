@@ -78,11 +78,58 @@ def test_links_are_read_from_marked_terminals_only_and_the_label_wins(tmp_path: 
 
     assert (terminals["t48"].linked_parent, terminals["t48"].parent) == ("t7", "t30")
     assert terminals["t48"].inbox_thread == "msg_01A"
+    # The stand-in prints no snapshot, so the links come through the fallback listing.
     assert _calls(tmp_path) == [
+        "events --json",
         "ls --all --json",
         "ls --all --json --label herdrmap.linked=1",
         "get t48 --json",
     ]
+
+
+def test_with_a_snapshot_links_come_from_labels_without_the_marker_or_hc_get(
+    tmp_path: Path,
+) -> None:
+    # A link written before the marker existed (or with it removed) is still read.
+    calls = tmp_path / "calls.txt"
+    snapshot = json.dumps(
+        {
+            "seq": 1,
+            "terminals": [
+                {
+                    "address": "t7",
+                    "argv": ["claude"],
+                    "cwd": "/home/dev/acme-shop",
+                    "state": "live",
+                    "labels": {},
+                },
+                {
+                    "address": "t48",
+                    "argv": ["claude"],
+                    "cwd": "/home/dev/acme-shop",
+                    "state": "live",
+                    "parent": "t30",
+                    "labels": {"herdrmap.parent": "t7", "herdrmap.inbox-thread": "msg_01A"},
+                },
+            ],
+        }
+    )
+    script = tmp_path / "hc"
+    script.write_text(
+        f'#!/bin/sh\nprintf "%s\\n" "$*" >> {calls}\n'
+        '[ "$1" = "events" ] || exit 1\n'
+        f"cat <<'SNAPSHOT'\n{snapshot}\nSNAPSHOT\n"
+    )
+    script.chmod(script.stat().st_mode | stat.S_IXUSR)
+
+    terminals = {
+        terminal.address: terminal
+        for terminal in HcTerminalHost(binary=str(script)).list_terminals()
+    }
+
+    assert (terminals["t48"].linked_parent, terminals["t48"].parent) == ("t7", "t30")
+    assert terminals["t48"].inbox_thread == "msg_01A"
+    assert calls.read_text().splitlines() == ["events --json"]
 
 
 @pytest.mark.parametrize(
@@ -131,9 +178,12 @@ def test_a_link_read_failure_is_reported_once(tmp_path: Path) -> None:
     finally:
         hc_logger.removeHandler(handler)
 
-    warnings = [record for record in handler.records if record.levelno == logging.WARNING]
-    assert len(warnings) == 1
-    assert "links could not be read" in warnings[0].getMessage()
+    link_warnings = [
+        record
+        for record in handler.records
+        if record.levelno == logging.WARNING and "links could not be read" in record.getMessage()
+    ]
+    assert len(link_warnings) == 1
 
 
 @pytest.mark.parametrize(

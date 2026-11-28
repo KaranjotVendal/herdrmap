@@ -5,7 +5,9 @@ from pathlib import Path
 
 from pydantic import BaseModel, Field
 
-from herdrmap.core.models import JSON_SCHEMA_VERSION
+# The version of `herdrmap worktree ls --json`; its own, since its shape did not change when
+# herdrmap's map JSON went to version 2.
+WORKTREE_JSON_VERSION = 1
 
 
 class GitWorktree(BaseModel, frozen=True):
@@ -64,7 +66,7 @@ class Worktree(BaseModel, frozen=True):
 
 
 class WorktreeListing(BaseModel, frozen=True):
-    version: int = JSON_SCHEMA_VERSION
+    version: int = WORKTREE_JSON_VERSION
     worktrees: list[Worktree] = Field(default_factory=list)
 
 

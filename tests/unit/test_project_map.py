@@ -5,7 +5,13 @@ from pathlib import Path
 import pytest
 from herdrmap_fakes import make_terminal
 
-from herdrmap.backend.project_map import is_agent_session, map_projects
+from herdrmap.backend.project_map import (
+    agent_name,
+    agent_program,
+    is_agent_session,
+    is_live_agent_session,
+    map_projects,
+)
 from herdrmap.core.models import (
     AgentStatus,
     Place,
@@ -87,7 +93,114 @@ def test_a_stream_without_a_live_parent_stands_alone(parent: Terminal | None) ->
     ],
 )
 def test_is_agent_session(agent: str | None, status: AgentStatus, expected: bool) -> None:
-    assert is_agent_session(agent, status) is expected
+    assert is_agent_session(make_terminal("t1", agent=agent, status=status)) is expected
+
+
+@pytest.mark.parametrize(
+    "argv, expected",
+    [
+        (["claude", "--dangerously-skip-permissions", "--resume"], "claude"),
+        (["/usr/local/bin/claude"], "claude"),
+        (["pi"], "pi"),
+        (["claude-code"], "claude-code"),
+        (["node", "/opt/agents/bin/claude", "--resume"], "claude"),
+        (["node", "--no-warnings", "/opt/lib/node_modules/claude-code/cli.js"], "claude"),
+        (["bun", "/opt/lib/node_modules/pi-coding-agent/dist/cli.js"], "pi"),
+        (["node", "/opt/acme-shop/server.js"], None),
+        (["node", "/opt/acme-shop/cli.js"], None),
+        (["node"], None),
+        (["zsh", "-l"], None),
+        (["vim", "claude"], None),
+        (["sh", "-c", "claude --resume"], None),
+        (["less", "/opt/lib/node_modules/claude-code/cli.js"], None),
+        ([], None),
+    ],
+    ids=[
+        "claude-resumed",
+        "full-path",
+        "pi",
+        "claude-code",
+        "node-runs-a-claude-script",
+        "node-runs-the-claude-code-entry-point",
+        "bun-runs-the-pi-entry-point",
+        "node-dev-server",
+        "node-other-cli-js",
+        "bare-interpreter",
+        "shell",
+        "editor-mentioning-an-agent",
+        "shell-command-string",
+        "pager-on-an-entry-point",
+        "empty",
+    ],
+)
+def test_agent_program_matches_only_the_program_or_an_interpreters_script(
+    argv: list[str], expected: str | None
+) -> None:
+    assert agent_program(argv) == expected
+
+
+def test_a_shell_that_resumed_an_agent_is_an_agent_session_named_after_it() -> None:
+    # hc names the terminal's program (zsh) and has no status yet; the foreground is claude.
+    resumed = make_terminal(
+        "t5",
+        agent="zsh",
+        status=AgentStatus.NONE,
+        foreground_argv=["claude", "--dangerously-skip-permissions", "--resume"],
+        parent="t7",
+    )
+
+    places = map_projects([make_terminal("t7", place=Place(space="acme-shop")), resumed])
+
+    assert is_live_agent_session(resumed)
+    assert agent_name(resumed) == "claude"
+    assert places["t5"].role is SessionRole.STREAM
+
+
+@pytest.mark.parametrize(
+    "terminal, expected",
+    [
+        (make_terminal("t1", agent="claude-code", foreground_argv=["zsh"]), "claude-code"),
+        (make_terminal("t1", agent="zsh", status=AgentStatus.NONE), "zsh"),
+        (
+            make_terminal("t1", agent="zsh", status=AgentStatus.NONE, foreground_argv=["pi"]),
+            "pi",
+        ),
+        (
+            make_terminal(
+                "t1", agent="zsh", status=AgentStatus.WORKING, foreground_argv=["claude"]
+            ),
+            "claude",
+        ),
+    ],
+    ids=[
+        "host-names-an-agent",
+        "plain-shell",
+        "shell-running-an-agent",
+        "shell-running-an-agent-that-reports-a-status",
+    ],
+)
+def test_agent_name(terminal: Terminal, expected: str) -> None:
+    assert agent_name(terminal) == expected
+
+
+def test_a_view_tab_is_never_a_session_a_stream_or_a_parent() -> None:
+    # hc reports a view tab as the agent it shows, with that agent's status.
+    view = make_terminal(
+        "t60",
+        agent="claude-code",
+        status=AgentStatus.WORKING,
+        parent="t7",
+        view_of="stream-checkout",
+    )
+    under_view = make_terminal("t61", name="helper", parent="t60")
+
+    places = map_projects([make_terminal("t7", place=Place(space="acme-shop")), view, under_view])
+
+    assert not is_agent_session(view)
+    assert places["t60"].role is SessionRole.VIEW
+    assert places["t60"].parent is None
+    assert places["t7"].role is SessionRole.STANDALONE
+    assert places["t61"].role is SessionRole.STANDALONE
 
 
 @pytest.mark.parametrize(

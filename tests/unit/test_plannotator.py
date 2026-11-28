@@ -118,6 +118,6 @@ def test_a_missing_program_is_reported_once_across_folders_and_calls() -> None:
     finally:
         plannotator_logger.removeHandler(handler)
 
-    assert [record.getMessage() for record in records] == [
+    assert [record.getMessage() for record in records if record.levelno == logging.WARNING] == [
         "herdrmap-test-missing-plannotator not found on PATH; Inbox attention unknown"
     ]

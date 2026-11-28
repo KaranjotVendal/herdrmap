@@ -50,8 +50,9 @@ def attention_from_listing(listing: str) -> dict[str, Attention] | None:
 
 class PlannotatorAttentionSource:
     # The Plannotator Inbox implementation of AttentionSource: one read-only `read_thread`
-    # call per distinct project folder. A failed read is logged and left out; a missing
-    # program is reported once per source.
+    # call per distinct project folder. A failed read is left out; the first failure (a missing
+    # program, a timeout, an error, unreadable output) is a warning and later ones are logged at
+    # debug, so a page that refreshes every few seconds warns once.
     def __init__(
         self,
         binary: str = _PLANNOTATOR_BINARY,
@@ -59,8 +60,8 @@ class PlannotatorAttentionSource:
     ) -> None:
         self._binary = binary
         self._timeout = timeout
-        self._missing_reported = False
-        self._missing_lock = threading.Lock()
+        self._failure_reported = False
+        self._failure_lock = threading.Lock()
 
     def thread_attention(self, links: list[ThreadLink]) -> dict[str, Attention]:
         folders = list(dict.fromkeys(link.folder for link in links))
@@ -84,27 +85,31 @@ class PlannotatorAttentionSource:
                 command, capture_output=True, text=True, check=False, timeout=self._timeout
             )
         except FileNotFoundError:
-            self._report_missing()
+            self._report_failure(f"{self._binary} not found on PATH; Inbox attention unknown")
             return {}
         except subprocess.TimeoutExpired:
-            logger.warning(f"{self._binary} read_thread timed out after {self._timeout}s")
+            self._report_failure(f"{self._binary} read_thread timed out after {self._timeout}s")
             return {}
         except OSError as e:
-            logger.warning(f"{self._binary} read_thread failed to run: {e}")
+            self._report_failure(f"{self._binary} read_thread failed to run: {e}")
             return {}
         if completed.returncode != 0:
-            logger.warning(f"{self._binary} read_thread exited with code {completed.returncode}")
+            self._report_failure(
+                f"{self._binary} read_thread exited with code {completed.returncode}"
+            )
             return {}
         attention = attention_from_listing(completed.stdout)
         if attention is None:
-            logger.warning(f"{self._binary} read_thread printed unreadable output")
+            self._report_failure(f"{self._binary} read_thread printed unreadable output")
             return {}
         return attention
 
-    def _report_missing(self) -> None:
+    def _report_failure(self, message: str) -> None:
         # Reads run on several threads; the lock keeps the warning to one per source.
-        with self._missing_lock:
-            if self._missing_reported:
-                return
-            self._missing_reported = True
-        logger.warning(f"{self._binary} not found on PATH; Inbox attention unknown")
+        with self._failure_lock:
+            first = not self._failure_reported
+            self._failure_reported = True
+        if first:
+            logger.warning(message)
+        else:
+            logger.debug(message)

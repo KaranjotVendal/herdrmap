@@ -1,16 +1,30 @@
 from __future__ import annotations
 
 # Coding agents a host names as a terminal's program; they count as agent sessions even
-# before they report a status (backend.project_map.is_agent_session).
+# before they report a status (backend.project_map.is_agent_session). The same names, as the
+# basename of a foreground command line's program, make a terminal an agent session too.
 KNOWN_AGENT_NAMES: frozenset[str] = frozenset({"claude-code", "claude", "pi"})
+# Programs that run an agent's script: for these the script (the first argument that is not an
+# option) is what is matched, by its basename or by one of KNOWN_AGENT_ENTRY_POINTS.
+AGENT_INTERPRETERS: frozenset[str] = frozenset({"node", "bun"})
+# The end of an agent's script path (as an interpreter's argument), with the agent it runs.
+KNOWN_AGENT_ENTRY_POINTS: dict[str, str] = {
+    "/claude-code/cli.js": "claude",
+    "/claude-code/cli.mjs": "claude",
+    "/pi-coding-agent/dist/cli.js": "pi",
+}
 
 # The environment variable that picks the terminal host when --host is not given.
 HOST_ENV = "HERDRMAP_HOST"
 # How long a host may take to list its terminals before herdrmap gives up.
 HOST_LIST_TIMEOUT_SECONDS = 10.0
+# How long a host may take to print its one-line snapshot of every terminal before herdrmap
+# stops it and falls back to the plain listing.
+HOST_SNAPSHOT_TIMEOUT_SECONDS = 5.0
 
 GIT_BINARY = "git"
 GIT_BRANCH_READ_TIMEOUT_SECONDS = 3.0
+GIT_FOLDER_CHECK_TIMEOUT_SECONDS = 3.0
 
 # A stream's workset file, relative to its project root's folder (or its own folder); the
 # stream is its terminal name without STREAM_NAME_PREFIX.

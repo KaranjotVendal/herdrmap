@@ -1,14 +1,19 @@
 from __future__ import annotations
 
+from dataclasses import dataclass
 from pathlib import Path
 
 from pydantic import JsonValue
 
-from herdrmap.backend.project_map import is_live_agent_session, map_projects
+from herdrmap.backend.project_map import agent_name, is_live_agent_session, map_projects
 from herdrmap.core.errors import AmbiguousSelectorError, SelectorNotFoundError
 from herdrmap.core.models import (
+    AgentStatus,
+    Attention,
+    FolderProblem,
     FoundWorkset,
     HerdMap,
+    NeedsYouReason,
     PluginContribution,
     Project,
     ProjectPlace,
@@ -18,8 +23,9 @@ from herdrmap.core.models import (
     ShownSession,
     ShowResult,
     Terminal,
+    ThreadLink,
 )
-from herdrmap.core.seams import BranchReader, Plugin, TerminalHost
+from herdrmap.core.seams import AttentionSource, BranchReader, Plugin, TerminalHost
 from herdrmap.data.workset import read_workset
 from herdrmap.utils.config import STREAM_NAME_PREFIX, WORKSET_RELATIVE_PATH
 from herdrmap.utils.logging import initialise_logger
@@ -27,19 +33,49 @@ from herdrmap.utils.logging import initialise_logger
 logger = initialise_logger(__name__)
 
 
-class _CachedBranches:
-    # One branch read per distinct local folder of a live agent session; other terminals
-    # (shells, dev servers, finished ones) and folders on another machine get no branch.
-    def __init__(self, branch_reader: BranchReader) -> None:
+class _CachedFolders:
+    # One branch read and (with check_folders) at most one folder check per distinct local
+    # folder of a live agent session; other terminals (shells, dev servers, finished ones,
+    # views) and folders on another machine get neither. A folder with a branch is a work
+    # tree, so it is not checked.
+    def __init__(self, branch_reader: BranchReader, *, check_folders: bool) -> None:
         self._branch_reader = branch_reader
+        self._check_folders = check_folders
         self._branches: dict[Path, str | None] = {}
+        self._problems: dict[Path, FolderProblem | None] = {}
+
+    def _is_read(self, terminal: Terminal) -> bool:
+        return terminal.machine is None and is_live_agent_session(terminal)
 
     def branch_of(self, terminal: Terminal) -> str | None:
-        if terminal.machine is not None or not is_live_agent_session(terminal):
+        if not self._is_read(terminal):
             return None
         if terminal.cwd not in self._branches:
             self._branches[terminal.cwd] = self._branch_reader.current_branch(terminal.cwd)
         return self._branches[terminal.cwd]
+
+    def problem_of(self, terminal: Terminal) -> FolderProblem | None:
+        if not self._check_folders or not self._is_read(terminal):
+            return None
+        if self.branch_of(terminal) is not None:
+            return None
+        if terminal.cwd not in self._problems:
+            self._problems[terminal.cwd] = self._branch_reader.folder_problem(terminal.cwd)
+        return self._problems[terminal.cwd]
+
+
+def needs_you_reason(status: AgentStatus, attention: Attention | None) -> NeedsYouReason | None:
+    # Why a live agent session needs the person, the first that applies: its agent's own state
+    # (blocked, error), then its Inbox thread (open questions, then open actions).
+    if status is AgentStatus.BLOCKED:
+        return NeedsYouReason.BLOCKED
+    if status is AgentStatus.ERROR:
+        return NeedsYouReason.ERROR
+    if attention is not None and attention.open_questions > 0:
+        return NeedsYouReason.OPEN_QUESTION
+    if attention is not None and attention.actions > 0:
+        return NeedsYouReason.OPEN_ACTION
+    return None
 
 
 def stream_workset(stream: Terminal, root: Terminal) -> FoundWorkset | None:
@@ -132,27 +168,31 @@ def _session(
     place: ProjectPlace,
     *,
     depth: int,
-    branch: str | None,
+    folders: _CachedFolders,
     found: FoundWorkset | None,
     thread: tuple[str | None, str | None],
     extras: dict[str, JsonValue],
 ) -> Session:
+    is_live_agent = is_live_agent_session(terminal)
     return Session(
         address=terminal.address,
         name=terminal.name,
         place=terminal.place,
         cwd=str(terminal.cwd),
         machine=terminal.machine,
-        agent=terminal.agent,
+        agent=agent_name(terminal),
         status=terminal.status,
         state=terminal.state,
         role=place.role,
         parent=place.parent,
         depth=depth,
-        branch=branch,
+        branch=folders.branch_of(terminal),
         goal=found.goal if found is not None else None,
         inbox_thread=thread[0],
         inbox_folder=thread[1],
+        needs_you=needs_you_reason(terminal.status, None) if is_live_agent else None,
+        view_of=terminal.view_of,
+        folder_problem=folders.problem_of(terminal),
         extras=extras,
     )
 
@@ -174,12 +214,14 @@ def build_map(
     *,
     include_other: bool,
     contributions: dict[str, PluginContribution] | None = None,
+    check_folders: bool = False,
 ) -> HerdMap:
     # Projects (an orchestrator and its streams) in the host's order of their orchestrators,
-    # then standalone agent sessions, then (with include_other) every other terminal.
+    # then standalone agent sessions, then (with include_other) every other terminal. With
+    # check_folders (map and show, where the result is shown), each session's folder problem.
     places = map_projects(terminals)
     by_address = {terminal.address: terminal for terminal in terminals}
-    branches = _CachedBranches(branch_reader)
+    folders = _CachedFolders(branch_reader, check_folders=check_folders)
     sessions: dict[str, Session] = {}
     for terminal in terminals:
         place = places[terminal.address]
@@ -193,7 +235,7 @@ def build_map(
             terminal,
             place,
             depth=_depth_of(terminal.address, places),
-            branch=branches.branch_of(terminal),
+            folders=folders,
             found=found,
             thread=thread_link(terminal, by_address[place.project_root], found),
             extras=_extras_of(terminal.address, contributions or {}),
@@ -274,21 +316,105 @@ def select(herd_map: HerdMap, selector: str, *, projects: bool = True) -> Projec
     raise SelectorNotFoundError(f"no project label, session address or session name {selector!r}")
 
 
+def thread_links(herd_map: HerdMap) -> list[ThreadLink]:
+    # Each linked live agent session's thread, with the local folder whose workset named it.
+    return [
+        ThreadLink(thread_id=session.inbox_thread, folder=Path(session.inbox_folder))
+        for session in _live_agent_sessions(herd_map)
+        if session.inbox_thread is not None and session.inbox_folder is not None
+    ]
+
+
+def _live_agent_sessions(herd_map: HerdMap) -> list[Session]:
+    # Projects and the standalone list hold exactly the live agent sessions.
+    return [
+        *(session for project in herd_map.projects for session in project.sessions),
+        *herd_map.standalone,
+    ]
+
+
+def _read_attention(
+    attention_source: AttentionSource, links: list[ThreadLink]
+) -> dict[str, Attention]:
+    # One read for the whole map. A source should never raise; one that does leaves every
+    # thread's attention unknown, with a warning, rather than failing the map.
+    if not links:
+        return {}
+    try:
+        return attention_source.thread_attention(links)
+    except Exception as e:  # noqa: BLE001 - attention must never break map, show or page
+        logger.warning(f"Inbox attention could not be read: {e!r}")
+        return {}
+
+
+def _with_attention(session: Session, attention: dict[str, Attention]) -> Session:
+    thread_attention = attention.get(session.inbox_thread) if session.inbox_thread else None
+    if thread_attention is None:
+        return session
+    return session.model_copy(
+        update={
+            "attention": thread_attention,
+            "needs_you": needs_you_reason(session.status, thread_attention),
+        }
+    )
+
+
+def with_attention(herd_map: HerdMap, attention_source: AttentionSource) -> HerdMap:
+    # The map with each linked live agent session's thread attention and needs-you reason,
+    # read once for the whole map.
+    attention = _read_attention(attention_source, thread_links(herd_map))
+    if not attention:
+        return herd_map
+    return herd_map.model_copy(
+        update={
+            "projects": [
+                project.model_copy(
+                    update={
+                        "sessions": [
+                            _with_attention(session, attention) for session in project.sessions
+                        ]
+                    }
+                )
+                for project in herd_map.projects
+            ],
+            "standalone": [_with_attention(session, attention) for session in herd_map.standalone],
+        }
+    )
+
+
+@dataclass(frozen=True)
+class MapReading:
+    # One read of the host: the map, what each plugin contributed, and the terminals as the
+    # host listed them (with any details it gave), all from the same listing.
+    herd_map: HerdMap
+    contributions: dict[str, PluginContribution]
+    terminals: list[Terminal]
+
+
 def read_map_with_contributions(
     host: TerminalHost,
     branch_reader: BranchReader,
     *,
     include_other: bool,
     plugins: list[Plugin],
-) -> tuple[HerdMap, dict[str, PluginContribution]]:
-    # The map, with plugin extras on its sessions, and what each plugin contributed. Plugins
-    # see every terminal the host lists. Raises HostError when the host cannot be read.
+    attention_source: AttentionSource | None = None,
+    check_folders: bool = False,
+) -> MapReading:
+    # The map, with plugin extras on its sessions and (given a source) thread attention, what
+    # each plugin contributed, and the terminals it was built from. Plugins see every terminal
+    # the host lists. Raises HostError when the host cannot be read.
     terminals = host.list_terminals()
     contributions = plugin_contributions(plugins, terminals)
     herd_map = build_map(
-        terminals, branch_reader, include_other=include_other, contributions=contributions
+        terminals,
+        branch_reader,
+        include_other=include_other,
+        contributions=contributions,
+        check_folders=check_folders,
     )
-    return herd_map, contributions
+    if attention_source is not None:
+        herd_map = with_attention(herd_map, attention_source)
+    return MapReading(herd_map=herd_map, contributions=contributions, terminals=terminals)
 
 
 def read_map(
@@ -297,12 +423,18 @@ def read_map(
     *,
     include_other: bool,
     plugins: list[Plugin] | None = None,
+    attention_source: AttentionSource | None = None,
+    check_folders: bool = False,
 ) -> HerdMap:
     # The map of every terminal the host lists. Raises HostError when the host cannot be read.
-    herd_map, _contributions = read_map_with_contributions(
-        host, branch_reader, include_other=include_other, plugins=plugins or []
-    )
-    return herd_map
+    return read_map_with_contributions(
+        host,
+        branch_reader,
+        include_other=include_other,
+        plugins=plugins or [],
+        attention_source=attention_source,
+        check_folders=check_folders,
+    ).herd_map
 
 
 def show(
@@ -310,10 +442,18 @@ def show(
     branch_reader: BranchReader,
     selector: str,
     plugins: list[Plugin] | None = None,
+    attention_source: AttentionSource | None = None,
 ) -> ShowResult:
     # The project or session `selector` names, looked up among every terminal (non-agent and
     # finished ones included). Raises SelectorNotFoundError, AmbiguousSelectorError or HostError.
-    herd_map = read_map(host, branch_reader, include_other=True, plugins=plugins)
+    herd_map = read_map(
+        host,
+        branch_reader,
+        include_other=True,
+        plugins=plugins,
+        attention_source=attention_source,
+        check_folders=True,
+    )
     selected = select(herd_map, selector)
     if isinstance(selected, Project):
         return ShownProject(project=selected)

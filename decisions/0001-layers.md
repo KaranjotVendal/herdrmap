@@ -36,7 +36,8 @@ The host seam:
 - `core.seams.TerminalHost` is a Protocol with two read-only methods. `list_terminals()`
   returns host-neutral `core.models.Terminal` values: address, optional name, optional place
   (`space` and `tab` as separate fields), folder, machine (None when local), agent, status,
-  state and optional parent. `describe_terminals(addresses)` returns `TerminalDetails`
+  state, optional parent, the host's labels, the foreground program's command line and
+  `view_of` (the session a view tab shows; the adapter decides what a view is). `describe_terminals(addresses)` returns `TerminalDetails`
   (optional title and model) for the terminals the host can describe, leaving out any it
   cannot; the page uses it.
 - Adapters live in `data/`, one module per host. Everything host-specific stays there: running
@@ -51,7 +52,9 @@ The host seam:
   `start(name, parent, cwd, argv, thread) -> address`. The hc adapter keeps links in hc labels
   (`herdrmap.parent`, `herdrmap.inbox-thread`, marker `herdrmap.linked=1`) and reports the
   linked parent exactly as stored as `Terminal.linked_parent` beside hc's own
-  `Terminal.parent`, and the thread as `Terminal.inbox_thread`. The backend
+  `Terminal.parent`, and the thread as `Terminal.inbox_thread`. It reads them from the labels in
+  the first line of `hc events --json` (a full snapshot), with the marker listing and `hc get`
+  only as the fallback when that line cannot be read. The backend
   (`project_map.effective_parent`) lets the link win (the person's decision) while it names a
   live agent session, and falls back to the host's parent for a stale link. A Rex adapter implements the same three methods with its
   own links file keyed by block id; nothing above `data/` changes.

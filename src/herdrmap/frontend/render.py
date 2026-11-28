@@ -3,7 +3,10 @@ from __future__ import annotations
 from typing import assert_never
 
 from herdrmap.core.models import (
+    Attention,
+    FolderProblem,
     HerdMap,
+    NeedsYouReason,
     Place,
     Project,
     Session,
@@ -19,6 +22,19 @@ _INDENT = "  "
 _NO_SESSIONS = "no agent sessions"
 _STANDALONE_HEADING = "standalone"
 _OTHER_HEADING = "other"
+_NEEDS_YOU = "needs you"
+_VIEW_OF = "view of"
+_UNKNOWN_ATTENTION = "unknown"
+_FOLDER_PROBLEM_TEXT = {
+    FolderProblem.MISSING: "no longer exists",
+    FolderProblem.NOT_A_WORK_TREE: "is no longer in a git work tree",
+}
+_NEEDS_YOU_REASON_TEXT = {
+    NeedsYouReason.BLOCKED: "blocked",
+    NeedsYouReason.ERROR: "error",
+    NeedsYouReason.OPEN_QUESTION: "open question",
+    NeedsYouReason.OPEN_ACTION: "open action",
+}
 
 
 def place_text(place: Place | None) -> str | None:
@@ -33,11 +49,39 @@ def _label(session: Session) -> str:
     return session.name or place_text(session.place) or folder_name or session.address
 
 
+def _counted(count: int, noun: str) -> str:
+    return f"{count} {noun}" if count == 1 else f"{count} {noun}s"
+
+
+def _needs_you_marker(session: Session) -> str | None:
+    # "needs you" for an agent that is blocked or hit an error (its state already says which),
+    # with the count for an Inbox thread's open questions or actions.
+    attention = session.attention
+    match session.needs_you:
+        case None:
+            return None
+        case NeedsYouReason.OPEN_QUESTION if attention is not None:
+            return f"{_NEEDS_YOU} ({_counted(attention.open_questions, 'question')})"
+        case NeedsYouReason.OPEN_ACTION if attention is not None:
+            return f"{_NEEDS_YOU} ({_counted(attention.actions, 'action')})"
+        case _:
+            return _NEEDS_YOU
+
+
 def _state(session: Session) -> str:
-    # What the agent is doing; a finished terminal says so, whatever it last reported.
+    # What the agent is doing; a finished terminal says so, whatever it last reported. A
+    # session that needs the person says so after its state.
     if session.state is TerminalState.FINISHED:
         return session.state.value
-    return session.status.value
+    marker = _needs_you_marker(session)
+    return f"{session.status.value}, {marker}" if marker else session.status.value
+
+
+def _note(session: Session) -> str:
+    # The last column: a stream's goal, or what a view tab shows.
+    if session.view_of is not None:
+        return f"{_VIEW_OF} {session.view_of}"
+    return session.goal or ""
 
 
 def _cells(session: Session, depth: int) -> list[str]:
@@ -47,7 +91,7 @@ def _cells(session: Session, depth: int) -> list[str]:
         session.agent or _MISSING,
         _state(session),
         session.branch or _MISSING,
-        session.goal or "",
+        _note(session),
     ]
 
 
@@ -97,15 +141,34 @@ def _project_text(project: Project) -> str:
     return map_text(HerdMap(projects=[project]))
 
 
+def _attention_text(attention: Attention | None) -> str:
+    if attention is None:
+        return _UNKNOWN_ATTENTION
+    questions = _counted(attention.open_questions, "open question")
+    return f"{questions}, {_counted(attention.actions, 'action')}"
+
+
 def _session_text(session: Session, project: str | None) -> str:
     row = _cells(session, 0)
+    folder_text = (
+        f"{session.cwd} ({_FOLDER_PROBLEM_TEXT[session.folder_problem]})"
+        if session.folder_problem is not None
+        else session.cwd
+    )
     details = [
         ("role", session.role.value),
         ("project", project),
         ("parent", session.parent),
-        ("folder", session.cwd),
+        ("view of", session.view_of),
+        ("folder", folder_text),
         ("place", place_text(session.place)),
         ("machine", session.machine),
+        ("inbox thread", session.inbox_thread),
+        ("attention", _attention_text(session.attention) if session.inbox_thread else None),
+        (
+            "needs you",
+            _NEEDS_YOU_REASON_TEXT[session.needs_you] if session.needs_you is not None else None,
+        ),
     ]
     detail_lines = [f"{_INDENT}{key}: {value}" for key, value in details if value is not None]
     return "\n".join([*_aligned([row], [len(cell) for cell in row]), *detail_lines])
@@ -119,3 +182,26 @@ def show_text(result: ShowResult) -> str:
             return _session_text(session, project)
         case _:
             assert_never(result)
+
+
+def _shown_sessions(shown: HerdMap | ShowResult) -> list[Session]:
+    match shown:
+        case HerdMap(projects=projects, standalone=standalone, other=other):
+            project_sessions = [session for project in projects for session in project.sessions]
+            return [*project_sessions, *standalone, *other]
+        case ShownProject(project=project):
+            return list(project.sessions)
+        case ShownSession(session=session):
+            return [session]
+        case _:
+            assert_never(shown)
+
+
+def folder_warnings(shown: HerdMap | ShowResult) -> list[str]:
+    # One line per shown session whose folder is gone or is no longer a git work tree.
+    return [
+        f"warning: {session.address} ({_label(session)}): folder {session.cwd} "
+        f"{_FOLDER_PROBLEM_TEXT[session.folder_problem]}"
+        for session in _shown_sessions(shown)
+        if session.folder_problem is not None
+    ]

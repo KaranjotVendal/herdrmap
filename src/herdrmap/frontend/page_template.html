@@ -115,9 +115,16 @@
     return node;
   }
 
+  const NEEDS_YOU_REASONS = {
+    blocked: "blocked",
+    error: "error",
+    open_question: "question",
+    open_action: "action",
+  };
+
   function statusText(status) {
     switch (status.kind) {
-      case "needs_you": return "Needs you";
+      case "needs_you": return "Needs you" + (NEEDS_YOU_REASONS[status.reason] ? ": " + NEEDS_YOU_REASONS[status.reason] : "");
       case "building": return "Building";
       case "waiting": return "Waiting " + status.done_children + "/" + status.live_children;
       case "done": return "Done";

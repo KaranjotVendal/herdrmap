@@ -11,10 +11,10 @@ Layers under `src/herdrmap/`; imports point down only (decisions/0001-layers.md)
 
 | Layer | Modules | Holds |
 | --- | --- | --- |
-| `core` | `models`, `errors`, `seams` | Host-neutral pydantic models (Terminal, Place, Session, Project, HerdMap, show results, the page graph: Card, Edge, SessionGraph), errors, the `TerminalHost`, `BranchReader` and `AttentionSource` protocols. No I/O. |
+| `core` | `models`, `errors`, `seams` | Host-neutral pydantic models (Terminal with its labels, foreground program, view_of and details, Place, Session with attention, needs_you and folder_problem, Project, HerdMap, show results, the page graph: Card, Edge, SessionGraph), errors, the `TerminalHost`, `BranchReader` (branch and folder check) and `AttentionSource` protocols. No I/O. |
 | `utils` | `config`, `logging` | Constants and `initialise_logger`. |
-| `data` | `hc`, `hosts`, `git`, `workset`, `plannotator`, `attention`, `settings`, `plugins` | The config file reader, the plugin loader (the one place that reads entry points), the hc adapter and the host registry, the git branch read, the workset reader (goal, Inbox thread), the Plannotator attention adapter and the attention-source registry. |
-| `backend` | `project_map`, `herd_map`, `graph`, `links` | Roles and project labels; building the map and resolving `show` selectors; building the page graph (card kinds, statuses, unblocks, edges). |
+| `data` | `hc`, `hosts`, `git`, `workset`, `plannotator`, `attention`, `settings`, `plugins` | The config file reader, the plugin loader (the one place that reads entry points), the hc adapter (one `hc events` snapshot line, `hc ls` fallback; view-tab detection) and the host registry, the git branch read and folder check, the workset reader (goal, Inbox thread), the Plannotator attention adapter and the attention-source registry. |
+| `backend` | `project_map`, `herd_map`, `graph`, `links` | What counts as an agent session, roles and project labels; building the map (attention, needs-you, folder problems) and resolving `show` selectors; building the page graph (card kinds, statuses, unblocks, edges). |
 | `frontend` | `app`, `link_commands`, `render`, `page`, `page_template.html` | The Typer CLI (parses arguments, maps results and errors to exit codes), the text rendering, the page server (127.0.0.1 only) and the page itself (inline CSS and vanilla JS, nothing remote). |
 | `plugins` | `worktrees/` (`models`, `git`, `inventory`, `removal`, `prs`, `sizes`, `render`, `cli`, `plugin`) | Plugins that ship with herdrmap. Each loads only through its `herdrmap.plugins` entry point, like an outside plugin. |
 

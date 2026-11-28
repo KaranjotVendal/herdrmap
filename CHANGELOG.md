@@ -6,7 +6,48 @@ All notable changes to this project are recorded here. The format follows
 
 ## [Unreleased]
 
+### Changed
+
+- The JSON version is now 2 (map, show, link, unlink, start and `/graph.json`): `needs_you`
+  also covers blocked and error agents, `agent` can name the foreground agent, and `role`
+  has the value `view`. `worktree ls --json` keeps its own version 1.
+- The hc adapter reads every terminal from the first line of `hc events --json` (a snapshot
+  with labels, command line, foreground program and title, remote machines included), then
+  stops the command (killed and reaped on every path, 5 second limit). Links come from the
+  snapshot's labels, so reading no longer needs the `herdrmap.linked=1` marker (link still
+  writes it), and the page's titles and models need no `hc get` per session. When the
+  snapshot cannot be read, herdrmap warns once and falls back to `hc ls --all --json`, the
+  marker listing and `hc get` as before. A snapshot read that timed out, could not start or
+  printed no snapshot is not retried by the same run; a helper that keeps the output open
+  cannot hang the read.
+- A terminal whose foreground program is a known agent counts as an agent session even when hc
+  lists it as a shell with no status (a resumed `claude --resume`), including an agent run
+  through `node` or `bun`; its `agent` shows that agent whenever hc names a program that is not
+  a known agent.
+- View tabs (label `view-of=<stream>`, or a foreground `hc attach <terminal>`) are never
+  sessions: role `view`, never a stream, standalone or parent; listed under `other` with
+  `--all` as `view of <stream>`.
+- The workset's Inbox thread is the first `msg_` id on the first line labelled "Inbox thread"
+  (`Inbox thread: ...`, `- Inbox thread owned: ...`, `**Inbox thread:** ...`), else on the
+  first line that mentions "Inbox thread" (any case), wherever the id sits on that line.
+- "Needs you" on the page also covers an agent that says `blocked` or `error`; the card's
+  status gains `reason` (`blocked`, `error`, `open_question`, `open_action`) and the pill
+  names it.
+- Plannotator read failures warn once per run (later ones go to the log at debug).
+
 ### Added
+
+- `map` and `show` read Inbox attention like the page (`--attention`, `HERDRMAP_ATTENTION`;
+  one read per map, failures degrade with one warning). The text map marks sessions that need
+  you after their state; `show` prints the session's Inbox thread, its attention and why it
+  needs you. Session JSON gains `attention`, `needs_you`, `view_of` and `folder_problem`
+  (see the version 2 note above).
+- `map` and `show` (only) warn on stderr for a live agent session whose local folder is gone
+  or is no longer in a git work tree (`folder_problem`: `missing`, `not_a_work_tree`; other
+  git failures are unknown), one read-only check per folder.
+- `Terminal` gains `labels`, `foreground_argv`, `view_of` and `details` (title and model when
+  the listing has them; `describe_terminals` is asked only for the rest); `BranchReader`
+  gains `folder_problem`.
 
 - `herdrmap link <session> --to <orchestrator> [--thread msg_...]`, `herdrmap unlink <session>`
   and `herdrmap start <name> --under <orchestrator> [--cwd DIR] [--thread msg_...] -- <command>`.
@@ -18,7 +59,7 @@ All notable changes to this project are recorded here. The format follows
 - `TerminalHost` gains `set_links`, `clear_links` and `start` (hc: `hc label`, `hc run --bg`).
 
 - `herdrmap map [--json] [--all]`: projects (an orchestrator and its streams), standalone agent
-  sessions, and with `--all` the other terminals; JSON at version 1.
+  sessions, and with `--all` the other terminals; JSON with a `version` key.
 - `herdrmap show <selector> [--json]`: one project by label, or one session by address or exact
   name. Exit codes: 3 host failure, 4 not found, 5 ambiguous (a project label shared by several
   projects, or an exact name shared by several sessions); 1 and 2 stay Python's and Typer's.
@@ -36,7 +77,7 @@ All notable changes to this project are recorded here. The format follows
 - `TerminalHost.describe_terminals`: session titles and models (hc: `hc get <address> --json`).
 - Plugins: found through the `herdrmap.plugins` entry point group, enabled in
   `~/.config/herdrmap/config.json` (`HERDRMAP_CONFIG`). A plugin adds session `extras` (in the
-  map and show JSON, keyed by plugin name; additive, still version 1), card badges and its own
+  map and show JSON, keyed by plugin name; additive), card badges and its own
   commands. A broken plugin is skipped with a warning.
 - The `worktree` plugin: `herdrmap worktree ls [--orphans] [--size] [--check-prs] [--json]` and
   `herdrmap worktree rm <path> [--force] [--yes]` (shows what would be lost, asks y/N, refuses

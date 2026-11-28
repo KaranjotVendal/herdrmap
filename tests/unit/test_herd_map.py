@@ -1,12 +1,29 @@
 from __future__ import annotations
 
+import logging
 from pathlib import Path
 
 import pytest
-from herdrmap_fakes import FakeBranchReader, make_terminal
+from herdrmap_fakes import (
+    FakeAttentionSource,
+    FakeBranchReader,
+    FakeTerminalHost,
+    RecordingHandler,
+    make_terminal,
+)
 
-from herdrmap.backend.herd_map import build_map
-from herdrmap.core.models import AgentStatus, Place, SessionRole, TerminalState
+from herdrmap.backend.herd_map import build_map, read_map
+from herdrmap.core.models import (
+    AgentStatus,
+    Attention,
+    FolderProblem,
+    NeedsYouReason,
+    Place,
+    SessionRole,
+    Terminal,
+    TerminalState,
+    ThreadLink,
+)
 
 
 def _write_workset(folder: Path, stream: str, goal: str) -> None:
@@ -216,3 +233,157 @@ def test_goal_and_thread_each_come_from_the_first_workset_that_has_them(
         expected_thread,
         str(tmp_path / expected_folder),
     )
+
+
+def test_a_view_tab_is_listed_only_under_other_as_a_view_of_its_stream() -> None:
+    terminals = [
+        make_terminal("t7", place=Place(space="acme-shop")),
+        make_terminal("t48", name="stream-checkout", parent="t7"),
+        make_terminal("t60", status=AgentStatus.WORKING, view_of="stream-checkout"),
+    ]
+
+    default = build_map(terminals, FakeBranchReader(), include_other=False)
+    everything = build_map(terminals, FakeBranchReader(), include_other=True)
+
+    assert [session.address for session in default.projects[0].sessions] == ["t7", "t48"]
+    assert default.standalone == []
+    assert default.other == []
+    [view] = everything.other
+    assert (view.address, view.role, view.view_of, view.needs_you, view.branch) == (
+        "t60",
+        SessionRole.VIEW,
+        "stream-checkout",
+        None,
+        None,
+    )
+
+
+@pytest.mark.parametrize(
+    "status, expected",
+    [
+        (AgentStatus.BLOCKED, NeedsYouReason.BLOCKED),
+        (AgentStatus.ERROR, NeedsYouReason.ERROR),
+        (AgentStatus.WORKING, None),
+    ],
+    ids=["blocked", "error", "working"],
+)
+def test_a_live_agent_needs_you_from_its_own_state(
+    status: AgentStatus, expected: NeedsYouReason | None
+) -> None:
+    herd_map = build_map(
+        [make_terminal("t30", status=status)], FakeBranchReader(), include_other=False
+    )
+
+    assert herd_map.standalone[0].needs_you is expected
+
+
+def _linked_project(shop: Path) -> list[Terminal]:
+    return [
+        make_terminal("t7", place=Place(space="acme-shop"), cwd=shop),
+        make_terminal("t48", name="stream-checkout", cwd=shop, parent="t7", inbox_thread="msg_01A"),
+        make_terminal("t49", name="stream-search", cwd=shop, parent="t7", inbox_thread="msg_01B"),
+        make_terminal("t30", cwd=shop, inbox_thread="msg_01C"),
+    ]
+
+
+def test_the_map_reads_attention_once_for_every_linked_session() -> None:
+    shop = Path("/home/dev/acme-shop")
+    source = FakeAttentionSource(
+        attention={
+            "msg_01A": Attention(open_questions=2, actions=0),
+            "msg_01B": Attention(open_questions=0, actions=0),
+            "msg_01C": Attention(open_questions=0, actions=1),
+        }
+    )
+
+    herd_map = read_map(
+        FakeTerminalHost(terminals=_linked_project(shop)),
+        FakeBranchReader(),
+        include_other=False,
+        attention_source=source,
+    )
+
+    assert source.calls == [
+        [
+            ThreadLink(thread_id="msg_01A", folder=shop),
+            ThreadLink(thread_id="msg_01B", folder=shop),
+            ThreadLink(thread_id="msg_01C", folder=shop),
+        ]
+    ]
+    sessions = {
+        session.address: session
+        for session in [*herd_map.projects[0].sessions, *herd_map.standalone]
+    }
+    assert {address: session.needs_you for address, session in sessions.items()} == {
+        "t7": None,
+        "t48": NeedsYouReason.OPEN_QUESTION,
+        "t49": None,
+        "t30": NeedsYouReason.OPEN_ACTION,
+    }
+    assert sessions["t48"].attention == Attention(open_questions=2, actions=0)
+    assert sessions["t7"].attention is None
+
+
+class _BrokenAttentionSource:
+    def thread_attention(self, links: list[ThreadLink]) -> dict[str, Attention]:
+        raise RuntimeError("inbox down")
+
+
+def test_an_attention_source_that_raises_leaves_attention_unknown_with_a_warning() -> None:
+    handler = RecordingHandler()
+    herd_map_logger = logging.getLogger("herdrmap.backend.herd_map")
+    herd_map_logger.addHandler(handler)
+    try:
+        herd_map = read_map(
+            FakeTerminalHost(terminals=_linked_project(Path("/home/dev/acme-shop"))),
+            FakeBranchReader(),
+            include_other=False,
+            attention_source=_BrokenAttentionSource(),
+        )
+    finally:
+        herd_map_logger.removeHandler(handler)
+
+    assert all(session.attention is None for session in herd_map.projects[0].sessions)
+    assert [
+        record.getMessage() for record in handler.records if record.levelno == logging.WARNING
+    ] == ["Inbox attention could not be read: RuntimeError('inbox down')"]
+
+
+def test_a_folder_is_checked_once_and_only_when_it_has_no_branch() -> None:
+    shop = Path("/home/dev/acme-shop")
+    gone = Path("/home/dev/acme-shop-checkout")
+    branch_reader = FakeBranchReader(
+        branches={shop: "main"}, problems={gone: FolderProblem.MISSING}
+    )
+    terminals = [
+        make_terminal("t7", cwd=shop),
+        make_terminal("t48", cwd=gone, parent="t7"),
+        make_terminal("t49", cwd=gone, parent="t7"),
+        make_terminal("t31", cwd=gone, agent="zsh", status=AgentStatus.NONE),
+        make_terminal("build-box/t3", cwd=gone, machine="build-box", parent="t7"),
+    ]
+
+    herd_map = build_map(terminals, branch_reader, include_other=True, check_folders=True)
+
+    assert branch_reader.checked == [gone]
+    sessions = {
+        session.address: session.folder_problem
+        for session in [*herd_map.projects[0].sessions, *herd_map.other]
+    }
+    assert sessions == {
+        "t7": None,
+        "t48": FolderProblem.MISSING,
+        "t49": FolderProblem.MISSING,
+        "build-box/t3": None,
+        "t31": None,
+    }
+
+
+def test_folders_are_not_checked_unless_asked() -> None:
+    gone = Path("/home/dev/acme-shop-gone")
+    branch_reader = FakeBranchReader(problems={gone: FolderProblem.MISSING})
+
+    herd_map = build_map([make_terminal("t30", cwd=gone)], branch_reader, include_other=False)
+
+    assert branch_reader.checked == []
+    assert herd_map.standalone[0].folder_problem is None

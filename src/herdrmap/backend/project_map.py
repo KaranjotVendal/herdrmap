@@ -9,6 +9,8 @@ from herdrmap.utils.logging import initialise_logger
 logger = initialise_logger(__name__)
 
 _OPTION_PREFIX = "-"
+# (terminal address, name) pairs whose link by name was already reported as ambiguous.
+_reported_ambiguous_names: set[tuple[str, str]] = set()
 
 
 def _script_argument(arguments: list[str]) -> str | None:
@@ -75,9 +77,34 @@ def agent_name(terminal: Terminal) -> str | None:
     return agent_program(terminal.foreground_argv) or terminal.agent
 
 
+def _named_parent(terminal: Terminal, live_agents: set[str]) -> str | None:
+    # The orchestrator a link recorded by name points to now: the one live agent session among
+    # the live terminals with that name (a restarted orchestrator; an old terminal left as a
+    # shell with the name does not count). None when no candidate is one, and when several are
+    # (warned once per run for each terminal and name).
+    agents = [address for address in terminal.linked_parent_candidates if address in live_agents]
+    if len(agents) == 1:
+        return agents[0]
+    if len(agents) > 1:
+        reported = (terminal.address, terminal.linked_parent_name or "")
+        if reported not in _reported_ambiguous_names:
+            _reported_ambiguous_names.add(reported)
+            logger.warning(
+                f"link by name ignored terminal={terminal.address} "
+                f"name={terminal.linked_parent_name}: several live agent sessions have it "
+                f"({', '.join(agents)})"
+            )
+    return None
+
+
 def effective_parent(terminal: Terminal, live_agents: set[str]) -> str | None:
-    # A herdrmap link wins over the host's own parent while the linked orchestrator is a live
-    # agent session; a stale link (gone, finished, not an agent) falls back to the host's.
+    # A herdrmap link wins over the host's own parent while its orchestrator is a live agent
+    # session: first by the name it recorded (_named_parent), else by the address it recorded.
+    # A stale link (gone, finished, not an agent, a name with no single match) falls back to
+    # the host's.
+    named = _named_parent(terminal, live_agents)
+    if named is not None:
+        return named
     linked = terminal.linked_parent
     if linked is None:
         return terminal.parent

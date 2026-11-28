@@ -422,3 +422,96 @@ def test_a_linked_threads_folder_follows_the_workset_order(
 def test_a_trailing_newline_is_not_valid(check: Callable[[str], bool], value: str) -> None:
     assert check(value) is False
     assert check(value.rstrip("\n")) is True
+
+
+@pytest.mark.parametrize(
+    "flags, outlives",
+    [([], True), (["--end-with-orchestrator"], False)],
+    ids=["outlives-by-default", "end-with-orchestrator"],
+)
+def test_start_outlives_the_orchestrator_unless_asked_to_end_with_it(
+    flags: list[str], outlives: bool
+) -> None:
+    host = FakeTerminalHost(terminals=_terminals())
+
+    result = _invoke(
+        host, "start", "stream-docs", "--under", "t7", *flags, "--json", "--", "claude"
+    )
+
+    assert result.exit_code == 0, result.output
+    assert host.outlive_parent == [outlives]
+    assert json.loads(result.stdout)["outlives_orchestrator"] is outlives
+
+
+@pytest.mark.parametrize(
+    "command, command_tail",
+    [
+        (["link", "t30", "--to"], []),
+        (["start", "stream-docs", "--under"], ["--", "claude"]),
+    ],
+    ids=["link", "start"],
+)
+@pytest.mark.parametrize(
+    "orchestrator, others, expected_name",
+    [
+        (make_terminal("t7", name="acme-lead"), [], "acme-lead"),
+        (make_terminal("t7"), [], None),
+        (
+            make_terminal("t7", name="acme-lead"),
+            [make_terminal("t33", name="acme-lead", agent="zsh", status=AgentStatus.NONE)],
+            None,
+        ),
+        (
+            make_terminal("t7", name="acme-lead"),
+            [make_terminal("t33", name="acme-lead", state=TerminalState.FINISHED)],
+            "acme-lead",
+        ),
+        (
+            make_terminal("t7", name="acme-lead"),
+            [make_terminal("build-box/t7", name="acme-lead", machine="build-box")],
+            None,
+        ),
+        (make_terminal("t7", name="t30"), [], None),
+        (
+            make_terminal("build-box/t7", name="box-lead", machine="build-box"),
+            [make_terminal("t33", name="box-lead")],
+            None,
+        ),
+        (make_terminal("build-box/t7", name="box-lead", machine="build-box"), [], "box-lead"),
+    ],
+    ids=[
+        "unique-name",
+        "no-name",
+        "name-shared-with-a-live-shell",
+        "a-finished-namesake-does-not-count",
+        "name-shared-with-another-machines-session",
+        "name-is-another-terminals-address",
+        "remote-name-shared-with-a-local-session",
+        "unique-remote-name",
+    ],
+)
+def test_the_orchestrator_is_recorded_by_name_only_when_the_name_picks_it_out(
+    command: list[str],
+    command_tail: list[str],
+    orchestrator: Terminal,
+    others: list[Terminal],
+    expected_name: str | None,
+) -> None:
+    host = FakeTerminalHost(
+        terminals=[orchestrator, make_terminal("t30", name="docs-lead"), *others]
+    )
+
+    result = _invoke(host, *command, orchestrator.address, *command_tail)
+
+    assert result.exit_code == 0, result.output
+    assert host.writes[0][2] == orchestrator.address
+    assert host.recorded_names == [expected_name]
+
+
+def test_start_does_not_record_by_name_a_stream_named_like_its_orchestrator() -> None:
+    host = FakeTerminalHost(terminals=_terminals())
+
+    result = _invoke(host, "start", "acme-lead", "--under", "t7", "--", "claude")
+
+    assert result.exit_code == 0, result.output
+    assert host.recorded_names == [None]

@@ -107,9 +107,14 @@ def add_link_commands(
             None, "--cwd", help="Its folder (default: the orchestrator's)."
         ),
         thread: str | None = typer.Option(None, "--thread", help=_THREAD_HELP),
+        end_with_orchestrator: bool = typer.Option(  # noqa: FBT001 - Typer, not a caller, passes CLI flags
+            False,
+            "--end-with-orchestrator",
+            help="End it when the orchestrator's program ends (default: it keeps running).",
+        ),
         as_json: bool = typer.Option(False, "--json", help=_JSON_HELP),  # noqa: FBT001 - Typer, not a caller, passes CLI flags
     ) -> None:
-        """Start a stream under an orchestrator; it ends when the orchestrator ends."""
+        """Start a stream under an orchestrator; it keeps running when the orchestrator ends."""
         if not is_valid_name(name):
             raise typer.BadParameter(
                 f"{name!r}: a name is 1-32 characters of a-z 0-9 - _", param_hint="NAME"
@@ -124,6 +129,7 @@ def add_link_commands(
                 cwd=cwd,
                 argv=command,
                 thread=checked_thread,
+                outlive_orchestrator=not end_with_orchestrator,
             )
         )
         typer.echo(result.model_dump_json(indent=2) if as_json else result.address)

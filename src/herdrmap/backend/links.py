@@ -10,7 +10,14 @@ from herdrmap.core.errors import (
     LinkRefusedError,
     SelectorNotFoundError,
 )
-from herdrmap.core.models import HerdMap, LinkResult, Session, StartResult, Terminal
+from herdrmap.core.models import (
+    HerdMap,
+    LinkResult,
+    Session,
+    StartResult,
+    Terminal,
+    TerminalState,
+)
 from herdrmap.core.seams import BranchReader, TerminalHost
 from herdrmap.utils.logging import initialise_logger
 
@@ -96,6 +103,33 @@ def _check_link(herd_map: HerdMap, session: Session, target: Session) -> None:
             raise LinkRefusedError(f"the {side} {candidate.address} is not a live agent session")
 
 
+def _recorded_name(
+    herd_map: HerdMap, terminals: dict[str, Terminal], orchestrator: Session
+) -> str | None:
+    # The name to record a link to `orchestrator` by, so the link follows it when it restarts
+    # under a new address with the same name; None (record the address) unless it has a valid
+    # name that exactly one live terminal on its machine carries and that, as a selector
+    # (`--to`, `--under`), picks out this orchestrator (not another machine's session or a
+    # terminal whose address it is).
+    name = orchestrator.name
+    if name is None or not is_valid_name(name):
+        return None
+    carriers = [
+        terminal
+        for terminal in terminals.values()
+        if terminal.state is TerminalState.LIVE
+        and terminal.machine == orchestrator.machine
+        and terminal.name == name
+    ]
+    if len(carriers) != 1:
+        return None
+    try:
+        selected = _session(herd_map, name, prefer_live_agents=True)
+    except SelectorNotFoundError, AmbiguousSelectorError:
+        return None
+    return name if selected.address == orchestrator.address else None
+
+
 def _read(host: TerminalHost, branch_reader: BranchReader) -> tuple[HerdMap, dict[str, Terminal]]:
     terminals = host.list_terminals()
     herd_map = build_map(terminals, branch_reader, include_other=True)
@@ -110,17 +144,22 @@ def link(
     target_selector: str,
     thread: str | None,
 ) -> LinkResult:
-    """Records `target` as the session's orchestrator and, when given, `thread` as its Inbox
-    thread (replacing the one stored; without `thread` the stored one stays). Raises
+    """Records `target` as the session's orchestrator (by name when the name picks it out
+    alone, else by address) and, when given, `thread` as its Inbox thread (replacing the one
+    stored; without `thread` the stored one stays). Raises
     SelectorNotFoundError, AmbiguousSelectorError, LinkRefusedError, HostError or
     HostWriteError."""
     herd_map, terminals = _read(host, branch_reader)
     session = _session(herd_map, session_selector, prefer_live_agents=True)
     target = _session(herd_map, target_selector, prefer_live_agents=True)
     _check_link(herd_map, session, target)
-    host.set_links(session.address, target.address, thread)
+    parent_name = _recorded_name(herd_map, terminals, target)
+    host.set_links(session.address, target.address, thread, parent_name=parent_name)
     stored_thread = thread if thread is not None else terminals[session.address].inbox_thread
-    logger.info(f"linked session={session.address} parent={target.address} thread={stored_thread}")
+    logger.info(
+        f"linked session={session.address} parent={target.address} parent_name={parent_name} "
+        f"thread={stored_thread}"
+    )
     return LinkResult(address=session.address, parent=target.address, inbox_thread=stored_thread)
 
 
@@ -166,17 +205,40 @@ def start(
     cwd: str | None,
     argv: list[str],
     thread: str | None,
+    outlive_orchestrator: bool = True,
 ) -> StartResult:
-    """Starts `argv` as a new terminal under the orchestrator, linked to it (and to `thread`),
-    in `cwd` or the orchestrator's folder. Raises SelectorNotFoundError,
-    AmbiguousSelectorError, LinkRefusedError, InvalidFolderError, HostError or HostWriteError."""
-    herd_map, _terminals = _read(host, branch_reader)
+    """Starts `argv` as a new terminal under the orchestrator, linked to it (by name as for
+    link) and to `thread`, in `cwd` or the orchestrator's folder. It keeps running when the
+    orchestrator's program ends unless `outlive_orchestrator` is False. Raises
+    SelectorNotFoundError, AmbiguousSelectorError, LinkRefusedError, InvalidFolderError,
+    HostError or HostWriteError."""
+    herd_map, terminals = _read(host, branch_reader)
     orchestrator = _session(herd_map, orchestrator_selector, prefer_live_agents=True)
     if not _is_live_agent(herd_map, orchestrator.address):
         raise LinkRefusedError(
             f"the orchestrator {orchestrator.address} is not a live agent session"
         )
     folder = _start_folder(orchestrator, cwd)
-    address = host.start(name, orchestrator.address, Path(folder), argv, thread)
-    logger.info(f"started address={address} name={name} parent={orchestrator.address}")
-    return StartResult(address=address, name=name, parent=orchestrator.address, cwd=folder)
+    # A stream named like its orchestrator would match its own name.
+    recorded_name = _recorded_name(herd_map, terminals, orchestrator)
+    parent_name = recorded_name if recorded_name != name else None
+    address = host.start(
+        name,
+        orchestrator.address,
+        Path(folder),
+        argv,
+        thread,
+        parent_name=parent_name,
+        outlive_parent=outlive_orchestrator,
+    )
+    logger.info(
+        f"started address={address} name={name} parent={orchestrator.address} "
+        f"parent_name={parent_name} outlives_orchestrator={outlive_orchestrator}"
+    )
+    return StartResult(
+        address=address,
+        name=name,
+        parent=orchestrator.address,
+        cwd=folder,
+        outlives_orchestrator=outlive_orchestrator,
+    )

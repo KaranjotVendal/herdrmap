@@ -29,6 +29,8 @@ def make_terminal(
     status: AgentStatus = AgentStatus.IDLE,
     parent: str | None = None,
     linked_parent: str | None = None,
+    linked_parent_name: str | None = None,
+    linked_parent_candidates: list[str] | None = None,
     inbox_thread: str | None = None,
     foreground_argv: list[str] | None = None,
     view_of: str | None = None,
@@ -45,6 +47,8 @@ def make_terminal(
         status=status,
         parent=parent,
         linked_parent=linked_parent,
+        linked_parent_name=linked_parent_name,
+        linked_parent_candidates=linked_parent_candidates or [],
         inbox_thread=inbox_thread,
         foreground_argv=foreground_argv or [],
         view_of=view_of,
@@ -64,6 +68,10 @@ class FakeTerminalHost:
     writes: list[tuple[object, ...]] = field(default_factory=list)
     write_error: HostWriteError | None = None
     started_address: str = "t99"
+    # The parent name each set_links or start was given (None: by address), and the
+    # outlive_parent each start was given, in order.
+    recorded_names: list[str | None] = field(default_factory=list)
+    outlive_parent: list[bool] = field(default_factory=list)
 
     def list_terminals(self) -> list[Terminal]:
         if self.error is not None:
@@ -74,14 +82,34 @@ class FakeTerminalHost:
         self.described.append(list(addresses))
         return {address: self.details[address] for address in addresses if address in self.details}
 
-    def set_links(self, address: str, parent: str | None, thread: str | None) -> None:
+    def set_links(
+        self,
+        address: str,
+        parent: str | None,
+        thread: str | None,
+        *,
+        parent_name: str | None = None,
+    ) -> None:
         self._write(("set_links", address, parent, thread))
+        self.recorded_names.append(parent_name)
 
     def clear_links(self, address: str) -> None:
         self._write(("clear_links", address))
 
-    def start(self, name: str, parent: str, cwd: Path, argv: list[str], thread: str | None) -> str:
+    def start(
+        self,
+        name: str,
+        parent: str,
+        cwd: Path,
+        argv: list[str],
+        thread: str | None,
+        *,
+        parent_name: str | None = None,
+        outlive_parent: bool = True,
+    ) -> str:
         self._write(("start", name, parent, cwd, tuple(argv), thread))
+        self.recorded_names.append(parent_name)
+        self.outlive_parent.append(outlive_parent)
         return self.started_address
 
     def _write(self, write: tuple[object, ...]) -> None:

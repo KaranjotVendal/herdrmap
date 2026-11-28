@@ -8,6 +8,22 @@ All notable changes to this project are recorded here. The format follows
 
 ### Changed
 
+- `herdrmap start` passes hc's `--outlive-parent`, so a stream keeps running when its
+  orchestrator's program ends; `--end-with-orchestrator` keeps the old behaviour. Start JSON
+  gains `outlives_orchestrator` (still version 2). `TerminalHost.start` gains
+  `outlive_parent` (default True).
+- `link` and `start` also record the orchestrator's name in a new label,
+  `herdrmap.parent-name` (`acme-lead`, or `build-box/box-lead` on another machine), when
+  exactly one live terminal on its machine has that name and the name picks it out as a
+  selector (`start`: not when the stream has the same name); `herdrmap.parent` keeps the
+  address, as before. The name wins while it matches the one live agent session with that name
+  on that machine (never the linked session itself), so a stream stays under an orchestrator
+  restarted under a new address; otherwise the address applies as before, and an address is
+  never read as a name. Several live agent sessions with the name: ignored, warned once per
+  run. Re-linking without a name and `unlink` remove the name label. `map`, `show` and the
+  page still show the resolved address. `TerminalHost.set_links` and `start` gain
+  `parent_name`; `Terminal` gains `linked_parent_name` and `linked_parent_candidates`.
+
 - `worktree ls` finds squash and rebase merges without `--check-prs`: a branch whose whole
   change since the merge base has exactly the patch-id of one default-branch commit since then
   is `squashed` (`merged_by: "squash"`), one whose every commit does is `rebased`

@@ -90,6 +90,26 @@ def test_the_page_loads_nothing_from_elsewhere() -> None:
     assert "@import" not in html
 
 
+def test_the_page_never_scales_cards_down() -> None:
+    # A wide project wraps its cards onto more rows; nothing shrinks them to fit.
+    html = page_html(_graph(), live=True)
+
+    assert "scale(" not in html
+    assert "style.transform" not in html
+    assert "transform-origin" not in html
+
+
+def test_the_page_wraps_cards_and_relays_out_on_width_changes() -> None:
+    # Only the wiring can be checked from Python: the script packs cards into rows and redraws
+    # when the page body's width changes. The visual layout itself is checked by rendering
+    # screenshots of a made-up graph, not here.
+    html = page_html(_graph(), live=True)
+
+    assert "function packRows(" in html
+    assert "new ResizeObserver(" in html
+    assert ".observe(root)" in html
+
+
 @contextmanager
 def _serving(load_graph: Callable[[], SessionGraph]) -> Generator[str]:
     server = create_page_server(load_graph, 0)

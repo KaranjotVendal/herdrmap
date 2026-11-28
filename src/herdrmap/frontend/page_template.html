@@ -42,7 +42,7 @@
     text-transform: uppercase; letter-spacing: 0.08em;
   }
   .project-frame { overflow-x: auto; overflow-y: hidden; padding-bottom: 6px; }
-  .canvas { position: relative; transform-origin: 0 0; }
+  .canvas { position: relative; }
   .canvas svg { position: absolute; left: 0; top: 0; overflow: visible; }
   .card {
     position: absolute; width: 300px; height: 140px; padding: 12px 14px;
@@ -95,10 +95,10 @@
 <script>
 "use strict";
 (function () {
-  const CARD_WIDTH = 300, CARD_HEIGHT = 140, GAP_X = 36, GAP_Y = 84;
-  // A tree wider than the window is scaled down to fit, but never below this; past it the
-  // project scrolls sideways instead.
-  const MIN_SCALE = 0.55;
+  // GAP_Y is between a card and its children, ROW_GAP between two rows of the same
+  // children. Children that wrap onto several rows are indented by INDENT.
+  const CARD_WIDTH = 300, CARD_HEIGHT = 140, GAP_X = 36, GAP_Y = 84, ROW_GAP = 56;
+  const INDENT = 36, CORNER = 10;
   const SVG = "http://www.w3.org/2000/svg";
   const STANDALONE_KEY = "herdrmap.showStandalone";
   const settings = JSON.parse(document.getElementById("page-settings").textContent);
@@ -157,49 +157,166 @@
     return node;
   }
 
-  function layout(cards) {
-    // A tidy tree: leaves take the next free column, a parent sits centred over its children.
-    const byAddress = new Map(cards.map(card => [card.address, card]));
+  function treeOf(cards) {
+    // Each card's children and the cards without a parent in this project.
+    const known = new Set(cards.map(card => card.address));
     const children = new Map();
     const roots = [];
     for (const card of cards) {
-      if (card.parent && byAddress.has(card.parent)) {
+      if (card.parent && known.has(card.parent)) {
         if (!children.has(card.parent)) children.set(card.parent, []);
         children.get(card.parent).push(card.address);
       } else {
         roots.push(card.address);
       }
     }
-    const positions = new Map();
-    let nextColumn = 0, deepest = 0;
-    function place(address, level) {
-      deepest = Math.max(deepest, level);
-      const kids = children.get(address) || [];
-      let x;
-      if (kids.length === 0) {
-        x = nextColumn * (CARD_WIDTH + GAP_X);
-        nextColumn += 1;
-      } else {
-        kids.forEach(kid => place(kid, level + 1));
-        x = (positions.get(kids[0]).x + positions.get(kids[kids.length - 1]).x) / 2;
-      }
-      positions.set(address, { x: x, y: level * (CARD_HEIGHT + GAP_Y) });
+    // Within one parent, children without children of their own come first (each group
+    // keeps card order): they pack into full rows, and the taller HEAD blocks follow.
+    for (const [parent, kids] of children) {
+      children.set(parent, kids.filter(kid => !children.has(kid)).concat(kids.filter(kid => children.has(kid))));
     }
-    roots.forEach(address => place(address, 0));
+    return { children: children, roots: roots };
+  }
+
+  function packRows(blocks, width, indent, firstTop, rowGap) {
+    // Blocks left to right, starting a new row when the next one would pass `width`; a row
+    // always takes at least one block, so a block wider than `width` gets a row of its own.
+    const rows = [];
+    let row = null;
+    for (const block of blocks) {
+      if (row === null || row.right + GAP_X + block.width > indent + width) {
+        row = { top: 0, height: 0, right: indent - GAP_X, items: [] };
+        rows.push(row);
+      }
+      row.items.push({ block: block, x: row.right + GAP_X });
+      row.right += GAP_X + block.width;
+      row.height = Math.max(row.height, block.height);
+    }
+    let top = firstTop;
+    for (const each of rows) {
+      each.top = top;
+      top += each.height + rowGap;
+    }
+    const contentWidth = Math.max(CARD_WIDTH, ...rows.map(each => each.right - indent));
+    return { rows: rows, contentWidth: contentWidth, height: top - rowGap };
+  }
+
+  function measure(address, children, width, measured) {
+    // A card's block: the card on top, its children's blocks wrapped into rows under it, as
+    // many per row as fit `width`. Children that take more than one row are indented by
+    // INDENT, leaving a gutter on the left for the line down to the later rows. `measured`
+    // holds the blocks already measured in this layout, by address and width, so trying a
+    // narrower width does not measure the same subtree again.
+    const key = address + "\u0000" + width;
+    if (measured.has(key)) return measured.get(key);
+    const kids = (children.get(address) || []).map(kid => measure(kid, children, width, measured));
+    if (kids.length === 0) {
+      const leaf = { address: address, width: CARD_WIDTH, height: CARD_HEIGHT, cardX: 0, indent: 0, rows: [] };
+      measured.set(key, leaf);
+      return leaf;
+    }
+    let indent = 0;
+    let packed = packRows(kids, width, indent, CARD_HEIGHT + GAP_Y, ROW_GAP);
+    if (packed.rows.length > 1) {
+      indent = INDENT;
+      const narrower = (children.get(address) || []).map(kid => measure(kid, children, width - INDENT, measured));
+      packed = packRows(narrower, width - INDENT, indent, CARD_HEIGHT + GAP_Y, ROW_GAP);
+    }
+    const block = {
+      address: address,
+      width: indent + packed.contentWidth,
+      height: packed.height,
+      cardX: indent + (packed.contentWidth - CARD_WIDTH) / 2,
+      indent: indent,
+      rows: packed.rows,
+    };
+    measured.set(key, block);
+    return block;
+  }
+
+  function place(block, left, top, positions, routes) {
+    // Positions of every card in the block, and the route of the line from the card down to
+    // each child: down to the gap under the card, along it, and (for a later row) down the
+    // gutter to the gap above that row and along it, then down into the child.
+    const cardX = left + block.cardX;
+    positions.set(block.address, { x: cardX, y: top });
+    const fromX = cardX + CARD_WIDTH / 2, fromY = top + CARD_HEIGHT;
+    const firstGap = fromY + GAP_Y / 2;
+    block.rows.forEach((row, rowIndex) => {
+      for (const item of row.items) {
+        place(item.block, left + item.x, top + row.top, positions, routes);
+        const child = positions.get(item.block.address);
+        const toX = child.x + CARD_WIDTH / 2, toY = child.y;
+        let points;
+        if (rowIndex === 0) {
+          points = [[fromX, fromY], [fromX, firstGap], [toX, firstGap], [toX, toY]];
+        } else {
+          const gutterX = left + block.indent / 2, rowGap = toY - ROW_GAP / 2;
+          points = [[fromX, fromY], [fromX, firstGap], [gutterX, firstGap], [gutterX, rowGap], [toX, rowGap], [toX, toY]];
+        }
+        routes.set(block.address + "\u0000" + item.block.address, points);
+      }
+    });
+  }
+
+  function layout(cards, width) {
+    // Every card at full size: each project's roots (usually one) wrap like children do, and
+    // each card's children wrap under it, so a wide project grows downwards, not sideways.
+    const tree = treeOf(cards);
+    const measured = new Map();
+    const blocks = tree.roots.map(address => measure(address, tree.children, width, measured));
+    const packed = packRows(blocks, width, 0, 0, GAP_Y);
+    const positions = new Map(), routes = new Map();
+    for (const row of packed.rows) {
+      for (const item of row.items) place(item.block, item.x, row.top, positions, routes);
+    }
     return {
       positions: positions,
-      width: Math.max(nextColumn, 1) * (CARD_WIDTH + GAP_X) - GAP_X,
-      height: (deepest + 1) * (CARD_HEIGHT + GAP_Y) - GAP_Y,
+      routes: routes,
+      width: packed.contentWidth,
+      height: Math.max(packed.height, CARD_HEIGHT),
     };
   }
 
-  function edgePath(from, to) {
-    const middle = (from.y + to.y) / 2;
-    return "M " + from.x + " " + from.y + " C " + from.x + " " + middle + ", " + to.x + " " + middle + ", " + to.x + " " + to.y;
+  function routePath(points) {
+    // Straight runs with rounded corners; repeated and in-line points are dropped first.
+    const kept = [];
+    for (const point of points) {
+      const last = kept[kept.length - 1];
+      if (last && last[0] === point[0] && last[1] === point[1]) continue;
+      const before = kept[kept.length - 2];
+      if (before && last && ((before[0] === last[0] && last[0] === point[0]) || (before[1] === last[1] && last[1] === point[1]))) {
+        kept[kept.length - 1] = point;
+        continue;
+      }
+      kept.push(point);
+    }
+    let path = "M " + kept[0][0] + " " + kept[0][1];
+    for (let index = 1; index < kept.length; index += 1) {
+      const corner = kept[index], next = kept[index + 1];
+      if (!next) {
+        path += " L " + corner[0] + " " + corner[1];
+        break;
+      }
+      const previous = kept[index - 1];
+      const inLength = Math.hypot(corner[0] - previous[0], corner[1] - previous[1]);
+      const outLength = Math.hypot(next[0] - corner[0], next[1] - corner[1]);
+      const radius = Math.min(CORNER, inLength / 2, outLength / 2);
+      const entry = [corner[0] - (corner[0] - previous[0]) / inLength * radius, corner[1] - (corner[1] - previous[1]) / inLength * radius];
+      const exit = [corner[0] + (next[0] - corner[0]) / outLength * radius, corner[1] + (next[1] - corner[1]) / outLength * radius];
+      path += " L " + entry[0] + " " + entry[1] + " Q " + corner[0] + " " + corner[1] + " " + exit[0] + " " + exit[1];
+    }
+    return path;
   }
 
-  function projectNode(project) {
-    const placed = layout(project.cards);
+  function availableWidth() {
+    const rootStyle = getComputedStyle(root);
+    const inner = root.clientWidth - parseFloat(rootStyle.paddingLeft) - parseFloat(rootStyle.paddingRight);
+    return Math.max(Math.floor(inner), CARD_WIDTH);
+  }
+
+  function projectNode(project, width) {
+    const placed = layout(project.cards, width);
     const byAddress = new Map(project.cards.map(card => [card.address, card]));
     const canvas = element("div", "canvas");
     canvas.style.width = placed.width + "px";
@@ -218,29 +335,35 @@
     arrow.setAttribute("d", "M 1 1 L 9 5 L 1 9");
     arrow.setAttribute("fill", "none"); arrow.setAttribute("stroke", "var(--accent)"); arrow.setAttribute("stroke-width", "1.6");
     marker.append(arrow); definitions.append(marker); svg.append(definitions);
+    // Lines share runs (a parent's lines leave it together), so grey ones go first and the
+    // orange ones (to a child that needs you, and HEAD-to-HEAD) are drawn over them.
+    const grey = [], orange = [];
     for (const edge of project.edges) {
-      const source = placed.positions.get(edge.source), target = placed.positions.get(edge.target);
-      if (!source || !target) continue;
       const path = document.createElementNS(SVG, "path");
       if (edge.style === "dashed") {
         // From the child head's top up to its parent's bottom.
-        path.setAttribute("d", edgePath(
-          { x: source.x + CARD_WIDTH / 2, y: source.y },
-          { x: target.x + CARD_WIDTH / 2, y: target.y + CARD_HEIGHT + 4 }));
+        const points = placed.routes.get(edge.target + "\u0000" + edge.source);
+        if (!points) continue;
+        const reversed = points.slice().reverse();
+        reversed[reversed.length - 1] = [reversed[reversed.length - 1][0], reversed[reversed.length - 1][1] + 4];
+        path.setAttribute("d", routePath(reversed));
         path.setAttribute("stroke", "var(--accent)");
         path.setAttribute("stroke-dasharray", "6 5");
         path.setAttribute("marker-end", "url(#" + marker.getAttribute("id") + ")");
+        orange.push(path);
       } else {
+        const points = placed.routes.get(edge.source + "\u0000" + edge.target);
+        if (!points) continue;
         const child = byAddress.get(edge.target);
-        path.setAttribute("d", edgePath(
-          { x: source.x + CARD_WIDTH / 2, y: source.y + CARD_HEIGHT },
-          { x: target.x + CARD_WIDTH / 2, y: target.y }));
-        path.setAttribute("stroke", child && child.status.kind === "needs_you" ? "var(--accent)" : "var(--edge)");
+        const needsYou = child && child.status.kind === "needs_you";
+        path.setAttribute("d", routePath(points));
+        path.setAttribute("stroke", needsYou ? "var(--accent)" : "var(--edge)");
+        (needsYou ? orange : grey).push(path);
       }
       path.setAttribute("fill", "none");
       path.setAttribute("stroke-width", "2");
-      svg.append(path);
     }
+    svg.append(...grey, ...orange);
     canvas.append(svg);
     for (const card of project.cards) {
       const node = cardNode(card);
@@ -249,27 +372,28 @@
       node.style.top = position.y + "px";
       canvas.append(node);
     }
-    // Fit the tree to the window's width (down to MIN_SCALE); the frame scrolls beyond that.
+    // Cards are never scaled: the layout wraps to `width`, and the frame scrolls sideways
+    // only when not even one card (with its indents) fits.
     const frame = element("div", "project-frame");
-    const rootStyle = getComputedStyle(root);
-    const inner = root.clientWidth - parseFloat(rootStyle.paddingLeft) - parseFloat(rootStyle.paddingRight);
-    const available = Math.max(inner, CARD_WIDTH);
-    const scale = Math.max(MIN_SCALE, Math.min(1, available / placed.width));
-    canvas.style.transform = "scale(" + scale + ")";
-    const sizer = element("div");
-    sizer.style.width = Math.ceil(placed.width * scale) + "px";
-    sizer.style.height = Math.ceil(placed.height * scale) + "px";
-    sizer.append(canvas);
-    frame.append(sizer);
+    frame.append(canvas);
     return frame;
   }
 
+  let drawnWidth = null;
   function draw() {
-    root.replaceChildren();
-    if (!graph) return;
-    for (const project of graph.projects) {
-      root.append(element("div", "group-title", project.label), projectNode(project));
+    // Swapped in one go, so the window keeps its scroll position across a refresh. A redraw
+    // waiting on a resize is dropped: this one uses the current width.
+    clearTimeout(resizeTimer);
+    drawnWidth = availableWidth();
+    const width = drawnWidth;
+    const nodes = [];
+    if (graph) {
+      for (const project of graph.projects) {
+        nodes.push(element("div", "group-title", project.label), projectNode(project, width));
+      }
     }
+    root.replaceChildren(...nodes);
+    if (!graph) return;
     if (toggle.checked && graph.standalone.length > 0) {
       const grid = element("div", "standalone-grid");
       graph.standalone.forEach(card => grid.append(cardNode(card)));
@@ -311,11 +435,14 @@
     }
   }
 
+  // Redraw when the width to lay out in changes: the window was resized, or a scrollbar
+  // came or went.
   let resizeTimer = null;
-  window.addEventListener("resize", function () {
+  new ResizeObserver(function () {
     clearTimeout(resizeTimer);
+    if (availableWidth() === drawnWidth) return;
     resizeTimer = setTimeout(draw, 150);
-  });
+  }).observe(root);
 
   toggle.checked = localStorage.getItem(STANDALONE_KEY) === "1";
   toggle.addEventListener("change", function () {

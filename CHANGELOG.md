@@ -29,6 +29,13 @@ All notable changes to this project are recorded here. The format follows
 
 ### Changed
 
+- The page no longer scales a wide project down to fit the window (cards became unreadable and
+  the last one was cut off). Cards are always full size; a card's children wrap onto as many
+  rows under it as the width needs, at every depth, and the page scrolls down instead. Children
+  without children of their own come first, then the HEADs with theirs. Lines run along the
+  gaps between rows and down a gutter on the left, so they still reach the right cards, and the
+  layout is redone when the width changes (a window resize or a scrollbar appearing).
+
 - `herdrmap link <session> --thread msg_...` works without `--to`: it records only the
   thread (`herdrmap.inbox-thread` and the marker), keeps any `herdrmap.parent` and
   `herdrmap.parent-name`, and prints `"parent": null` in its JSON. This links an

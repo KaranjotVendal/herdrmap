@@ -1,0 +1,71 @@
+# 0003: worktree ls fetches by default, narrowly
+
+Status: accepted
+
+## Context
+
+`herdrmap worktree ls` decides whether a branch is merged by comparing it with the default
+branch's remote-tracking ref. That ref is only as fresh as the last fetch: a pull request
+squash-merged on the remote since then shows as `no`, and the worktree is not offered as an
+orphan. The stale-fetch hint told the person to run `git fetch` themselves, which they rarely
+did. Until now every git call in the plugin only read; a fetch is a network call and a write
+to the repository (a remote-tracking ref and FETCH_HEAD).
+
+## Decision
+
+- The owner chose fetch-by-default: `worktree ls` fetches each scanned repository once
+  (keyed by its common dir) before reading merges. It is the only command that fetches;
+  `map`, `show`, the page's plugin contributions (badges) and `worktree rm` never do.
+- Narrow: only the remotes the default branch is compared with (the local default branch's
+  upstream remote and origin, when their remote-tracking branch exists and shares history),
+  and only the default branch, into its remote-tracking ref:
+  `--no-tags --no-recurse-submodules --no-prune --no-write-fetch-head --no-auto-maintenance
+  --no-write-commit-graph --refmap= <remote> +refs/heads/<default>:refs/remotes/<remote>/<default>`.
+  No tags, no prune, no other branch, no maintenance; local branches, the index and working
+  trees are never touched. Repositories without a remote or a remote-tracking default branch
+  are skipped.
+- FETCH_HEAD is the user's: herdrmap never writes it (git would empty it even when a fetch
+  fails). herdrmap records each successful fetch's time in `~/.herdrmap/cache/fetches.json`
+  (by common dir, written atomically), and the last fetch is the newest of that and the
+  non-empty FETCH_HEAD files of the repository and its worktrees. That also works with
+  `fetch.writeFetchHEAD=false`.
+- Skips a recent fetch: a repository last fetched (as above) less than 15 minutes ago
+  (`FETCH_FRESH_SECONDS`) is not fetched again (JSON `fetch_skipped: "recent"`), also with
+  `--fetch`, so repeated runs stay fast. There is no `--refetch`; `git fetch` is there.
+- Non-interactive: `GIT_TERMINAL_PROMPT=0`, an empty `GIT_ASKPASS`, no `SSH_ASKPASS`,
+  `GCM_INTERACTIVE=never`, no stdin and no controlling terminal, and ssh in batch mode
+  (`ssh -o BatchMode=yes -o ConnectTimeout=10`, or the user's own ssh command with
+  `-o BatchMode=yes` added only when that is safe). A repository that needs credentials fails
+  at once and is reported, never hangs.
+- Bounded: 6 fetches at a time, 20 seconds per repository, 60 seconds for the phase (counted
+  from its start, including the reads that decide what to fetch; a local read already running
+  at the deadline can add up to its own 10 second timeout). After the deadline no fetch
+  starts and the running ones are killed with their process group; a fetch that ends on its
+  own is never signalled, so helpers it leaves on purpose stay. Only a repository that would
+  have been fetched is reported as not started. A failed fetch is reported under the table and in the
+  JSON (`fetched`, `fetch_error`), and the listing shows what git already knew.
+- Opt-outs: `--no-fetch` for one run, `"worktree_fetch": false` in the config as the default
+  (`--fetch` then fetches anyway); the flag wins over the setting.
+
+- Concurrent fetches: a session's own fetch running at the same moment may make herdrmap's
+  fail briefly on the remote-tracking ref's lock. herdrmap reports that as "ref locked
+  (another git process is using it)" and does not retry; the session's fetch is unaffected.
+
+## Options considered
+
+- Never fetch, only hint. Read-only and fast, but squash merges on the remote go unseen; this
+  was the behaviour before, and it is what `--no-fetch` keeps.
+- A plain `git fetch` (all remotes, tags, configured prune). Simple, but it touches far more
+  than the comparison needs and runs whatever the user's fetch settings say; rejected.
+- An opt-in `--fetch`. Safe, but the stale answer stays the default; the owner rejected it.
+- Fetch by default, narrow and bounded, with opt-outs. Chosen.
+
+## Consequences
+
+- `worktree ls` takes longer when repositories are due a fetch (up to 60 seconds; a progress
+  line on stderr when it is a terminal), and fast again within 15 minutes.
+- The worktree plugin now writes in two places: `worktree rm` (`git worktree remove`,
+  `git branch -d`) and the fetch in `worktree ls` (`fetch.py`). Tests fetch only from bare
+  remotes under pytest's `tmp_path`.
+- Patch-ids are cached by commit, so a fetch that moves the remote-tracking ref leaves the
+  squash cache valid.

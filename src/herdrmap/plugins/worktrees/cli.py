@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import sys
 from collections.abc import Callable
 from datetime import UTC, datetime
 from pathlib import Path
@@ -11,6 +12,8 @@ from herdrmap.core.errors import HostError
 from herdrmap.core.exit_codes import ExitCode
 from herdrmap.core.models import Terminal
 from herdrmap.core.seams import CommandContext
+from herdrmap.plugins.worktrees.fetch import FETCH_DEADLINE_SECONDS
+from herdrmap.plugins.worktrees.fetch_record import FetchRecord
 from herdrmap.plugins.worktrees.inventory import inventory
 from herdrmap.plugins.worktrees.models import (
     Owner,
@@ -23,6 +26,18 @@ from herdrmap.plugins.worktrees.removal import execute_removal, plan_removal
 from herdrmap.plugins.worktrees.render import removal_summary, repository_hints, worktree_table
 from herdrmap.plugins.worktrees.sizes import SizeCache
 from herdrmap.plugins.worktrees.squash import PatchIdCache
+
+
+def stderr_is_terminal() -> bool:
+    return sys.stderr.isatty()
+
+
+def _announce_fetch(count: int) -> None:
+    # One progress line on stderr, only for a person watching: never on stdout (--json).
+    if not stderr_is_terminal():
+        return
+    repositories = "repository" if count == 1 else "repositories"
+    typer.echo(f"Fetching {count} {repositories} (up to {FETCH_DEADLINE_SECONDS:g}s)...", err=True)
 
 
 def _fail(message: str, exit_code: ExitCode) -> NoReturn:
@@ -84,6 +99,8 @@ def create_command_group(
     size_cache: Callable[[], SizeCache],
     patch_ids: Callable[[], PatchIdCache],
     gh_binary: str,
+    fetch_record: Callable[[], FetchRecord] = FetchRecord,
+    fetch_by_default: bool = True,
 ) -> typer.Typer:
     """`herdrmap worktree ls` and `herdrmap worktree rm`."""
     group = typer.Typer(no_args_is_help=True, help="List and safely remove git worktrees.")
@@ -97,6 +114,14 @@ def create_command_group(
             False, "--check-prs", help="Also count merged GitHub pull requests (gh, read only)."
         ),
         as_json: bool = typer.Option(False, "--json", help="Print JSON (schema in README)."),  # noqa: FBT001 - Typer, not a caller, passes CLI flags
+        fetch: bool | None = typer.Option(  # noqa: FBT001 - Typer, not a caller, passes CLI flags
+            None,
+            "--fetch/--no-fetch",
+            help=(
+                "Fetch each repository's default branch first, unless fetched in the last 15"
+                " minutes (default: on; config worktree_fetch)."
+            ),
+        ),
     ) -> None:
         """List the worktrees of the repositories your sessions use and of the configured roots."""
         everything: list[Worktree] = inventory(
@@ -107,6 +132,9 @@ def create_command_group(
             gh_binary=gh_binary,
             checkouts=checkouts(),
             patch_ids=patch_ids(),
+            fetch=fetch_by_default if fetch is None else fetch,
+            announce_fetch=_announce_fetch,
+            fetch_record=fetch_record(),
         )
         worktrees = [worktree for worktree in everything if worktree.orphan or not orphans]
         if as_json:

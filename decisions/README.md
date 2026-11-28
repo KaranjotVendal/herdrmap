@@ -9,3 +9,4 @@ that breaks a rule set by an accepted record comes with a new record in the same
 
 - 0001-layers.md: five layers, the terminal-host and attention seams.
 - 0002-plugins.md: plugins through entry points; the worktree plugin.
+- 0003-worktree-fetch.md: `worktree ls` fetches by default, narrowly and boundedly.

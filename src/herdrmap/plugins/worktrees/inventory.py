@@ -3,13 +3,17 @@ from __future__ import annotations
 from collections.abc import Callable, Iterable
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
-from datetime import UTC, datetime
+from datetime import datetime
 from pathlib import Path
 
 from herdrmap.core.models import Terminal, TerminalState
 from herdrmap.plugins.worktrees import git
+from herdrmap.plugins.worktrees.fetch import fetch_repositories
+from herdrmap.plugins.worktrees.fetch_record import FetchRecord, last_fetched
 from herdrmap.plugins.worktrees.models import (
     DefaultBranch,
+    FetchOutcome,
+    FetchSkip,
     GitWorktree,
     MergedBy,
     Owner,
@@ -252,22 +256,32 @@ class RepositoryScan:
     owners: dict[Path, list[Owner]]
     last_fetched: datetime | None
     has_remote: bool
+    fetched: bool | None = None
+    fetch_error: str | None = None
+    fetch_skipped: FetchSkip | None = None
 
 
-def _scan(common: Path, terminals: list[Terminal]) -> RepositoryScan | None:
+def _scan(
+    common: Path,
+    terminals: list[Terminal],
+    fetch_outcome: FetchOutcome | None = None,
+    fetch_record: FetchRecord | None = None,
+) -> RepositoryScan | None:
     entries = git.list_worktrees(common)
     if not entries:
         return None
     remote_names = git.remotes(common) or []
-    fetched_at = git.last_fetched(common)
     return RepositoryScan(
         common=common,
         name=entries[0].path.name,
         default=git.default_branch(common, remote_names),
         entries=entries,
         owners=owners_of([entry.path for entry in entries], terminals),
-        last_fetched=datetime.fromtimestamp(fetched_at, tz=UTC) if fetched_at is not None else None,
+        last_fetched=last_fetched(common, fetch_record),
         has_remote=bool(remote_names),
+        fetched=fetch_outcome.fetched if fetch_outcome is not None else None,
+        fetch_error=fetch_outcome.error if fetch_outcome is not None else None,
+        fetch_skipped=fetch_outcome.skipped if fetch_outcome is not None else None,
     )
 
 
@@ -319,6 +333,9 @@ def _describe(
         ),
         last_fetched=repository.last_fetched,
         has_remote=repository.has_remote,
+        fetched=repository.fetched,
+        fetch_error=repository.fetch_error,
+        fetch_skipped=repository.fetch_skipped,
     )
 
 
@@ -342,11 +359,21 @@ def describe_worktrees(
     )
 
 
-def scan_repositories(common_dirs: list[Path], terminals: list[Terminal]) -> list[RepositoryScan]:
-    # Each repository's worktree list, default branch and owners (cheap: no status reads).
+def scan_repositories(
+    common_dirs: list[Path],
+    terminals: list[Terminal],
+    fetch_outcomes: dict[Path, FetchOutcome] | None = None,
+    fetch_record: FetchRecord | None = None,
+) -> list[RepositoryScan]:
+    # Each repository's worktree list, default branch and owners (cheap: no status reads),
+    # with how its fetch went when `worktree ls` fetched first.
+    outcomes = fetch_outcomes or {}
     return [
         repository
-        for repository in _in_parallel(lambda common: _scan(common, terminals), common_dirs)
+        for repository in _in_parallel(
+            lambda common: _scan(common, terminals, outcomes.get(common), fetch_record),
+            common_dirs,
+        )
         if repository is not None
     ]
 
@@ -406,14 +433,26 @@ def inventory(
     gh_binary: str = "gh",
     checkouts: list[Path] | None = None,
     patch_ids: PatchIdCache | None = None,
+    fetch: bool = False,
+    announce_fetch: Callable[[int], None] | None = None,
+    fetch_record: FetchRecord | None = None,
 ) -> list[Worktree]:
     """Every worktree of the repositories holding live terminals, of those under `roots` and
-    of the `checkouts` (read only). Sizes are measured only when a size cache is given; the
-    patch-id cache is saved once at the end."""
+    of the `checkouts`. With `fetch`, each repository's default branch is fetched first
+    (fetch.fetch_repositories, the only write); everything else only reads. Sizes are measured
+    only when a size cache is given; the patch-id cache is saved once at the end. Patch-ids
+    are cached by commit, so a fetch that moves a remote-tracking ref leaves them valid.
+    `announce_fetch` is told how many repositories are about to be fetched (not when none);
+    `fetch_record` keeps herdrmap's own fetch times, which count as fetches like FETCH_HEAD."""
     run_patch_ids = patch_ids if patch_ids is not None else PatchIdCache()
-    worktrees = describe_worktrees(
-        discover_repositories(terminals, roots, live_only=True, checkouts=checkouts),
-        terminals,
+    common_dirs = discover_repositories(terminals, roots, live_only=True, checkouts=checkouts)
+    fetch_outcomes = (
+        fetch_repositories(common_dirs, fetch_record, announce_fetch)
+        if fetch and common_dirs
+        else {}
+    )
+    worktrees = describe_scans(
+        scan_repositories(common_dirs, terminals, fetch_outcomes, fetch_record),
         check_prs=check_prs,
         gh_binary=gh_binary,
         patch_ids=run_patch_ids,

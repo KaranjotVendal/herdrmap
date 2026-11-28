@@ -1,0 +1,339 @@
+from __future__ import annotations
+
+import os
+import shlex
+import signal
+import subprocess
+import threading
+import time
+from collections.abc import Callable, Mapping
+from concurrent.futures import ThreadPoolExecutor, wait
+from dataclasses import dataclass
+from datetime import UTC, datetime
+from pathlib import Path
+
+from herdrmap.plugins.worktrees import git
+from herdrmap.plugins.worktrees.fetch_record import FetchRecord, last_fetched
+from herdrmap.plugins.worktrees.models import FetchOutcome, FetchSkip
+from herdrmap.utils.logging import initialise_logger
+
+logger = initialise_logger(__name__)
+
+# `worktree ls` fetches at most this many repositories at once.
+FETCH_WORKERS = 6
+# Each repository's fetch (all its remotes) is killed past this many seconds.
+FETCH_TIMEOUT_SECONDS = 20.0
+# The fetch phase's limit, counted from its start: no fetch starts after it, the ones still
+# running are killed, and the reads that decide what to fetch stop between git calls (one
+# read already running may add up to its own 10s timeout).
+FETCH_DEADLINE_SECONDS = 60.0
+# A repository last fetched (FETCH_HEAD, or herdrmap's own record) less than this long ago is
+# not fetched again, so repeated runs stay fast.
+FETCH_FRESH_SECONDS = 15 * 60.0
+# The ssh command a fetch uses when the user set none: never asks, gives up connecting soon.
+DEFAULT_SSH_COMMAND = "ssh -o BatchMode=yes -o ConnectTimeout=10"
+_BATCH_MODE_OPTION = "-o BatchMode=yes"
+_SSH_PROGRAM = "ssh"
+# A user ssh command with any of these is shell code herdrmap does not edit.
+_SHELL_CHARACTERS = frozenset(";|&$`<>()\n\\'\"")
+# A running fetch checks this often whether the phase was stopped.
+_POLL_SECONDS = 0.25
+# Seconds to reap a killed fetch whose output a leftover process still holds open.
+_REAP_SECONDS = 2.0
+# git's first fatal line is kept whole up to this length (it often names the remote's URL).
+_SHORT_MESSAGE_LENGTH = 300
+_AUTHENTICATION = "authentication"
+_NETWORK = "network"
+_REF_LOCKED = "ref locked (another git process is using it)"
+_REF_LOCK_SIGNS = ("cannot lock ref",)
+# Phrases a remote (or its transport) gives when it refused the credentials; a local
+# "Permission denied" (a file herdrmap cannot write) is not one of them.
+_AUTHENTICATION_SIGNS = (
+    "permission denied (publickey",
+    "permission denied (keyboard-interactive",
+    "permission denied (password",
+    "remote: permission",
+    "remote: invalid username or password",
+    "authentication failed",
+    "could not read username",
+    "could not read password",
+    "terminal prompts disabled",
+    "host key verification failed",
+    "returned error: 401",
+    "returned error: 403",
+)
+_NETWORK_SIGNS = (
+    "could not resolve host",
+    "could not resolve hostname",
+    "temporary failure in name resolution",
+    "connection refused",
+    "connection timed out",
+    "operation timed out",
+    "connection reset",
+    "network is unreachable",
+    "no route to host",
+    "failed to connect",
+)
+
+
+def ssh_command_for_fetch(user_command: str | None) -> str:
+    # The user's own ssh command with -o BatchMode=yes added when that is safe: a plain ssh
+    # invocation (its program is ssh, no shell code, no BatchMode of its own). Anything else
+    # (plink, a wrapper script, shell code) is used as it is. Without one, DEFAULT_SSH_COMMAND.
+    if user_command is None or not user_command.strip():
+        return DEFAULT_SSH_COMMAND
+    if "batchmode" in user_command.lower() or _SHELL_CHARACTERS.intersection(user_command):
+        return user_command
+    words = shlex.split(user_command)
+    if not words or Path(words[0]).name != _SSH_PROGRAM or words[-1] == "--":
+        return user_command
+    return f"{user_command} {_BATCH_MODE_OPTION}"
+
+
+def fetch_environment(
+    base: Mapping[str, str], configured_ssh_command: str | None = None
+) -> dict[str, str]:
+    # `base` with every prompt turned off: no terminal prompt, no askpass program (git's or
+    # ssh's), no Git Credential Manager dialog, and ssh in batch mode. GIT_SSH_COMMAND (else
+    # the repository's core.sshCommand, which it would override) keeps the user's command;
+    # with only GIT_SSH set, that is left alone.
+    environment = dict(base)
+    environment["GIT_TERMINAL_PROMPT"] = "0"
+    environment["GIT_ASKPASS"] = ""
+    environment["GCM_INTERACTIVE"] = "never"
+    environment.pop("SSH_ASKPASS", None)
+    user_command = base.get("GIT_SSH_COMMAND") or configured_ssh_command
+    if user_command or not base.get("GIT_SSH"):
+        environment["GIT_SSH_COMMAND"] = ssh_command_for_fetch(user_command)
+    return environment
+
+
+def describe_fetch_error(stderr: str) -> str:
+    # "ref locked (...)", "authentication", "network", else git's first fatal (or error)
+    # line, cut short.
+    lowered = stderr.lower()
+    if any(sign in lowered for sign in _REF_LOCK_SIGNS):
+        return _REF_LOCKED
+    if any(sign in lowered for sign in _AUTHENTICATION_SIGNS):
+        return _AUTHENTICATION
+    if any(sign in lowered for sign in _NETWORK_SIGNS):
+        return _NETWORK
+    lines = [line.strip() for line in stderr.splitlines() if line.strip()]
+    first = next(
+        (line for line in lines if line.startswith(("fatal:", "error:"))),
+        lines[0] if lines else "git exited with an error",
+    )
+    message = first.removeprefix("fatal:").removeprefix("error:").strip()
+    if len(message) > _SHORT_MESSAGE_LENGTH:
+        return f"{message[: _SHORT_MESSAGE_LENGTH - 3]}..."
+    return message
+
+
+def _kill_group(process: subprocess.Popen[bytes]) -> None:
+    # Stops a fetch that ran out of time with everything it started (each fetch leads its own
+    # process group). Only for a process not yet reaped, so its pid (the group id) cannot have
+    # been reused; a group already gone is fine.
+    if process.returncode is not None:
+        return
+    try:
+        os.killpg(process.pid, signal.SIGKILL)
+    except ProcessLookupError, PermissionError:
+        return
+
+
+def _reap(process: subprocess.Popen[bytes]) -> None:
+    try:
+        process.communicate(timeout=_REAP_SECONDS)
+    except subprocess.TimeoutExpired:
+        process.kill()
+        process.wait()
+
+
+class _FetchRun:
+    # The fetch phase: its deadline, and whether it was stopped. Each fetch is started, waited
+    # on, killed and reaped by its own worker thread only, never signalled from another.
+    def __init__(self, deadline: float) -> None:
+        self.deadline = deadline
+        self._lock = threading.Lock()
+        self._stopped = False
+
+    @property
+    def stopped(self) -> bool:
+        with self._lock:
+            return self._stopped
+
+    def past_deadline(self) -> bool:
+        return self.stopped or time.monotonic() >= self.deadline
+
+    def stop(self) -> None:
+        with self._lock:
+            self._stopped = True
+
+
+def _stopped_message() -> str:
+    return f"stopped at the {FETCH_DEADLINE_SECONDS:g}s limit for fetching"
+
+
+def _not_started_message() -> str:
+    return f"not started within the {FETCH_DEADLINE_SECONDS:g}s limit for fetching"
+
+
+def _wait_for(
+    process: subprocess.Popen[bytes], deadline: float, run: _FetchRun
+) -> tuple[bytes, bool]:
+    # (stderr, finished): waits in short steps until the process ends, `deadline` passes or
+    # the phase is stopped. On a clean exit nothing is signalled, so helpers git left running
+    # on purpose stay alive.
+    while True:
+        try:
+            _output, errors = process.communicate(
+                timeout=max(0.0, min(_POLL_SECONDS, deadline - time.monotonic()))
+            )
+        except subprocess.TimeoutExpired:
+            if run.stopped or time.monotonic() >= deadline:
+                return b"", False
+            continue
+        return errors, True
+
+
+def _run_fetch(
+    command: list[str], environment: dict[str, str], deadline: float, run: _FetchRun
+) -> str | None:
+    # One git fetch; None when it succeeded, else why it did not.
+    if run.past_deadline():
+        return _not_started_message()
+    started = time.monotonic()
+    try:
+        process = subprocess.Popen(
+            command,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            env=environment,
+            start_new_session=True,
+        )
+    except OSError as e:
+        return f"could not run git: {e}"
+    try:
+        errors, finished = _wait_for(process, deadline, run)
+    except BaseException:
+        _kill_group(process)
+        _reap(process)
+        raise
+    if not finished:
+        _kill_group(process)
+        _reap(process)
+        if run.past_deadline():
+            return _stopped_message()
+        return f"timed out after {round(deadline - started)}s"
+    if process.returncode == 0:
+        return None
+    return describe_fetch_error(errors.decode("utf-8", errors="replace"))
+
+
+@dataclass(frozen=True)
+class _FetchPlan:
+    # What to do for one repository: fetch `targets` (remote, branch), or report `outcome`.
+    common: Path
+    targets: list[tuple[str, str]]
+    ssh_command: str | None = None
+    outcome: FetchOutcome | None = None
+
+
+def _is_recent(common: Path, record: FetchRecord) -> bool:
+    fetched = last_fetched(common, record)
+    return (
+        fetched is not None
+        and (datetime.now(tz=UTC) - fetched).total_seconds() < FETCH_FRESH_SECONDS
+    )
+
+
+def _plan(common: Path, run: _FetchRun, record: FetchRecord) -> _FetchPlan | None:
+    # None when there is nothing to fetch (no remote, no remote-tracking default branch) or
+    # the phase ran out of time before that was known; a recent fetch is skipped. Checks the
+    # deadline between its git reads.
+    if run.past_deadline():
+        return None
+    targets = git.fetch_targets(common)
+    if not targets:
+        return None
+    if _is_recent(common, record):
+        return _FetchPlan(
+            common, targets, outcome=FetchOutcome(fetched=None, skipped=FetchSkip.RECENT)
+        )
+    if run.past_deadline():
+        return _FetchPlan(common, targets, outcome=_not_started())
+    ssh_command = git.configured_ssh_command(common)
+    if run.past_deadline():
+        return _FetchPlan(common, targets, outcome=_not_started())
+    return _FetchPlan(common, targets, ssh_command=ssh_command)
+
+
+def _not_started() -> FetchOutcome:
+    return FetchOutcome(fetched=False, error=_not_started_message())
+
+
+def _fetch_repository(plan: _FetchPlan, run: _FetchRun, record: FetchRecord) -> FetchOutcome:
+    if run.past_deadline():
+        return _not_started()
+    environment = fetch_environment(os.environ, plan.ssh_command)
+    repository_deadline = min(time.monotonic() + FETCH_TIMEOUT_SECONDS, run.deadline)
+    for remote, branch in plan.targets:
+        error = _run_fetch(
+            git.fetch_command(plan.common, remote, branch), environment, repository_deadline, run
+        )
+        if error is not None:
+            logger.info(f"fetch of {remote}/{branch} into {plan.common} failed: {error}")
+            return FetchOutcome(fetched=False, error=error)
+    record.record(plan.common, time.time())
+    return FetchOutcome(fetched=True)
+
+
+def _in_pool[Item, Result](
+    work: Callable[[Item], Result], items: list[Item], run: _FetchRun
+) -> list[Result | None]:
+    # Each item's result in order, FETCH_WORKERS at a time; None for one never started
+    # before the phase's deadline. Every job has ended when this returns.
+    if not items:
+        return []
+    executor = ThreadPoolExecutor(max_workers=min(FETCH_WORKERS, len(items)))
+    futures = [executor.submit(work, item) for item in items]
+    try:
+        wait(futures, timeout=max(0.0, run.deadline - time.monotonic()))
+    finally:
+        run.stop()
+        executor.shutdown(wait=True, cancel_futures=True)
+    return [None if future.cancelled() else future.result() for future in futures]
+
+
+def fetch_repositories(
+    common_dirs: list[Path],
+    record: FetchRecord | None = None,
+    announce: Callable[[int], None] | None = None,
+) -> dict[Path, FetchOutcome]:
+    """Fetch each repository's default branch from the remotes `worktree ls` compares with,
+    FETCH_WORKERS at a time, each within FETCH_TIMEOUT_SECONDS and all within
+    FETCH_DEADLINE_SECONDS; never asks for credentials and never writes FETCH_HEAD. A
+    repository with nothing to fetch is left out; one fetched in the last FETCH_FRESH_SECONDS
+    is skipped as recent. `announce` is told how many will be fetched (not when none).
+    Successful fetches are kept in `record`, which is saved. No fetch process is left
+    running when this returns, on any path."""
+    fetch_record = record if record is not None else FetchRecord()
+    planning = _FetchRun(time.monotonic() + FETCH_DEADLINE_SECONDS)
+    plans = [
+        plan
+        for plan in _in_pool(
+            lambda common: _plan(common, planning, fetch_record), common_dirs, planning
+        )
+        if plan is not None
+    ]
+    outcomes = {plan.common: plan.outcome for plan in plans if plan.outcome is not None}
+    due = [plan for plan in plans if plan.outcome is None]
+    if due and announce is not None:
+        announce(len(due))
+    fetching = _FetchRun(planning.deadline)
+    results = _in_pool(lambda plan: _fetch_repository(plan, fetching, fetch_record), due, fetching)
+    for plan, result in zip(due, results, strict=True):
+        outcomes[plan.common] = result if result is not None else _not_started()
+    fetch_record.save()
+    return outcomes

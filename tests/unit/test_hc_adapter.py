@@ -569,11 +569,14 @@ def test_a_slow_or_unusable_snapshot_is_not_tried_again_by_the_same_host(
     host = HcTerminalHost(binary=str(stand_in), snapshot_timeout=0.5)
 
     host.list_terminals()
-    started = time.monotonic()
     host.list_terminals()
 
-    assert calls.read_text().splitlines().count("events --json") == expected_events_calls
-    assert time.monotonic() - started < 0.5
+    # Counted, not timed: a snapshot read that is not tried again never runs `hc events`, so
+    # the count alone shows the second listing did not wait on it (a wall-clock bound failed
+    # on a loaded machine). Each listing still falls back to `hc ls` (or reads the snapshot).
+    lines = calls.read_text().splitlines()
+    assert lines.count("events --json") == expected_events_calls
+    assert lines.count("ls --all --json") == 2
 
 
 def test_a_missing_program_is_not_tried_again(tmp_path: Path) -> None:

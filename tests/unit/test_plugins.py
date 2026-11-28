@@ -150,10 +150,11 @@ def test_a_broken_plugin_is_skipped_with_a_warning(target: object) -> None:
             '{"plugins": ["worktree"], "worktree_roots": ["/home/dev/code"]}',
             Settings(plugins=["worktree"], worktree_roots=[Path("/home/dev/code")]),
         ),
+        ('{"worktree_fetch": false}', Settings(worktree_fetch=False)),
         ("not json", Settings()),
         ('{"plugins": "worktree"}', Settings()),
     ],
-    ids=["missing", "valid", "invalid-json", "wrong-shape"],
+    ids=["missing", "valid", "fetch-turned-off", "invalid-json", "wrong-shape"],
 )
 def test_settings_come_from_the_config_file_named_by_the_environment(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, content: str | None, expected: Settings

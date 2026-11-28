@@ -292,6 +292,11 @@ def default_branch(common: Path, known_remotes: list[str] | None = None) -> Defa
             tips={ref: ordered[ref] for ref in refs},
             compared_to=short_ref(refs[0]),
             unrelated_tips={ref: unrelated[ref] for ref in unrelated_refs},
+            tracking_remotes=[
+                remote
+                for remote in dict.fromkeys(candidate_remotes)
+                if f"{_REMOTES_PREFIX}{remote}/{name}" in ordered
+            ],
         )
     return None
 
@@ -416,15 +421,60 @@ def git_sees_merged(common: Path, branch: str) -> bool:
 def last_fetched(common: Path) -> float | None:
     # When the repository was last fetched: the newest modification time of its FETCH_HEAD
     # and each worktree's own (git keeps one per worktree); None when it has never been (or
-    # none can be read). Reads the times only.
+    # none can be read). An empty FETCH_HEAD does not count: git truncates it when a fetch
+    # starts, so a fetch that failed leaves it empty, while one that fetched anything lists
+    # it. Reads the times and sizes only.
     candidates = [common / _FETCH_HEAD, *(common / _WORKTREES_FOLDER).glob(f"*/{_FETCH_HEAD}")]
     times: list[float] = []
     for candidate in candidates:
         try:
-            times.append(candidate.stat().st_mtime)
+            status = candidate.stat()
         except OSError:
             continue
+        if status.st_size:
+            times.append(status.st_mtime)
     return max(times) if times else None
+
+
+def configured_ssh_command(common: Path) -> str | None:
+    # The repository's core.sshCommand (from any config level); None when it is not set.
+    output = _output([*_read_repository(common), "config", "--get", "core.sshCommand"])
+    return output.strip() if output and output.strip() else None
+
+
+def fetch_targets(common: Path) -> list[tuple[str, str]]:
+    # (remote, default branch) for each remote `worktree ls` fetches: the remotes of the
+    # default branch's related remote-tracking candidates. Empty without a remote, or when the
+    # default branch has no remote-tracking candidate.
+    remote_names = remotes(common) or []
+    if not remote_names:
+        return []
+    default = default_branch(common, remote_names)
+    if default is None:
+        return []
+    return [(remote, default.name) for remote in default.tracking_remotes]
+
+
+def fetch_command(common: Path, remote: str, branch: str) -> list[str]:
+    # Fetches only the default branch into its remote-tracking ref: no tags, no submodules, no
+    # prune, no auto maintenance or commit-graph write, and no opportunistic updates through
+    # the configured refspecs (--refmap=), so no local branch, the index or a working tree is
+    # ever touched. FETCH_HEAD is never written (the user's stays as it was, even when the
+    # fetch fails); herdrmap records its own fetch times instead (fetch_record).
+    return [
+        _GIT,
+        *_repository(common),
+        "fetch",
+        "--no-tags",
+        "--no-recurse-submodules",
+        "--no-prune",
+        "--no-write-fetch-head",
+        "--no-auto-maintenance",
+        "--no-write-commit-graph",
+        "--refmap=",
+        remote,
+        f"+{branch_ref(branch)}:{_REMOTES_PREFIX}{remote}/{branch}",
+    ]
 
 
 def remove_worktree(common: Path, path: Path, *, force: bool) -> tuple[bool, str]:

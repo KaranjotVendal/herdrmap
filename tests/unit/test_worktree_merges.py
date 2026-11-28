@@ -35,6 +35,8 @@ from herdrmap.plugins.worktrees.squash import PatchIdCache
 from herdrmap.utils import logging as herdrmap_logging
 
 _DAY_SECONDS = 86400
+# What a fetch leaves in FETCH_HEAD; an empty one is a fetch that failed.
+_FETCH_HEAD_LINE = "0123456789abcdef0123456789abcdef01234567\t\tbranch 'main' of /home/dev/origin\n"
 
 
 def _by_path(worktrees: list[Worktree]) -> dict[Path, Worktree]:
@@ -359,13 +361,13 @@ def test_a_repository_not_fetched_for_a_week_gets_a_fetch_hint(
         add_origin(shop, tmp_path)
     fetch_head = shop / ".git" / "FETCH_HEAD"
     if fetched_days_ago is not None:
-        fetch_head.write_text("")
+        fetch_head.write_text(_FETCH_HEAD_LINE)
         fetched_at = time.time() - fetched_days_ago * _DAY_SECONDS - 60
         os.utime(fetch_head, (fetched_at, fetched_at))
     terminals = [make_terminal("t1", cwd=shop)]
 
-    hints = _hint_lines(_ls(tmp_path, terminals))
-    [listed] = _listed(_ls(tmp_path, terminals, "--json")).values()
+    hints = _hint_lines(_ls(tmp_path, terminals, "--no-fetch"))
+    [listed] = _listed(_ls(tmp_path, terminals, "--json", "--no-fetch")).values()
 
     assert hints == ([expected.format(path=shop)] if expected else [])
     if fetched_days_ago is None:
@@ -539,14 +541,14 @@ def test_the_newest_fetch_of_any_worktree_is_the_last_fetch(tmp_path: Path, shop
     git(feature, "fetch", "-q", "origin")
     common = shop / ".git"
     main_fetch = common / "FETCH_HEAD"
-    main_fetch.write_text("")
+    main_fetch.write_text(_FETCH_HEAD_LINE)
     [worktree_fetch] = list((common / "worktrees").glob("*/FETCH_HEAD"))
     now = time.time()
     os.utime(main_fetch, (now - 30 * _DAY_SECONDS, now - 30 * _DAY_SECONDS))
     os.utime(worktree_fetch, (now - 2 * _DAY_SECONDS, now - 2 * _DAY_SECONDS))
 
-    listed = _listed(_ls(tmp_path, [make_terminal("t1", cwd=shop)], "--json"))
-    hints = _hint_lines(_ls(tmp_path, [make_terminal("t1", cwd=shop)]))
+    listed = _listed(_ls(tmp_path, [make_terminal("t1", cwd=shop)], "--json", "--no-fetch"))
+    hints = _hint_lines(_ls(tmp_path, [make_terminal("t1", cwd=shop)], "--no-fetch"))
 
     fetched = listed[shop]["last_fetched"]
     assert isinstance(fetched, str)

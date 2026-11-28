@@ -7,8 +7,9 @@ from pathlib import Path
 from pydantic import BaseModel, Field
 
 # The version of `herdrmap worktree ls --json`; its own, since its shape did not change when
-# herdrmap's map JSON went to version 2. Still 1: compared_to, merged_into, last_fetched, has_remote and the
-# merged_by values "squash", "rebase" and "no_changes" were added without changing an existing key.
+# herdrmap's map JSON went to version 2. Still 1: compared_to, merged_into, last_fetched, has_remote,
+# fetched, fetch_error, fetch_skipped and the merged_by values "squash", "rebase" and "no_changes" were added
+# without changing an existing key.
 WORKTREE_JSON_VERSION = 1
 
 
@@ -36,6 +37,23 @@ class DefaultBranch(BaseModel, frozen=True):
     # tracking one, that holds an unrelated project), with their commits: used only for a
     # worktree that shares no history with any of `refs`.
     unrelated_tips: dict[str, str] = Field(default_factory=dict)
+    # The remotes whose remote-tracking branch of it is a candidate that shares history with
+    # origin's (the upstream remote's and origin's): the ones `worktree ls` fetches.
+    tracking_remotes: list[str] = Field(default_factory=list)
+
+
+class FetchSkip(StrEnum):
+    # Why `worktree ls` did not fetch a repository it could have fetched. RECENT: its
+    # non-empty FETCH_HEAD is newer than fetch.FETCH_FRESH_SECONDS.
+    RECENT = "recent"
+
+
+class FetchOutcome(BaseModel, frozen=True):
+    # One repository's fetch by `worktree ls`: whether it succeeded (None when it was skipped,
+    # with `skipped` saying why) and why not (a short reason).
+    fetched: bool | None
+    error: str | None = None
+    skipped: FetchSkip | None = None
 
 
 class MergedBy(StrEnum):
@@ -90,6 +108,13 @@ class Worktree(BaseModel, frozen=True):
     # remote to fetch from.
     last_fetched: datetime | None = None
     has_remote: bool = False
+    # Whether `worktree ls` fetched the repository this run: None when it did not try (fetching
+    # turned off, no remote, no remote-tracking default branch), with `fetch_error` saying why
+    # a fetch failed.
+    fetched: bool | None = None
+    fetch_error: str | None = None
+    # Set (with `fetched` None) when it could have been fetched but was not: "recent".
+    fetch_skipped: FetchSkip | None = None
 
 
 class WorktreeListing(BaseModel, frozen=True):

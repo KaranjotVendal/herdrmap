@@ -8,8 +8,10 @@ from pathlib import Path
 import typer
 
 from herdrmap.core.models import Badge, BadgeTone, PluginContribution, Settings, Terminal
+from herdrmap.data.app_worktrees import app_worktree_folder
 from herdrmap.plugins.worktrees.cli import create_command_group
 from herdrmap.plugins.worktrees.inventory import (
+    app_worktree_checkouts,
     describe_scans,
     discover_repositories,
     is_inside,
@@ -20,6 +22,7 @@ from herdrmap.plugins.worktrees.inventory import (
 from herdrmap.plugins.worktrees.models import SessionWorktree, Worktree
 from herdrmap.plugins.worktrees.render import branch_text
 from herdrmap.plugins.worktrees.sizes import SizeCache, default_size_cache_path
+from herdrmap.plugins.worktrees.squash import PatchIdCache, default_patch_id_cache_path
 
 PLUGIN_NAME = "worktree"
 # map, show and page reuse what they read about worktrees for this long while the set of
@@ -59,12 +62,16 @@ class WorktreePlugin:
         settings: Settings,
         *,
         size_cache_path: Path | None = None,
+        patch_id_cache_path: Path | None = None,
         gh_binary: str = "gh",
         contribution_ttl: float = CONTRIBUTION_TTL_SECONDS,
         clock: Callable[[], float] = time.monotonic,
     ) -> None:
         self._roots = list(settings.worktree_roots)
+        self._scan_app_folder = settings.scan_app_worktree_folder
+        self._app_folder = settings.app_worktree_folder
         self._size_cache_path = size_cache_path
+        self._patch_ids = PatchIdCache(patch_id_cache_path or default_patch_id_cache_path())
         self._gh_binary = gh_binary
         self._contribution_ttl = contribution_ttl
         self._clock = clock
@@ -102,15 +109,24 @@ class WorktreePlugin:
             now = self._clock()
             if paths == self._cached_paths and now - self._cached_at < self._contribution_ttl:
                 return self._cached_worktrees
-        worktrees = describe_scans(scans, owned_only=True)
+        worktrees = describe_scans(scans, owned_only=True, patch_ids=self._patch_ids)
+        self._patch_ids.save()
         with self._cache_lock:
             self._cached_paths, self._cached_at, self._cached_worktrees = paths, now, worktrees
         return worktrees
 
+    def _checkouts(self) -> list[Path]:
+        # The worktree folders in the terminal app's worktree folder, unless turned off.
+        if not self._scan_app_folder:
+            return []
+        return app_worktree_checkouts(self._app_folder or app_worktree_folder())
+
     def command_group(self) -> typer.Typer:
         return create_command_group(
             roots=lambda: self._roots,
+            checkouts=self._checkouts,
             size_cache=lambda: SizeCache(self._size_cache_path or default_size_cache_path()),
+            patch_ids=lambda: self._patch_ids,
             gh_binary=self._gh_binary,
         )
 

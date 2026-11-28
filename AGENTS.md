@@ -13,10 +13,10 @@ Layers under `src/herdrmap/`; imports point down only (decisions/0001-layers.md)
 | --- | --- | --- |
 | `core` | `models`, `errors`, `seams` | Host-neutral pydantic models (Terminal with its labels, foreground program, view_of and details, Place, Session with attention, needs_you and folder_problem, Project, HerdMap, show results, the page graph: Card, Edge, SessionGraph), errors, the `TerminalHost`, `BranchReader` (branch and folder check) and `AttentionSource` protocols. No I/O. |
 | `utils` | `config`, `logging` | Constants and `initialise_logger`. |
-| `data` | `hc`, `hosts`, `git`, `workset`, `plannotator`, `attention`, `settings`, `plugins` | The config file reader, the plugin loader (the one place that reads entry points), the hc adapter (one `hc events` snapshot line, `hc ls` fallback; view-tab detection) and the host registry, the git branch read and folder check, the workset reader (goal, Inbox thread), the Plannotator attention adapter and the attention-source registry. |
+| `data` | `hc`, `hosts`, `git`, `workset`, `plannotator`, `attention`, `settings`, `plugins`, `app_worktrees` | The config file reader, the Herdr app's worktree folder (`app_worktrees`), the plugin loader (the one place that reads entry points), the hc adapter (one `hc events` snapshot line, `hc ls` fallback; view-tab detection) and the host registry, the git branch read and folder check, the workset reader (goal, Inbox thread), the Plannotator attention adapter and the attention-source registry. |
 | `backend` | `project_map`, `herd_map`, `graph`, `links` | What counts as an agent session, roles and project labels; building the map (attention, needs-you, folder problems) and resolving `show` selectors; building the page graph (card kinds, statuses, unblocks, edges). |
 | `frontend` | `app`, `link_commands`, `render`, `page`, `page_template.html` | The Typer CLI (parses arguments, maps results and errors to exit codes), the text rendering, the page server (127.0.0.1 only) and the page itself (inline CSS and vanilla JS, nothing remote). |
-| `plugins` | `worktrees/` (`models`, `git`, `inventory`, `removal`, `prs`, `sizes`, `render`, `cli`, `plugin`) | Plugins that ship with herdrmap. Each loads only through its `herdrmap.plugins` entry point, like an outside plugin. |
+| `plugins` | `worktrees/` (`models`, `git`, `inventory`, `squash`, `removal`, `prs`, `sizes`, `render`, `cli`, `plugin`) | Plugins that ship with herdrmap. Each loads only through its `herdrmap.plugins` entry point, like an outside plugin. |
 
 Tests live in `tests/unit/`; `herdrmap_fakes.py` has the fake host, branch reader and attention
 source. CLI tests build the app with `create_app(hosts=..., attention_sources=..., ...)` and pick
@@ -38,7 +38,8 @@ the fake with `--host`. Adapter tests use small stand-in scripts, never the real
   across layers is a decision record.
 - Only `data/` knows a host or an attention source: no host or Plannotator names, field names
   or imports in `core`, `backend` or `frontend`. `data/hosts.py` and `data/attention.py`
-  are the only places that name them.
+  are the only places that name them, and `data/app_worktrees.py` is the one place that knows
+  the Herdr app's worktree folder (its settings file, key and default).
 - The page escapes nothing by hand: session text reaches it only as embedded JSON (with `<`,
   `>` and `&` escaped) that the script draws with `textContent`. Keep it that way.
 - A name with a leading underscore is private to its module; `tests/unit/test_private_names.py`

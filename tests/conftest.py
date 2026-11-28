@@ -19,3 +19,7 @@ def _isolated_environment(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> No
     monkeypatch.setenv(CONFIG_ENV, str(tmp_path / "no-config.json"))
     monkeypatch.setenv("GIT_CONFIG_GLOBAL", "/dev/null")
     monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
+    # Nor anything under the developer's home: herdrmap's caches, the terminal app's settings
+    # and its worktree folder all resolve under a throwaway home.
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    monkeypatch.delenv("HERDR_APP_HOME", raising=False)

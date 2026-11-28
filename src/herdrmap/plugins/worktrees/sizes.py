@@ -6,6 +6,7 @@ import time
 from collections.abc import Callable
 from pathlib import Path
 
+from herdrmap.plugins.worktrees.cache_files import write_json_atomically
 from herdrmap.utils.logging import initialise_logger
 
 logger = initialise_logger(__name__)
@@ -91,8 +92,4 @@ class SizeCache:
         return sizes
 
     def _save(self, entries: dict[str, object]) -> None:
-        try:
-            self._path.parent.mkdir(parents=True, exist_ok=True)
-            self._path.write_text(json.dumps(entries, indent=2), encoding="utf-8")
-        except OSError as e:
-            logger.warning(f"size cache {self._path} could not be written: {e}")
+        write_json_atomically(self._path, entries)

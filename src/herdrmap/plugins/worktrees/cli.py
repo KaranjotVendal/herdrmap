@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import NoReturn
 
@@ -19,8 +20,9 @@ from herdrmap.plugins.worktrees.models import (
     WorktreeListing,
 )
 from herdrmap.plugins.worktrees.removal import execute_removal, plan_removal
-from herdrmap.plugins.worktrees.render import removal_summary, worktree_table
+from herdrmap.plugins.worktrees.render import removal_summary, repository_hints, worktree_table
 from herdrmap.plugins.worktrees.sizes import SizeCache
+from herdrmap.plugins.worktrees.squash import PatchIdCache
 
 
 def _fail(message: str, exit_code: ExitCode) -> NoReturn:
@@ -78,7 +80,9 @@ def _refuse_when_unsafe(plan: RemovalPlan, *, force: bool) -> None:
 def create_command_group(
     *,
     roots: Callable[[], list[Path]],
+    checkouts: Callable[[], list[Path]],
     size_cache: Callable[[], SizeCache],
+    patch_ids: Callable[[], PatchIdCache],
     gh_binary: str,
 ) -> typer.Typer:
     """`herdrmap worktree ls` and `herdrmap worktree rm`."""
@@ -95,17 +99,24 @@ def create_command_group(
         as_json: bool = typer.Option(False, "--json", help="Print JSON (schema in README)."),  # noqa: FBT001 - Typer, not a caller, passes CLI flags
     ) -> None:
         """List the worktrees of the repositories your sessions use and of the configured roots."""
-        worktrees: list[Worktree] = inventory(
+        everything: list[Worktree] = inventory(
             _terminals(context),
             roots(),
             check_prs=check_prs,
             size_cache=size_cache() if with_sizes else None,
             gh_binary=gh_binary,
+            checkouts=checkouts(),
+            patch_ids=patch_ids(),
         )
-        if orphans:
-            worktrees = [worktree for worktree in worktrees if worktree.orphan]
-        listing = WorktreeListing(worktrees=worktrees)
-        typer.echo(listing.model_dump_json(indent=2) if as_json else worktree_table(worktrees))
+        worktrees = [worktree for worktree in everything if worktree.orphan or not orphans]
+        if as_json:
+            typer.echo(WorktreeListing(worktrees=worktrees).model_dump_json(indent=2))
+            return
+        typer.echo(worktree_table(worktrees))
+        hints = repository_hints(everything, datetime.now(tz=UTC))
+        if hints:
+            typer.echo("")
+            typer.echo("\n".join(hints))
 
     @group.command("rm")
     def remove_command(
@@ -118,7 +129,7 @@ def create_command_group(
     ) -> None:
         """Remove one worktree after showing what would be lost and asking y/N."""
         terminals = _terminals(context)
-        plan = plan_removal(path, terminals, roots())
+        plan = plan_removal(path, terminals, roots(), checkouts(), patch_ids())
         if plan is None:
             _fail(f"{path} is not a git worktree herdrmap can find", ExitCode.NOT_FOUND)
         typer.echo(removal_summary(plan))

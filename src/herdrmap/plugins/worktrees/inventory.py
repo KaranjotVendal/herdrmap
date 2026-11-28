@@ -3,6 +3,7 @@ from __future__ import annotations
 from collections.abc import Callable, Iterable
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
+from datetime import UTC, datetime
 from pathlib import Path
 
 from herdrmap.core.models import Terminal, TerminalState
@@ -16,6 +17,7 @@ from herdrmap.plugins.worktrees.models import (
 )
 from herdrmap.plugins.worktrees.prs import merged_pull_request_heads
 from herdrmap.plugins.worktrees.sizes import SizeCache
+from herdrmap.plugins.worktrees.squash import PatchIdCache, squash_state
 from herdrmap.utils.logging import initialise_logger
 
 logger = initialise_logger(__name__)
@@ -23,6 +25,9 @@ logger = initialise_logger(__name__)
 _GIT_FOLDER = ".git"
 # git calls run in parallel threads; each is its own process.
 _GIT_WORKERS = 8
+# How deep under <app folder>/<repo> a worktree folder may sit: a branch name with slashes
+# ("feature/checkout") nests it one folder deeper per slash.
+_APP_FOLDER_MAX_BRANCH_DEPTH = 4
 
 
 def _in_parallel[Item, Result](
@@ -55,11 +60,39 @@ def _repositories_under(root: Path) -> list[Path]:
     return [candidate for candidate in candidates if (candidate / _GIT_FOLDER).exists()]
 
 
+def _child_folders(folder: Path) -> list[Path]:
+    try:
+        return sorted(child for child in folder.iterdir() if child.is_dir())
+    except OSError:
+        return []
+
+
+def app_worktree_checkouts(app_folder: Path) -> list[Path]:
+    # The worktree folders in the terminal app's folder (<folder>/<repo>/<branch>, a branch
+    # with slashes nesting deeper): each folder holding a .git, not looked into further. A
+    # missing folder has none.
+    checkouts: list[Path] = []
+    for repository_folder in _child_folders(app_folder.expanduser()):
+        pending = [(child, 1) for child in _child_folders(repository_folder)]
+        while pending:
+            folder, depth = pending.pop(0)
+            if (folder / _GIT_FOLDER).exists():
+                checkouts.append(folder)
+            elif depth < _APP_FOLDER_MAX_BRANCH_DEPTH:
+                pending.extend((child, depth + 1) for child in _child_folders(folder))
+    return checkouts
+
+
 def discover_repositories(
-    terminals: list[Terminal], roots: list[Path], *, live_only: bool
+    terminals: list[Terminal],
+    roots: list[Path],
+    *,
+    live_only: bool,
+    checkouts: list[Path] | None = None,
 ) -> list[Path]:
     # The common git folders of the repositories holding the terminals' folders (live
-    # terminals only when `live_only`) and of the repositories under the roots, each once.
+    # terminals only when `live_only`), of the repositories under the roots and of the
+    # `checkouts` (folders known to be worktrees), each once.
     folders: list[Path] = []
     for terminal in terminals:
         if live_only and terminal.state is not TerminalState.LIVE:
@@ -69,6 +102,7 @@ def discover_repositories(
             folders.append(folder)
     for root in roots:
         folders.extend(_repositories_under(root))
+    folders.extend(checkouts or [])
     existing = [folder for folder in folders if folder.is_dir()]
     common_dirs: list[Path] = []
     for common in _in_parallel(git.common_dir, existing):
@@ -130,6 +164,33 @@ def tip_of(entry: GitWorktree) -> str | None:
     return git.branch_ref(entry.branch) if entry.branch is not None else entry.head
 
 
+def comparison_for(
+    common: Path, head: str | None, default: DefaultBranch | None
+) -> DefaultBranch | None:
+    # The default branch as one worktree is compared with it: its usual refs, unless the
+    # worktree shares no history with any of them but does with a candidate left out as
+    # unrelated (work on the other project); then with those.
+    if default is None or not default.unrelated_tips or head is None:
+        return default
+    if any(git.merge_base(common, head, default.tips[ref]) != "" for ref in default.refs):
+        return default
+    sharing = [
+        ref
+        for ref, commit in default.unrelated_tips.items()
+        if git.merge_base(common, head, commit) not in {"", None}
+    ]
+    if not sharing:
+        return default
+    return default.model_copy(
+        update={
+            "refs": sharing,
+            "tips": {ref: default.unrelated_tips[ref] for ref in sharing},
+            "compared_to": git.short_ref(sharing[0]),
+            "unrelated_tips": {},
+        }
+    )
+
+
 def _merged_by_pull_request(common: Path, entry: GitWorktree, gh_binary: str) -> bool:
     # A merged pull request counts only when its head commit is this worktree's tip or comes
     # after it, so a branch name re-used for new work stays unmerged.
@@ -148,22 +209,37 @@ def _merge_state(
     *,
     check_prs: bool,
     gh_binary: str,
-) -> tuple[int | None, bool | None, MergedBy | None]:
+    patch_ids: PatchIdCache,
+) -> tuple[int | None, bool | None, MergedBy | None, str | None]:
+    # (ahead, merged, merged_by, merged_into): merged by ancestry, else by a squash or rebase
+    # (patch-ids), else by a pull request (--check-prs); merged_into is the short name of the
+    # ref it matched (None for a pull request). A squash check that could not be read leaves
+    # merged unknown unless a pull request says it is merged.
     tip = tip_of(entry)
     if default is None or tip is None:
-        return None, None, None
+        return None, None, None, None
     ahead_commits = git.commits_ahead(common, tip, default.refs)
     ahead = len(ahead_commits) if ahead_commits is not None else None
-    if any(git.is_ancestor(common, tip, ref) for ref in default.refs):
-        return ahead, True, MergedBy.GIT
+    containing = next((ref for ref in default.refs if git.is_ancestor(common, tip, ref)), None)
+    if containing is not None:
+        return ahead, True, MergedBy.GIT, git.short_ref(containing)
+    squashed: bool | None = None
+    squash_kind: MergedBy | None = None
+    matched_ref: str | None = None
+    if entry.head is not None:
+        squashed, squash_kind, matched_ref = squash_state(
+            common, entry.head, {ref: default.tips[ref] for ref in default.refs}, patch_ids
+        )
+    if squashed:
+        return ahead, True, squash_kind, git.short_ref(matched_ref) if matched_ref else None
     if (
         check_prs
         and not entry.is_main
         and not entry.missing
         and _merged_by_pull_request(common, entry, gh_binary)
     ):
-        return ahead, True, MergedBy.PULL_REQUEST
-    return ahead, False, None
+        return ahead, True, MergedBy.PULL_REQUEST, None
+    return ahead, squashed, None, None
 
 
 @dataclass(frozen=True)
@@ -174,27 +250,44 @@ class RepositoryScan:
     default: DefaultBranch | None
     entries: list[GitWorktree]
     owners: dict[Path, list[Owner]]
+    last_fetched: datetime | None
+    has_remote: bool
 
 
 def _scan(common: Path, terminals: list[Terminal]) -> RepositoryScan | None:
     entries = git.list_worktrees(common)
     if not entries:
         return None
+    remote_names = git.remotes(common) or []
+    fetched_at = git.last_fetched(common)
     return RepositoryScan(
         common=common,
         name=entries[0].path.name,
-        default=git.default_branch(common),
+        default=git.default_branch(common, remote_names),
         entries=entries,
         owners=owners_of([entry.path for entry in entries], terminals),
+        last_fetched=datetime.fromtimestamp(fetched_at, tz=UTC) if fetched_at is not None else None,
+        has_remote=bool(remote_names),
     )
 
 
 def _describe(
-    repository: RepositoryScan, entry: GitWorktree, *, check_prs: bool, gh_binary: str
+    repository: RepositoryScan,
+    entry: GitWorktree,
+    *,
+    check_prs: bool,
+    gh_binary: str,
+    patch_ids: PatchIdCache,
 ) -> Worktree:
     uncommitted = None if entry.missing else git.uncommitted_count(entry.path)
-    ahead, merged, merged_by = _merge_state(
-        repository.common, entry, repository.default, check_prs=check_prs, gh_binary=gh_binary
+    comparison = comparison_for(repository.common, entry.head, repository.default)
+    ahead, merged, merged_by, merged_into = _merge_state(
+        repository.common,
+        entry,
+        comparison,
+        check_prs=check_prs,
+        gh_binary=gh_binary,
+        patch_ids=patch_ids,
     )
     entry_owners = repository.owners[entry.path]
     on_default_branch = repository.default is not None and entry.branch == repository.default.name
@@ -208,9 +301,11 @@ def _describe(
         missing=entry.missing,
         uncommitted=uncommitted,
         default_branch=repository.default.name if repository.default is not None else None,
+        compared_to=comparison.compared_to if comparison is not None else None,
         ahead=ahead,
         merged=merged,
         merged_by=merged_by,
+        merged_into=merged_into,
         owner=primary_owner(entry_owners),
         owners=entry_owners,
         on_default_branch=on_default_branch,
@@ -222,6 +317,8 @@ def _describe(
             ahead=ahead,
             on_default_branch=on_default_branch,
         ),
+        last_fetched=repository.last_fetched,
+        has_remote=repository.has_remote,
     )
 
 
@@ -232,6 +329,7 @@ def describe_worktrees(
     check_prs: bool = False,
     gh_binary: str = "gh",
     owned_only: bool = False,
+    patch_ids: PatchIdCache | None = None,
 ) -> list[Worktree]:
     # Every worktree of the repositories, in repository order, read in parallel. With
     # `owned_only`, only worktrees that hold some terminal's folder are read in full.
@@ -240,6 +338,7 @@ def describe_worktrees(
         check_prs=check_prs,
         gh_binary=gh_binary,
         owned_only=owned_only,
+        patch_ids=patch_ids,
     )
 
 
@@ -267,7 +366,10 @@ def describe_scans(
     check_prs: bool = False,
     gh_binary: str = "gh",
     owned_only: bool = False,
+    patch_ids: PatchIdCache | None = None,
 ) -> list[Worktree]:
+    # Without a patch-id cache, one is kept for this call only.
+    run_patch_ids = patch_ids if patch_ids is not None else PatchIdCache()
     jobs = [
         (repository, entry)
         for repository in repositories
@@ -275,7 +377,10 @@ def describe_scans(
         if not owned_only or repository.owners[entry.path]
     ]
     return _in_parallel(
-        lambda job: _describe(job[0], job[1], check_prs=check_prs, gh_binary=gh_binary), jobs
+        lambda job: _describe(
+            job[0], job[1], check_prs=check_prs, gh_binary=gh_binary, patch_ids=run_patch_ids
+        ),
+        jobs,
     )
 
 
@@ -285,8 +390,11 @@ def worktrees_of(
     *,
     check_prs: bool = False,
     gh_binary: str = "gh",
+    patch_ids: PatchIdCache | None = None,
 ) -> list[Worktree]:
-    return describe_worktrees([common], terminals, check_prs=check_prs, gh_binary=gh_binary)
+    return describe_worktrees(
+        [common], terminals, check_prs=check_prs, gh_binary=gh_binary, patch_ids=patch_ids
+    )
 
 
 def inventory(
@@ -296,15 +404,21 @@ def inventory(
     check_prs: bool = False,
     size_cache: SizeCache | None = None,
     gh_binary: str = "gh",
+    checkouts: list[Path] | None = None,
+    patch_ids: PatchIdCache | None = None,
 ) -> list[Worktree]:
-    """Every worktree of the repositories holding live terminals and of those under `roots`
-    (read only). Sizes are measured only when a size cache is given."""
+    """Every worktree of the repositories holding live terminals, of those under `roots` and
+    of the `checkouts` (read only). Sizes are measured only when a size cache is given; the
+    patch-id cache is saved once at the end."""
+    run_patch_ids = patch_ids if patch_ids is not None else PatchIdCache()
     worktrees = describe_worktrees(
-        discover_repositories(terminals, roots, live_only=True),
+        discover_repositories(terminals, roots, live_only=True, checkouts=checkouts),
         terminals,
         check_prs=check_prs,
         gh_binary=gh_binary,
+        patch_ids=run_patch_ids,
     )
+    run_patch_ids.save()
     if size_cache is None:
         return worktrees
     sizes = size_cache.sizes([worktree.path for worktree in worktrees if not worktree.missing])

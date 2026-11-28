@@ -37,6 +37,10 @@ def read_settings(path: Path | None = None) -> Settings:
     except (ValueError, ValidationError) as e:
         logger.warning(f"config {settings_path} is not valid, using defaults: {e}")
         return Settings()
+    app_folder = settings.app_worktree_folder
     return settings.model_copy(
-        update={"worktree_roots": [root.expanduser() for root in settings.worktree_roots]}
+        update={
+            "worktree_roots": [root.expanduser() for root in settings.worktree_roots],
+            "app_worktree_folder": app_folder.expanduser() if app_folder is not None else None,
+        }
     )

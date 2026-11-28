@@ -8,6 +8,35 @@ All notable changes to this project are recorded here. The format follows
 
 ### Changed
 
+- `worktree ls` finds squash and rebase merges without `--check-prs`: a branch whose whole
+  change since the merge base has exactly the patch-id of one default-branch commit since then
+  is `squashed` (`merged_by: "squash"`), one whose every commit does is `rebased`
+  (`"rebase"`), and one that changes nothing since the merge base is `yes (empty)`
+  (`"no_changes"`). Up to 2000 default-branch commits are compared; past that, or when git
+  fails, MERGED is `?`, not `no`. Patch-ids are cached by commit in
+  `~/.herdrmap/cache/patch_ids.json`. `worktree rm` treats such a worktree as safe without
+  `--force`, shows `merged (squashed) into <ref>` and keeps the branch. Diffs are read with
+  `git diff-tree` and pinned options, so user diff settings cannot change the ids; a change
+  without a patch-id makes MERGED `?`.
+- `worktree rm` keeps the branch, with "git does not see it as merged", whenever `git branch -d`
+  would refuse it (not merged into its upstream, else HEAD), whatever counted it as merged
+  (squash, rebase, pull request, or a merge only on the remote). Never `-D`.
+- `worktree ls` compares each worktree with the newest of the default branch's refs (the local
+  branch's upstream remote, origin, the local branch), so a stale local `main` no longer counts;
+  when they have diverged, merged into any counts. A ref sharing no history with origin's (an
+  upstream remote holding an unrelated project) is left out. JSON gains `compared_to` and
+  `merged_into`.
+- `worktree ls` prints a hint per repository not fetched for 7 days (or never) and per
+  repository with worktree folders that are gone (the fetch time is the newest `FETCH_HEAD` of
+  the repository and its worktrees), each naming the git command to run; JSON gains
+  `last_fetched` and `has_remote`. `worktree ls --json` stays version 1 (additive only).
+- The worktree plugin also scans the Herdr app's worktree folder (`worktrees.directory` in its
+  settings, else `~/.herdr/worktrees`); config keys `scan_app_worktree_folder` and
+  `app_worktree_folder` turn it off or override it.
+- All of the worktree plugin's git reads run with `--no-optional-locks`.
+- `sizes.json` and `patch_ids.json` are written to a unique temporary file and renamed into
+  place.
+
 - The JSON version is now 2 (map, show, link, unlink, start and `/graph.json`): `needs_you`
   also covers blocked and error agents, `agent` can name the foreground agent, and `role`
   has the value `view`. `worktree ls --json` keeps its own version 1.

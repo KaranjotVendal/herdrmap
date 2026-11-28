@@ -5,18 +5,22 @@ from pathlib import Path
 from herdrmap.core.models import Terminal, TerminalState
 from herdrmap.plugins.worktrees import git
 from herdrmap.plugins.worktrees.inventory import (
+    comparison_for,
     discover_repositories,
     is_inside,
     local_folder,
     worktrees_of,
 )
 from herdrmap.plugins.worktrees.models import (
+    GitWorktree,
+    MergedBy,
     Owner,
     RemovalOutcome,
     RemovalPlan,
     RemovalRefusal,
     Worktree,
 )
+from herdrmap.plugins.worktrees.squash import PatchIdCache
 from herdrmap.utils.logging import initialise_logger
 
 logger = initialise_logger(__name__)
@@ -32,22 +36,29 @@ def _live_terminals_inside(path: Path, terminals: list[Terminal]) -> list[Owner]
     return live_owners
 
 
-def _find_worktree(folder: Path, terminals: list[Terminal], roots: list[Path]) -> Worktree | None:
+def _find_worktree(
+    folder: Path,
+    terminals: list[Terminal],
+    roots: list[Path],
+    checkouts: list[Path],
+    patch_ids: PatchIdCache,
+) -> Worktree | None:
     # The worktree at `folder`: from the repository holding it, or, when its folder is gone,
-    # from any repository herdrmap knows (the terminals' and the roots') that still lists it.
+    # from any repository herdrmap knows (the terminals', the roots' and the app folder's)
+    # that still lists it.
     if folder.is_dir():
         common = git.common_dir(folder)
         candidates = [common] if common is not None else []
     else:
-        candidates = discover_repositories(terminals, roots, live_only=False)
+        candidates = discover_repositories(terminals, roots, live_only=False, checkouts=checkouts)
     for common in candidates:
-        for worktree in worktrees_of(common, terminals):
+        for worktree in worktrees_of(common, terminals, patch_ids=patch_ids):
             if worktree.path == folder:
                 return worktree
     return None
 
 
-def _branch_kept_because(worktree: Worktree, others: list[Worktree]) -> str | None:
+def _branch_kept_because(worktree: Worktree, others: list[GitWorktree]) -> str | None:
     # Why the branch must stay even after the worktree goes; None when it may be deleted.
     if worktree.branch is None:
         return None
@@ -57,6 +68,10 @@ def _branch_kept_because(worktree: Worktree, others: list[Worktree]) -> str | No
         return "it is checked out in another worktree"
     if worktree.merged is not True:
         return "it is not merged"
+    if not git.git_sees_merged(worktree.common_dir, worktree.branch):
+        # `git branch -d` would refuse it (a squash, rebase or pull request merge, or a merge
+        # only on the remote), and herdrmap never uses -D.
+        return "git does not see it as merged"
     return None
 
 
@@ -78,27 +93,37 @@ def _refusal(
 
 
 def plan_removal(
-    path: Path, terminals: list[Terminal], roots: list[Path] | None = None
+    path: Path,
+    terminals: list[Terminal],
+    roots: list[Path] | None = None,
+    checkouts: list[Path] | None = None,
+    patch_ids: PatchIdCache | None = None,
 ) -> RemovalPlan | None:
     """What removing the worktree at `path` would lose and whether it may go ahead; None when
     no repository herdrmap can find lists `path` as a worktree. Reads only. Anything git cannot
     read is kept as unknown (None) and makes the removal unsafe."""
     folder = path.expanduser().resolve()
-    worktree = _find_worktree(folder, terminals, roots or [])
+    run_patch_ids = patch_ids if patch_ids is not None else PatchIdCache()
+    worktree = _find_worktree(folder, terminals, roots or [], checkouts or [], run_patch_ids)
     if worktree is None:
         return None
     files = None if worktree.missing else git.uncommitted_files(folder)
-    default = git.default_branch(worktree.common_dir)
+    default = comparison_for(
+        worktree.common_dir, worktree.head, git.default_branch(worktree.common_dir)
+    )
     tip = git.branch_ref(worktree.branch) if worktree.branch is not None else worktree.head
     unmerged: list[str] | None = []
-    if worktree.merged is not True:
+    # A squash-merged branch's commits are listed too: their changes are on the default
+    # branch, but the commits themselves are not.
+    if worktree.merged_by is not MergedBy.GIT:
         unmerged = (
             git.commits_ahead(worktree.common_dir, tip, default.refs)
             if default is not None and tip is not None
             else None
         )
     live_owners = _live_terminals_inside(folder, terminals)
-    kept_because = _branch_kept_because(worktree, worktrees_of(worktree.common_dir, terminals))
+    kept_because = _branch_kept_because(worktree, git.list_worktrees(worktree.common_dir))
+    run_patch_ids.save()
     return RemovalPlan(
         worktree=worktree,
         uncommitted_files=files,

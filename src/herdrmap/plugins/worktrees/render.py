@@ -1,5 +1,9 @@
 from __future__ import annotations
 
+import shlex
+from datetime import datetime
+from pathlib import Path
+
 from herdrmap.plugins.worktrees.models import MergedBy, RemovalPlan, Worktree
 
 _MISSING = "-"
@@ -8,6 +12,24 @@ _COLUMN_GAP = "  "
 _HEADINGS = ["REPO", "BRANCH", "OWNER", "DIRTY", "AHEAD", "MERGED", "SIZE", "PATH"]
 _SHOWN_FILES = 20
 _SHOWN_COMMITS = 50
+# A repository with a remote that was last fetched longer ago than this (or never) gets a
+# hint under the table: merged and ahead are only as fresh as the last fetch.
+STALE_FETCH_DAYS = 7
+_SECONDS_PER_DAY = 86400
+_MERGED_TEXT = {
+    MergedBy.GIT: "yes",
+    MergedBy.SQUASH: "squashed",
+    MergedBy.REBASE: "rebased",
+    MergedBy.NO_CHANGES: "yes (empty)",
+    MergedBy.PULL_REQUEST: "yes (PR)",
+}
+_MERGED_SUMMARY = {
+    MergedBy.GIT: "merged",
+    MergedBy.SQUASH: "merged (squashed)",
+    MergedBy.REBASE: "merged (rebased)",
+    MergedBy.NO_CHANGES: "merged (no changes of its own)",
+    MergedBy.PULL_REQUEST: "merged (pull request)",
+}
 
 
 def _count(value: int | None) -> str:
@@ -17,10 +39,10 @@ def _count(value: int | None) -> str:
 
 def _merged(worktree: Worktree) -> str:
     if worktree.merged is None:
-        return "?"
-    if worktree.merged_by is MergedBy.PULL_REQUEST:
-        return "yes (PR)"
-    return "yes" if worktree.merged else "no"
+        return _UNKNOWN
+    if not worktree.merged:
+        return "no"
+    return _MERGED_TEXT.get(worktree.merged_by, "yes") if worktree.merged_by else "yes"
 
 
 def _owner(worktree: Worktree) -> str:
@@ -89,8 +111,25 @@ def _files_lines(files: list[str] | None) -> list[str]:
     return [f"Uncommitted files: {len(files)}", *_limited(files, _SHOWN_FILES)]
 
 
+def _base(worktree: Worktree) -> str:
+    return worktree.compared_to or worktree.default_branch or "the default branch"
+
+
+def _merged_line(worktree: Worktree) -> str:
+    if worktree.merged is None:
+        state = "unknown (git could not tell)"
+    elif not worktree.merged:
+        state = "not merged"
+    else:
+        state = (
+            _MERGED_SUMMARY.get(worktree.merged_by, "merged") if worktree.merged_by else "merged"
+        )
+    target = worktree.merged_into if worktree.merged and worktree.merged_into else _base(worktree)
+    return f"Merged:     {state} into {target}"
+
+
 def _commit_lines(plan: RemovalPlan) -> list[str]:
-    base = plan.worktree.default_branch or "the default branch"
+    base = _base(plan.worktree)
     if plan.unmerged_commits is None:
         return [f"Commits not on {base}: unknown (git could not read them)"]
     return [
@@ -119,7 +158,51 @@ def removal_summary(plan: RemovalPlan) -> str:
     if worktree.missing:
         lines.append("Its folder is already gone from disk.")
     else:
+        lines.append(_merged_line(worktree))
         lines.extend(_files_lines(plan.uncommitted_files))
         lines.extend(_commit_lines(plan))
     lines.append(_branch_line(plan))
     return "\n".join(lines)
+
+
+def _fetch_hint(repository: Worktree, path: Path, now: datetime) -> str | None:
+    if not repository.has_remote:
+        return None
+    command = f"run: git -C {shlex.quote(str(path))} fetch"
+    if repository.last_fetched is None:
+        return f"{repository.repo}: never fetched; {command}"
+    days = int((now - repository.last_fetched).total_seconds() // _SECONDS_PER_DAY)
+    if days < STALE_FETCH_DAYS:
+        return None
+    return f"{repository.repo}: last fetched {days} days ago; {command}"
+
+
+def _prune_hint(repository: Worktree, missing: int, path: Path) -> str | None:
+    if not missing:
+        return None
+    folders = "worktree folder is" if missing == 1 else "worktree folders are"
+    return (
+        f"{repository.repo}: {missing} {folders} gone; "
+        f"run: git -C {shlex.quote(str(path))} worktree prune"
+    )
+
+
+def repository_hints(worktrees: list[Worktree], now: datetime) -> list[str]:
+    # One line per repository, in listing order, for a stale (or missing) fetch and for
+    # worktree folders git still lists but that are gone; each names the git command to run
+    # in the main worktree. herdrmap itself never runs them.
+    by_repository: dict[Path, list[Worktree]] = {}
+    for worktree in worktrees:
+        by_repository.setdefault(worktree.common_dir, []).append(worktree)
+    hints: list[str] = []
+    for common, repository_worktrees in by_repository.items():
+        main = next((worktree for worktree in repository_worktrees if worktree.is_main), None)
+        first = main or repository_worktrees[0]
+        path = main.path if main is not None else common.parent
+        missing = sum(1 for worktree in repository_worktrees if worktree.missing)
+        hints.extend(
+            hint
+            for hint in (_fetch_hint(first, path, now), _prune_hint(first, missing, path))
+            if hint is not None
+        )
+    return hints

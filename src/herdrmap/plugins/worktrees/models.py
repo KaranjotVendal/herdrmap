@@ -1,12 +1,14 @@
 from __future__ import annotations
 
+from datetime import datetime
 from enum import StrEnum
 from pathlib import Path
 
 from pydantic import BaseModel, Field
 
 # The version of `herdrmap worktree ls --json`; its own, since its shape did not change when
-# herdrmap's map JSON went to version 2.
+# herdrmap's map JSON went to version 2. Still 1: compared_to, merged_into, last_fetched, has_remote and the
+# merged_by values "squash", "rebase" and "no_changes" were added without changing an existing key.
 WORKTREE_JSON_VERSION = 1
 
 
@@ -21,16 +23,32 @@ class GitWorktree(BaseModel, frozen=True):
 
 
 class DefaultBranch(BaseModel, frozen=True):
-    # The repository's default branch (from origin/HEAD, else main, else master) and the refs
-    # that hold it: the local branch and its remote-tracking branch, whichever exist.
+    # The repository's default branch (from origin/HEAD, else main, else master) and the refs a
+    # worktree is compared with: of its upstream remote's and origin's remote-tracking branches
+    # and the local branch, those that exist and that no other one contains. Usually one ref;
+    # two or three when they have diverged, and then merged into any of them counts. `tips`
+    # holds each ref's commit; `compared_to` is the first ref's short name ("origin/main").
     name: str
     refs: list[str]
+    tips: dict[str, str] = Field(default_factory=dict)
+    compared_to: str | None = None
+    # Candidate refs that share no history with origin's (an upstream remote, or a local branch
+    # tracking one, that holds an unrelated project), with their commits: used only for a
+    # worktree that shares no history with any of `refs`.
+    unrelated_tips: dict[str, str] = Field(default_factory=dict)
 
 
 class MergedBy(StrEnum):
-    # GIT: the branch tip is an ancestor of the default branch. PULL_REQUEST: a merged pull
-    # request has the branch as its head (asked only with --check-prs; counts squash merges).
+    # GIT: the branch tip is an ancestor of the default branch. SQUASH: the branch's whole
+    # change since the merge base has the same patch-id as one commit on the default branch
+    # since then (a squash merge). REBASE: each of the branch's own commits has the patch-id of
+    # a commit on the default branch (a rebase merge). NO_CHANGES: the tip is not on the default branch but changes
+    # nothing since the merge base. PULL_REQUEST: a merged pull request has the branch as its
+    # head (asked only with --check-prs). Git itself sees only GIT as merged (`git branch -d`).
     GIT = "git"
+    SQUASH = "squash"
+    REBASE = "rebase"
+    NO_CHANGES = "no_changes"
     PULL_REQUEST = "pull_request"
 
 
@@ -54,15 +72,24 @@ class Worktree(BaseModel, frozen=True):
     missing: bool
     uncommitted: int | None
     default_branch: str | None
+    # The short name of the ref the worktree was compared with ("origin/main", "main").
+    compared_to: str | None = None
     ahead: int | None
     merged: bool | None
     merged_by: MergedBy | None
+    # The short name of the ref it is merged into ("origin/main"); None when not merged, or
+    # merged by a pull request.
+    merged_into: str | None = None
     owner: Owner | None
     owners: list[Owner] = Field(default_factory=list)
     # Its branch is the repository's default branch: never an orphan, its branch never deleted.
     on_default_branch: bool = False
     orphan: bool
     size_kib: int | None = None
+    # The repository's FETCH_HEAD time (None when it was never fetched) and whether it has any
+    # remote to fetch from.
+    last_fetched: datetime | None = None
+    has_remote: bool = False
 
 
 class WorktreeListing(BaseModel, frozen=True):

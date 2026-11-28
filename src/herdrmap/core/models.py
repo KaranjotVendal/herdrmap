@@ -255,9 +255,13 @@ class PluginContribution(BaseModel, frozen=True):
 
 class Settings(BaseModel, frozen=True):
     # The user's config file. `plugins` names the enabled plugins; None enables every
-    # installed one. `worktree_roots` are folders whose repos the worktree plugin scans.
+    # installed one. `worktree_roots` are folders whose repos the worktree plugin scans. The
+    # plugin also scans the terminal app's own worktree folder unless
+    # `scan_app_worktree_folder` is False; `app_worktree_folder` overrides where that is.
     plugins: list[str] | None = None
     worktree_roots: list[Path] = Field(default_factory=list)
+    scan_app_worktree_folder: bool = True
+    app_worktree_folder: Path | None = None
 
 
 class CardKind(StrEnum):

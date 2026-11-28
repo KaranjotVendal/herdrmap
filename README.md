@@ -430,13 +430,17 @@ elsewhere):
 ```json
 {
   "plugins": ["worktree"],
-  "worktree_roots": ["~/code", "~/work"]
+  "worktree_roots": ["~/code", "~/work"],
+  "scan_app_worktree_folder": true,
+  "app_worktree_folder": null
 }
 ```
 
 `plugins` lists the enabled plugins; leave it out to enable every installed one, or use `[]`
-for none. `worktree_roots` are folders the worktree plugin also scans. herdrmap never writes
-this file.
+for none. `worktree_roots` are folders the worktree plugin also scans. The plugin also scans
+the Herdr app's worktree folder (see Worktrees); `"scan_app_worktree_folder": false` turns
+that off and `app_worktree_folder` names a folder to use instead of the app's. herdrmap never
+writes this file.
 
 ### Writing a plugin
 
@@ -462,43 +466,78 @@ The `worktree` plugin ships with herdrmap and loads like any other plugin. It sh
 session works in which git worktree, and removes worktrees that are safe to remove.
 
 It looks at the repositories that hold a live session's folder, plus each repository in a
-configured root (the root itself and the folders directly under it), each repository once.
+configured root (the root itself and the folders directly under it), plus the repository of
+each worktree in the Herdr app's worktree folder, each repository once. That folder is
+`worktrees.directory` in `~/.config/herdr-app/settings.json` (`$HERDR_APP_HOME/settings.json`
+when set), else `~/.herdr/worktrees`, laid out as `<folder>/<repo>/<branch>`. A missing file
+or folder is fine; a malformed file logs one warning and the default folder is used.
 A session owns the deepest worktree that holds its folder; an owner is live while its
 terminal runs, and gone when it has finished or no terminal is there.
 
 ### herdrmap worktree ls [--orphans] [--size] [--check-prs] [--json]
 
 ```
-REPO       BRANCH         OWNER     DIRTY  AHEAD  MERGED  SIZE   PATH
-acme-shop  main           t7 live   0      0      yes     -      /home/dev/acme-shop  (main)
-acme-shop  checkout-flow  t48 live  2      3      no      -      /home/dev/acme-shop-checkout
-acme-shop  old-search     -         0      0      yes     -      /home/dev/acme-shop-search  (orphan)
+REPO       BRANCH         OWNER     DIRTY  AHEAD  MERGED    SIZE  PATH
+acme-shop  main           t7 live   0      0      yes       -     /home/dev/acme-shop  (main)
+acme-shop  checkout-flow  t48 live  2      3      no        -     /home/dev/acme-shop-checkout
+acme-shop  old-search     -         0      0      yes       -     /home/dev/acme-shop-search  (orphan)
+acme-shop  new-filters    -         0      2      squashed  -     /home/dev/acme-shop-filters  (orphan)
+acme-shop  old-cart       -         -      -      no        -     /home/dev/acme-shop-cart  (missing)
+
+acme-shop: last fetched 12 days ago; run: git -C /home/dev/acme-shop fetch
+acme-shop: 1 worktree folder is gone; run: git -C /home/dev/acme-shop worktree prune
 ```
 
 - DIRTY counts uncommitted entries as `git status` shows them (untracked files count, an
   untracked folder counts once, ignored files do not); `worktree rm` lists every file.
 - A count git could not read (a failure or a timeout) shows as `?` (null in JSON): it is
   unknown, never zero, and such a worktree is never an orphan.
-- AHEAD counts commits that are not on the default branch: origin/HEAD's branch, else
-  `main`, else `master`.
-- MERGED means the branch tip (read as `refs/heads/<branch>`, so a same-named tag never
-  stands in for it) is on the default branch. With `--check-prs`, a merged GitHub pull request
-  for the branch also counts (`yes (PR)`), so squash merges are found, but only when the pull
-  request's head commit is the tip or comes after it: a branch name re-used for new work stays
-  unmerged. This asks `gh pr list --head <branch> --state merged --json number,headRefOid`
-  (read only).
+- The default branch is origin/HEAD's branch, else `main`, else `master`. A worktree is
+  compared with the newest of its refs, never fetching: the remote-tracking branch of the
+  remote the local default branch pulls from, origin's, and the local branch. A ref that shares
+  no history with origin's (with the local branch when origin has none) is left out, so a
+  remote holding an unrelated project is never compared with. When one contains another, only
+  the newer counts, so a stale local `main` behind `origin/main` no
+  longer inflates AHEAD. When they have diverged, each newest ref counts: merged into any of
+  them is merged, and AHEAD counts the commits on none of them. JSON `compared_to` names the
+  first (`origin/main`, or `main` without a remote), and `merged_into` the ref a merged
+  branch matched.
+- AHEAD counts the commits that are not on the default branch.
+- MERGED is `yes` when the branch tip (read as `refs/heads/<branch>`, so a same-named tag
+  never stands in for it) is on the default branch. Otherwise herdrmap compares patch-ids
+  (`git patch-id --stable`) with the default branch's commits since the merge base:
+  `squashed` when the branch's whole change since the merge base is exactly one of them (a
+  squash merge), `rebased` when each of the branch's own commits is exactly one of them (a
+  rebase merge), `yes (empty)` when the branch changes nothing since the merge base. The diffs
+  are read with `git diff-tree` and fixed options, so your diff settings do not change them. A squash
+  that was edited while merging does not match and stays `no`. Past 2000 commits on the
+  default branch since the merge base, when git fails or times out, or when a change of the
+  branch has no patch-id, MERGED is `?`, never `no`. Patch-ids are kept in `~/.herdrmap/cache/patch_ids.json` (by commit, so they never go
+  stale), which makes repeat runs fast.
+- With `--check-prs`, a merged GitHub pull request for the branch also counts (`yes (PR)`),
+  but only when the pull request's head commit is the tip or comes after it: a branch name
+  re-used for new work stays unmerged. This asks
+  `gh pr list --head <branch> --state merged --json number,headRefOid` (read only).
+- Under the table, one line per repository whose remote was last fetched more than 7 days ago
+  (or never; the newest `FETCH_HEAD` time of the repository and its worktrees), since MERGED and AHEAD are only as fresh as the last
+  fetch, and one per repository with worktree folders that are gone (`(missing)`). Each names
+  the git command to run; herdrmap never runs it.
 - `--size` measures each worktree with `du -sk` and keeps the result for an hour in
   `~/.herdrmap/cache/sizes.json`.
 - An **orphan** is not the main worktree, is not on the default branch, has no live owner, is
   merged, and has no uncommitted files (all of it known, nothing `?`). `--orphans` lists only
   those.
 - `--json` prints `{"version": 1, "worktrees": [...]}`, one object per worktree with `repo`,
-  `path`, `branch` (null when detached), `head`, `is_main`, `missing`, `uncommitted`,
-  `default_branch`, `ahead`, `merged`, `merged_by` (`git`, `pull_request` or null),
-  `owner` and `owners` (`{address, name, live}`), `orphan` and `size_kib`. Counts are null
-  when they could not be read.
+  `common_dir`, `path`, `branch` (null when detached), `head`, `is_main`, `missing`,
+  `uncommitted`, `default_branch`, `compared_to`, `ahead`, `merged`, `merged_by` (`git`,
+  `squash`, `rebase`, `no_changes`, `pull_request` or null), `merged_into` (null unless
+  merged, and for a pull request), `owner` and `owners`
+  (`{address, name, live}`), `on_default_branch`, `orphan`, `size_kib`, `last_fetched` (the
+  repository's last fetch as an ISO time, or null) and `has_remote`. Counts are null when they
+  could not be read. The hints are text only. The version stays 1: the new keys and
+  `merged_by` values are additive, and no key changed meaning or went away.
 
-Every git call here only reads, and `git status` runs with `--no-optional-locks` so a session
+Every git call here only reads (never a fetch), each with `--no-optional-locks` so a session
 working in the repository is never blocked.
 
 ### herdrmap worktree rm <path> [--force] [--yes]
@@ -513,7 +552,12 @@ working in the repository is never blocked.
    the folder.
 6. Deletes the local branch only when it is merged, with `git branch -d` (never `-D`); never
    the default branch or a branch checked out in another worktree. Otherwise it keeps the
-   branch and says why.
+   branch and says why. A squash- or rebase-merged worktree is safe to remove without
+   `--force` (the summary says `merged (squashed) into <ref>`). Before planning the delete,
+   herdrmap checks what `git branch -d` checks (merged into the branch's upstream, else into
+   HEAD); when git does not see it as merged (a squash or rebase, a pull request, a merge only
+   on the remote), the branch is kept with "git does not see it as merged", and herdrmap never
+   forces the delete.
 
 Anything git could not read (uncommitted files, commits not on the default branch) is shown as
 unknown and makes the removal unsafe: refused without `--force` (exit 7). A worktree whose

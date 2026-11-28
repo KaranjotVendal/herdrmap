@@ -91,9 +91,13 @@ class Terminal(BaseModel, frozen=True):
     state: TerminalState
     parent: str | None = None
     # What a herdrmap link records for it (`herdrmap link`, `start`): its orchestrator's full
-    # address, exactly as stored, and its Inbox thread. The linked parent wins over `parent`
-    # while it names a live agent session (backend.project_map.effective_parent).
+    # address exactly as stored, the orchestrator's name when the link recorded one (as the host
+    # stores it), the live terminals that name matches on the orchestrator's machine (full
+    # addresses in the host's order, never this terminal), and its Inbox thread.
+    # backend.project_map.effective_parent decides which wins over `parent`.
     linked_parent: str | None = None
+    linked_parent_name: str | None = None
+    linked_parent_candidates: list[str] = Field(default_factory=list)
     inbox_thread: str | None = None
     # The host's key=value labels on the terminal ({} when the host has none or did not say),
     # and the command line of the program running in its foreground right now ([] when
@@ -232,6 +236,8 @@ class StartResult(BaseModel, frozen=True):
     name: str
     parent: str
     cwd: str
+    # False when it was started to end with its orchestrator (--end-with-orchestrator).
+    outlives_orchestrator: bool
 
 
 class BadgeTone(StrEnum):

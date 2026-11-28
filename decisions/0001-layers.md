@@ -48,10 +48,17 @@ The host seam:
   links (Rex) will fill the same field from a links file herdrmap keeps, so the map builder does
   not change.
 - The seam also has three writes, used only by `herdrmap link`, `unlink` and `start`:
-  `set_links(address, parent, thread)`, `clear_links(address)` and
-  `start(name, parent, cwd, argv, thread) -> address`. The hc adapter keeps links in hc labels
-  (`herdrmap.parent`, `herdrmap.inbox-thread`, marker `herdrmap.linked=1`) and reports the
-  linked parent exactly as stored as `Terminal.linked_parent` beside hc's own
+  `set_links(address, parent, thread, *, parent_name)`, `clear_links(address)` and
+  `start(name, parent, cwd, argv, thread, *, parent_name, outlive_parent) -> address`. The
+  backend gives `parent_name` only when that name picks the orchestrator out alone on its
+  machine; `outlive_parent` (default True) keeps the started terminal running when its
+  parent's program ends. The hc adapter keeps links in hc labels
+  (`herdrmap.parent`, `herdrmap.parent-name`, `herdrmap.inbox-thread`, marker
+  `herdrmap.linked=1`) and reports the linked parent's address exactly as stored as
+  `Terminal.linked_parent`, its recorded name as `Terminal.linked_parent_name`, and the
+  other live terminals with that name on the orchestrator's machine as
+  `Terminal.linked_parent_candidates` (the adapter matches names; the backend, which knows
+  what an agent session is, picks the one live agent session among them) beside hc's own
   `Terminal.parent`, and the thread as `Terminal.inbox_thread`. It reads them from the labels in
   the first line of `hc events --json` (a full snapshot), with the marker listing and `hc get`
   only as the fallback when that line cannot be read. The backend

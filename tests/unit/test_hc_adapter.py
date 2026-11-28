@@ -87,6 +87,8 @@ def test_an_entry_maps_to_a_host_neutral_terminal() -> None:
         "state": TerminalState.LIVE,
         "parent": None,
         "linked_parent": None,
+        "linked_parent_name": None,
+        "linked_parent_candidates": [],
         "inbox_thread": None,
         "labels": {},
         "foreground_argv": [],
@@ -333,6 +335,8 @@ def test_a_snapshot_entry_carries_labels_links_foreground_and_details() -> None:
         "state": TerminalState.LIVE,
         "parent": "build-box/t5",
         "linked_parent": "t7",
+        "linked_parent_name": None,
+        "linked_parent_candidates": [],
         "inbox_thread": "msg_01A",
         "labels": {
             "where": "acme-shop / 7",

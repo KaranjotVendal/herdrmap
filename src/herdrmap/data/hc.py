@@ -40,7 +40,9 @@ _PROCESS_STOP_TIMEOUT_SECONDS = 2.0
 _LINK_MARKER_LABEL = "herdrmap.linked"
 _LINK_MARKER_VALUE = "1"
 _PARENT_LABEL = "herdrmap.parent"
+_PARENT_NAME_LABEL = "herdrmap.parent-name"
 _THREAD_LABEL = "herdrmap.inbox-thread"
+_OUTLIVE_PARENT_OPTION = "--outlive-parent"
 # hc's "space / tab" label; the space is the part before the separator. The snapshot carries
 # it as the `where` label, `hc ls` as a field of the same name.
 _WHERE_SEPARATOR = " / "
@@ -61,8 +63,10 @@ _TITLE_DECORATION_CATEGORIES = frozenset({"So", "Sk", "Zs"})
 
 
 class HostLinks(BaseModel, frozen=True):
-    # The links herdrmap recorded on one terminal: its orchestrator and its Inbox thread.
+    # The links herdrmap recorded on one terminal: its orchestrator's address, its name when
+    # it was recorded by name (`machine/name` for another machine), and its Inbox thread.
     parent: str | None = None
+    parent_name: str | None = None
     thread: str | None = None
 
 
@@ -71,28 +75,63 @@ def links_from_labels(labels: object) -> HostLinks:
         return HostLinks()
     return HostLinks(
         parent=_optional_string(labels.get(_PARENT_LABEL)),
+        parent_name=_optional_string(labels.get(_PARENT_NAME_LABEL)),
         thread=_optional_string(labels.get(_THREAD_LABEL)),
     )
 
 
-def link_labels(parent: str | None, thread: str | None) -> list[str]:
-    # The `k=v` labels that record a link; the marker always, the others when given.
+def parent_name_label_value(parent: str, parent_name: str | None) -> str:
+    # What herdrmap.parent-name holds: the orchestrator's name, with its machine in front for
+    # one on another machine (`build-box/box-lead`), as an address has it; a bare name is
+    # local. Empty without a name, which removes the label.
+    if parent_name is None:
+        return ""
+    machine = machine_of(parent)
+    return parent_name if machine is None else f"{machine}{_MACHINE_SEPARATOR}{parent_name}"
+
+
+def link_labels(
+    parent: str | None,
+    thread: str | None,
+    *,
+    parent_name: str | None = None,
+    removes_old_name: bool = True,
+) -> list[str]:
+    # The `k=v` labels that record a link; the marker always, the others when given. A parent
+    # sets its address, and its name when given; without one, `removes_old_name` sets an
+    # empty name, which removes one an earlier link recorded (a new terminal has none).
     labels = [f"{_LINK_MARKER_LABEL}={_LINK_MARKER_VALUE}"]
     if parent is not None:
         labels.append(f"{_PARENT_LABEL}={parent}")
+        if parent_name is not None or removes_old_name:
+            labels.append(f"{_PARENT_NAME_LABEL}={parent_name_label_value(parent, parent_name)}")
     if thread is not None:
         labels.append(f"{_THREAD_LABEL}={thread}")
     return labels
 
 
 def start_arguments(
-    *, name: str, parent: str, cwd: Path, argv: list[str], thread: str | None
+    *,
+    name: str,
+    parent: str,
+    cwd: Path,
+    argv: list[str],
+    thread: str | None,
+    parent_name: str | None = None,
+    outlive_parent: bool = True,
 ) -> list[str]:
-    # `hc run` in the background with hc's own parent set (so it ends with its parent, hc's
-    # default) and the link labels; on the parent's machine when that is another one.
-    labels = [argument for label in link_labels(parent, thread) for argument in ("--label", label)]
+    # `hc run` in the background with hc's own parent set and the link labels; on the
+    # parent's machine when that is another one. With `outlive_parent` it passes
+    # --outlive-parent, so the terminal keeps running when its parent's program ends; without
+    # it, it ends with its parent (hc's default).
+    labels = [
+        argument
+        for label in link_labels(parent, thread, parent_name=parent_name, removes_old_name=False)
+        for argument in ("--label", label)
+    ]
     machine = machine_of(parent)
     on_machine = ["--on", machine] if machine is not None else []
+    outlive = [_OUTLIVE_PARENT_OPTION] if outlive_parent else []
     return [
         "run",
         "--bg",
@@ -103,6 +142,7 @@ def start_arguments(
         str(cwd),
         "--parent",
         parent,
+        *outlive,
         *on_machine,
         *labels,
         "--",
@@ -262,6 +302,7 @@ def _snapshot_entry_from(raw_entry: object) -> _Entry | None:
         if raw_entry.get("state") == _LIVE_STATE
         else TerminalState.FINISHED,
         linked_parent=links.parent,
+        linked_parent_name=links.parent_name,
         inbox_thread=links.thread,
         labels=labels,
         foreground_argv=foreground_argv,
@@ -302,12 +343,47 @@ def addresses_from_listing(listing: str) -> list[str]:
     ]
 
 
+def _live_names(terminals: list[Terminal]) -> dict[tuple[str | None, str], list[str]]:
+    # The addresses of the live terminals with a name, by machine (None: this one) and name.
+    live_names: dict[tuple[str | None, str], list[str]] = {}
+    for terminal in terminals:
+        if terminal.state is TerminalState.LIVE and terminal.name is not None:
+            live_names.setdefault((terminal.machine, terminal.name), []).append(terminal.address)
+    return live_names
+
+
+def _name_candidates(
+    terminal: Terminal, live_names: dict[tuple[str | None, str], list[str]]
+) -> list[str]:
+    # The live terminals a herdrmap.parent-name label names, other than the one carrying it:
+    # the name, with the orchestrator's machine in front for another machine (a bare name is
+    # local), matched on that machine only. The backend picks among them.
+    if terminal.linked_parent_name is None:
+        return []
+    machine, _separator, name = terminal.linked_parent_name.rpartition(_MACHINE_SEPARATOR)
+    return [
+        address
+        for address in live_names.get((machine or None, name), [])
+        if address != terminal.address
+    ]
+
+
 def _resolved_terminals(entries: list[_Entry]) -> list[Terminal]:
-    # The entries' terminals in hc's address order, each parent resolved to a full address.
+    # The entries' terminals in hc's address order, each parent resolved to a full address and
+    # each link recorded by name given the live terminals that carry the name.
     addresses = {entry.terminal.address for entry in entries}
+    live_names = _live_names(
+        sorted(
+            (entry.terminal for entry in entries),
+            key=lambda terminal: address_order(terminal.address),
+        )
+    )
     terminals = [
         entry.terminal.model_copy(
-            update={"parent": _resolved_parent(entry.terminal, entry.raw_parent, addresses)}
+            update={
+                "parent": _resolved_parent(entry.terminal, entry.raw_parent, addresses),
+                "linked_parent_candidates": _name_candidates(entry.terminal, live_names),
+            }
         )
         for entry in entries
     ]
@@ -318,8 +394,8 @@ def terminals_from_listing(
     listing: str, links: dict[str, HostLinks] | None = None
 ) -> list[Terminal]:
     # The terminals in `hc ls --all --json` output ({"terminals": [...], ...}), in hc's address
-    # order: hc's own parent resolved to a full address, and herdrmap's link (its parent used
-    # exactly as stored: a bare address is local) beside it.
+    # order: hc's own parent resolved to a full address, and herdrmap's link beside it (its
+    # address exactly as stored, a bare one local, and the live terminals its name matches).
     links = links or {}
     entries: list[_Entry] = []
     for entry in map(_entry_from, _listing_entries(listing)):
@@ -327,7 +403,11 @@ def terminals_from_listing(
             continue
         link = links.get(entry.terminal.address, HostLinks())
         linked = entry.terminal.model_copy(
-            update={"linked_parent": link.parent, "inbox_thread": link.thread}
+            update={
+                "linked_parent": link.parent,
+                "linked_parent_name": link.parent_name,
+                "inbox_thread": link.thread,
+            }
         )
         entries.append(entry.model_copy(update={"terminal": linked}))
     return _resolved_terminals(entries)
@@ -593,17 +673,49 @@ class HcTerminalHost:
         logger.info(f"hc write: {self._binary} {' '.join(arguments)}")
         return completed.stdout
 
-    def set_links(self, address: str, parent: str | None, thread: str | None) -> None:
-        self._write(["label", address, *link_labels(parent, thread)])
+    def set_links(
+        self,
+        address: str,
+        parent: str | None,
+        thread: str | None,
+        *,
+        parent_name: str | None = None,
+    ) -> None:
+        self._write(["label", address, *link_labels(parent, thread, parent_name=parent_name)])
 
     def clear_links(self, address: str) -> None:
         self._write(
-            ["label", address, f"{_LINK_MARKER_LABEL}=", f"{_PARENT_LABEL}=", f"{_THREAD_LABEL}="]
+            [
+                "label",
+                address,
+                f"{_LINK_MARKER_LABEL}=",
+                f"{_PARENT_LABEL}=",
+                f"{_PARENT_NAME_LABEL}=",
+                f"{_THREAD_LABEL}=",
+            ]
         )
 
-    def start(self, name: str, parent: str, cwd: Path, argv: list[str], thread: str | None) -> str:
+    def start(
+        self,
+        name: str,
+        parent: str,
+        cwd: Path,
+        argv: list[str],
+        thread: str | None,
+        *,
+        parent_name: str | None = None,
+        outlive_parent: bool = True,
+    ) -> str:
         output = self._write(
-            start_arguments(name=name, parent=parent, cwd=cwd, argv=argv, thread=thread)
+            start_arguments(
+                name=name,
+                parent=parent,
+                cwd=cwd,
+                argv=argv,
+                thread=thread,
+                parent_name=parent_name,
+                outlive_parent=outlive_parent,
+            )
         )
         try:
             document = json.loads(output)

@@ -189,25 +189,38 @@ hc labels on the terminal (`herdrmap.parent`, `herdrmap.inbox-thread`, and the m
 - `herdrmap link <session> --to <orchestrator> [--thread msg_...] [--json]` records the
   orchestrator (and the Inbox thread) for a session. Both are a session address or an exact
   name; a name shared with finished or non-agent terminals means the one live agent session
-  that has it. The orchestrator is stored as its full address (`machine/t7` for another
-  machine; a bare address is local). **A link wins over hc's own parent** while the linked
-  orchestrator is a live agent session; when it has finished or gone, the session falls back
-  to hc's parent. `--thread` replaces the stored thread; re-linking without it keeps the
+  that has it. `herdrmap.parent` always holds the orchestrator's full address (`machine/t7`
+  for another machine; a bare address is local). `herdrmap.parent-name` also holds its name
+  (`build-box/box-lead` for another machine; a bare name is local) when exactly one live
+  terminal on its machine has that name and the name, as a selector, picks it out (so not when
+  a live agent on another machine shares it, or when it is another terminal's address);
+  otherwise re-linking removes it. The name follows the orchestrator when it restarts under a
+  new address: the link goes to the live agent session with that name on that machine, never
+  the linked session itself; when several live terminals have the name, the one live agent
+  session among them wins (an old terminal left as a shell does not count), and when several
+  live agent sessions have it the name is ignored (warned once per run). Without a match by
+  name the address is used, and an address is never read as a name. **A link wins over hc's
+  own parent** while the linked orchestrator is a live agent session; when it is stale
+  (finished, gone, not an agent), the session falls back to hc's parent. `map`, `show` and the page always show the resolved
+  address as the parent. `--thread` replaces the stored thread; re-linking without it keeps the
   stored one (the output shows the thread actually stored). It refuses (exit 13) when the
   orchestrator is the session itself or one of its descendants (a cycle), or when either side
   is not a live agent session.
-- `herdrmap unlink <session> [--json]` removes both links (orchestrator and thread); the
-  session falls back to hc's parent. It matches any session by address or name, and refuses
+- `herdrmap unlink <session> [--json]` removes both links (orchestrator address and name,
+  and thread); the session falls back to hc's parent. It matches any session by address or name, and refuses
   (exit 13) when hc's parent sits under the session through the current links, since falling
   back would make a cycle.
-- `herdrmap start <name> --under <orchestrator> [--cwd DIR] [--thread msg_...] [--json] --
-  <command...>` starts the command in a new terminal under the orchestrator (`hc run --bg
-  --parent`, with the link labels set), in the orchestrator's folder unless `--cwd` says
-  otherwise. For a local orchestrator `--cwd` may be relative or start with `~`; for one on
+- `herdrmap start <name> --under <orchestrator> [--cwd DIR] [--thread msg_...]
+  [--end-with-orchestrator] [--json] -- <command...>` starts the command in a new terminal
+  under the orchestrator (`hc run --bg --parent --outlive-parent`, with the link labels set,
+  the orchestrator's name recorded as for `link`, except when the stream has the same name), in the orchestrator's folder
+  unless `--cwd` says otherwise. For a local orchestrator `--cwd` may be relative or start with `~`; for one on
   another machine it is passed on unchanged and must be absolute (a usage error otherwise).
-  Like any hc child it ends when its orchestrator ends. The name is 1-32 characters of
-  `a-z 0-9 - _`. It prints the new address; `--json` prints
-  `{"version": 2, "address": ..., "name": ..., "parent": ..., "cwd": ...}`.
+  The stream keeps running when its orchestrator's program ends; `--end-with-orchestrator`
+  drops `--outlive-parent`, so it ends with its orchestrator, as an hc child does by default.
+  The name is 1-32 characters of `a-z 0-9 - _`. It prints the new address; `--json` prints
+  `{"version": 2, "address": ..., "name": ..., "parent": ..., "cwd": ...,
+  "outlives_orchestrator": true}`.
 
 A linked Inbox thread comes before a workset's "Inbox thread:" line, on the page as well; its
 project folder is the orchestrator's, else the session's own (the local one), as for worksets.

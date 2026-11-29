@@ -62,6 +62,10 @@ All notable changes to this project are recorded here. The format follows
 
 ### Changed
 
+- Building the map is faster, with the same output (JSON stays version 3): each session
+  folder's git branch read and folder check run concurrently (`GIT_READ_WORKERS`, 8), one
+  read per distinct folder, while the Inbox attention lookup runs at the same time instead of
+  after; `map`, `show` and the page all gain.
 - The JSON shape is documented as a public contract: changes are additive within a version,
   and a version bump is announced here.
 - `worktree rm` writes git's messages and its own failure messages terminal-safe too.

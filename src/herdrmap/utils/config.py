@@ -25,6 +25,8 @@ HOST_SNAPSHOT_TIMEOUT_SECONDS = 5.0
 GIT_BINARY = "git"
 GIT_BRANCH_READ_TIMEOUT_SECONDS = 3.0
 GIT_FOLDER_CHECK_TIMEOUT_SECONDS = 3.0
+# How many session folders have their git facts (branch, folder check) read at once.
+GIT_READ_WORKERS = 8
 
 # A stream's workset file, relative to its project root's folder (or its own folder); the
 # stream is its terminal name without STREAM_NAME_PREFIX.
@@ -41,6 +43,8 @@ HOST_DESCRIBE_WORKERS = 8
 ATTENTION_ENV = "HERDRMAP_ATTENTION"
 # How long one attention read (per project folder) may take.
 ATTENTION_READ_TIMEOUT_SECONDS = 10.0
+# How many attention reads (folder listings, then by-id reads) run at once.
+ATTENTION_READ_WORKERS = 8
 # After an attention read timed out or its program could not run, how long the source answers
 # "unknown" at once instead of calling the program again (the page asks every few seconds).
 ATTENTION_BACKOFF_SECONDS = 60.0

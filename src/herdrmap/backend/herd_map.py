@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -27,41 +28,75 @@ from herdrmap.core.models import (
 )
 from herdrmap.core.seams import AttentionSource, BranchReader, Plugin, TerminalHost
 from herdrmap.data.workset import read_workset
-from herdrmap.utils.config import STREAM_NAME_PREFIX, WORKSET_RELATIVE_PATH
+from herdrmap.utils.config import GIT_READ_WORKERS, STREAM_NAME_PREFIX, WORKSET_RELATIVE_PATH
 from herdrmap.utils.logging import initialise_logger
 
 logger = initialise_logger(__name__)
 
 
-class _CachedFolders:
-    # One branch read and (with check_folders) at most one folder check per distinct local
-    # folder of a live agent session; other terminals (shells, dev servers, finished ones,
-    # views) and folders on another machine get neither. A folder with a branch is a work
+@dataclass(frozen=True)
+class _FolderFacts:
+    # What git says of one local folder: its branch and (when asked) its folder problem.
+    branch: str | None
+    problem: FolderProblem | None
+
+
+def _is_read(terminal: Terminal) -> bool:
+    # Only the folder of a live local agent session is read; other terminals (shells, dev
+    # servers, finished ones, views) and folders on another machine get no git facts.
+    return terminal.machine is None and is_live_agent_session(terminal)
+
+
+def _folders_to_read(terminals: list[Terminal]) -> list[Path]:
+    # Each folder to read once, in the order the host first lists it.
+    return list(dict.fromkeys(terminal.cwd for terminal in terminals if _is_read(terminal)))
+
+
+def _read_folder(branch_reader: BranchReader, folder: Path, *, check_folders: bool) -> _FolderFacts:
+    # The branch, then (with check_folders) the folder check. A folder with a branch is a work
     # tree, so it is not checked.
-    def __init__(self, branch_reader: BranchReader, *, check_folders: bool) -> None:
-        self._branch_reader = branch_reader
-        self._check_folders = check_folders
-        self._branches: dict[Path, str | None] = {}
-        self._problems: dict[Path, FolderProblem | None] = {}
+    branch = branch_reader.current_branch(folder)
+    problem = branch_reader.folder_problem(folder) if check_folders and branch is None else None
+    return _FolderFacts(branch=branch, problem=problem)
 
-    def _is_read(self, terminal: Terminal) -> bool:
-        return terminal.machine is None and is_live_agent_session(terminal)
 
-    def branch_of(self, terminal: Terminal) -> str | None:
-        if not self._is_read(terminal):
-            return None
-        if terminal.cwd not in self._branches:
-            self._branches[terminal.cwd] = self._branch_reader.current_branch(terminal.cwd)
-        return self._branches[terminal.cwd]
-
-    def problem_of(self, terminal: Terminal) -> FolderProblem | None:
-        if not self._check_folders or not self._is_read(terminal):
-            return None
-        if self.branch_of(terminal) is not None:
-            return None
-        if terminal.cwd not in self._problems:
-            self._problems[terminal.cwd] = self._branch_reader.folder_problem(terminal.cwd)
-        return self._problems[terminal.cwd]
+def _read_folders_and_attention(
+    branch_reader: BranchReader,
+    folders: list[Path],
+    *,
+    check_folders: bool,
+    attention_source: AttentionSource | None,
+    links: list[ThreadLink],
+) -> tuple[dict[Path, _FolderFacts], dict[str, Attention]]:
+    # Every folder's git facts on up to GIT_READ_WORKERS threads and, at the same time, the one
+    # attention read on a thread of its own (its links come from labels and worksets, never
+    # from git). Results are collected in the folders' order, so a reader that raises raises
+    # here for the first such folder, as it would when read in turn. On that error the map
+    # fails at once: reads not yet started are cancelled, and neither the reads already in
+    # flight nor the attention read are waited for (they finish on their threads, unused).
+    git_readers = ThreadPoolExecutor(max_workers=max(1, min(GIT_READ_WORKERS, len(folders))))
+    attention_reader = ThreadPoolExecutor(max_workers=1)
+    try:
+        attention_future = (
+            attention_reader.submit(_read_attention, attention_source, links)
+            if attention_source is not None and links
+            else None
+        )
+        folder_futures = {
+            folder: git_readers.submit(
+                _read_folder, branch_reader, folder, check_folders=check_folders
+            )
+            for folder in folders
+        }
+        facts = {folder: future.result() for folder, future in folder_futures.items()}
+        attention = attention_future.result() if attention_future is not None else {}
+    except BaseException:
+        git_readers.shutdown(wait=False, cancel_futures=True)
+        attention_reader.shutdown(wait=False, cancel_futures=True)
+        raise
+    git_readers.shutdown()
+    attention_reader.shutdown()
+    return facts, attention
 
 
 def needs_you_reason(status: AgentStatus, attention: Attention | None) -> NeedsYouReason | None:
@@ -168,7 +203,7 @@ def _session(
     place: ProjectPlace,
     *,
     depth: int,
-    folders: _CachedFolders,
+    facts: _FolderFacts | None,
     found: FoundWorkset | None,
     thread: tuple[str | None, str | None],
     extras: dict[str, JsonValue],
@@ -186,13 +221,13 @@ def _session(
         role=place.role,
         parent=place.parent,
         depth=depth,
-        branch=folders.branch_of(terminal),
+        branch=facts.branch if facts is not None else None,
         goal=found.goal if found is not None else None,
         inbox_thread=thread[0],
         inbox_folder=thread[1],
         needs_you=needs_you_reason(terminal.status, None) if is_live_agent else None,
         view_of=terminal.view_of,
-        folder_problem=folders.problem_of(terminal),
+        folder_problem=facts.problem if facts is not None else None,
         extras=extras,
     )
 
@@ -208,6 +243,119 @@ def _tree_order(root: str, children: dict[str, list[str]]) -> list[str]:
     return ordered
 
 
+@dataclass(frozen=True)
+class _Arrangement:
+    # Where each included session goes: each project (label, root, sessions in tree order) in
+    # the host's order of its orchestrator, then standalone and other sessions, by address.
+    projects: list[tuple[str, str, list[str]]]
+    standalone: list[str]
+    other: list[str]
+
+    def live_agent_addresses(self) -> list[str]:
+        # Projects and the standalone list hold exactly the live agent sessions.
+        return [
+            *(address for _, _, addresses in self.projects for address in addresses),
+            *self.standalone,
+        ]
+
+
+def _arrange(
+    terminals: list[Terminal], places: dict[str, ProjectPlace], *, include_other: bool
+) -> _Arrangement:
+    children: dict[str, list[str]] = {}
+    for terminal in terminals:
+        parent = places[terminal.address].parent
+        if parent is not None:
+            children.setdefault(parent, []).append(terminal.address)
+    return _Arrangement(
+        projects=[
+            (
+                places[terminal.address].project,
+                terminal.address,
+                _tree_order(terminal.address, children),
+            )
+            for terminal in terminals
+            if places[terminal.address].role is SessionRole.ORCHESTRATOR
+        ],
+        standalone=[
+            terminal.address
+            for terminal in terminals
+            if places[terminal.address].role is SessionRole.STANDALONE
+            and is_live_agent_session(terminal)
+        ],
+        other=[
+            terminal.address
+            for terminal in terminals
+            if include_other and not is_live_agent_session(terminal)
+        ],
+    )
+
+
+def _build_map(
+    terminals: list[Terminal],
+    branch_reader: BranchReader,
+    *,
+    include_other: bool,
+    contributions: dict[str, PluginContribution],
+    check_folders: bool,
+    attention_source: AttentionSource | None,
+) -> HerdMap:
+    # Goals and thread links come from labels and worksets first; then every folder's git facts
+    # and (given a source) the attention of those links are read at the same time, and each
+    # session is built once from them.
+    places = map_projects(terminals)
+    by_address = {terminal.address: terminal for terminal in terminals}
+    included = [
+        terminal for terminal in terminals if include_other or is_live_agent_session(terminal)
+    ]
+    worksets_by_address: dict[str, FoundWorkset | None] = {}
+    thread_links_by_address: dict[str, tuple[str | None, str | None]] = {}
+    for terminal in included:
+        place = places[terminal.address]
+        root = by_address[place.project_root]
+        found = stream_workset(terminal, root) if place.role is SessionRole.STREAM else None
+        worksets_by_address[terminal.address] = found
+        thread_links_by_address[terminal.address] = thread_link(terminal, root, found)
+    arrangement = _arrange(terminals, places, include_other=include_other)
+    links = [
+        ThreadLink(thread_id=thread_id, folder=Path(folder))
+        for address in arrangement.live_agent_addresses()
+        for thread_id, folder in [thread_links_by_address[address]]
+        if thread_id is not None and folder is not None
+    ]
+    facts, attention = _read_folders_and_attention(
+        branch_reader,
+        _folders_to_read(terminals),
+        check_folders=check_folders,
+        attention_source=attention_source,
+        links=links,
+    )
+    sessions = {
+        terminal.address: _session(
+            terminal,
+            places[terminal.address],
+            depth=_depth_of(terminal.address, places),
+            facts=facts[terminal.cwd] if _is_read(terminal) else None,
+            found=worksets_by_address[terminal.address],
+            thread=thread_links_by_address[terminal.address],
+            extras=_extras_of(terminal.address, contributions),
+        )
+        for terminal in included
+    }
+    projects = [
+        Project(label=label, root=root, sessions=[sessions[address] for address in addresses])
+        for label, root, addresses in arrangement.projects
+    ]
+    standalone = [sessions[address] for address in arrangement.standalone]
+    other = [sessions[address] for address in arrangement.other]
+    logger.debug(
+        f"map built projects={len(projects)} standalone={len(standalone)} other={len(other)} "
+        f"folders_read={len(facts)}"
+    )
+    herd_map = HerdMap(projects=projects, standalone=standalone, other=other)
+    return _apply_attention(herd_map, attention) if attention else herd_map
+
+
 def build_map(
     terminals: list[Terminal],
     branch_reader: BranchReader,
@@ -219,58 +367,15 @@ def build_map(
     # Projects (an orchestrator and its streams) in the host's order of their orchestrators,
     # then standalone agent sessions, then (with include_other) every other terminal. With
     # check_folders (map and show, where the result is shown), each session's folder problem.
-    places = map_projects(terminals)
-    by_address = {terminal.address: terminal for terminal in terminals}
-    folders = _CachedFolders(branch_reader, check_folders=check_folders)
-    sessions: dict[str, Session] = {}
-    for terminal in terminals:
-        place = places[terminal.address]
-        is_live_agent = is_live_agent_session(terminal)
-        if not is_live_agent and not include_other:
-            continue
-        found = None
-        if place.role is SessionRole.STREAM:
-            found = stream_workset(terminal, by_address[place.project_root])
-        sessions[terminal.address] = _session(
-            terminal,
-            place,
-            depth=_depth_of(terminal.address, places),
-            folders=folders,
-            found=found,
-            thread=thread_link(terminal, by_address[place.project_root], found),
-            extras=_extras_of(terminal.address, contributions or {}),
-        )
-
-    children: dict[str, list[str]] = {}
-    for terminal in terminals:
-        parent = places[terminal.address].parent
-        if parent is not None:
-            children.setdefault(parent, []).append(terminal.address)
-
-    projects = [
-        Project(
-            label=places[terminal.address].project,
-            root=terminal.address,
-            sessions=[sessions[address] for address in _tree_order(terminal.address, children)],
-        )
-        for terminal in terminals
-        if places[terminal.address].role is SessionRole.ORCHESTRATOR
-    ]
-    standalone = [
-        sessions[terminal.address]
-        for terminal in terminals
-        if places[terminal.address].role is SessionRole.STANDALONE
-        and is_live_agent_session(terminal)
-    ]
-    other = [
-        sessions[terminal.address]
-        for terminal in terminals
-        if include_other and not is_live_agent_session(terminal)
-    ]
-    logger.debug(
-        f"map built projects={len(projects)} standalone={len(standalone)} other={len(other)}"
+    # Each distinct local folder of a live agent session is read once, folders concurrently.
+    return _build_map(
+        terminals,
+        branch_reader,
+        include_other=include_other,
+        contributions=contributions or {},
+        check_folders=check_folders,
+        attention_source=None,
     )
-    return HerdMap(projects=projects, standalone=standalone, other=other)
 
 
 def _all_sessions(herd_map: HerdMap) -> list[Session]:
@@ -359,12 +464,8 @@ def _with_attention(session: Session, attention: dict[str, Attention]) -> Sessio
     )
 
 
-def with_attention(herd_map: HerdMap, attention_source: AttentionSource) -> HerdMap:
-    # The map with each linked live agent session's thread attention and needs-you reason,
-    # read once for the whole map.
-    attention = _read_attention(attention_source, thread_links(herd_map))
-    if not attention:
-        return herd_map
+def _apply_attention(herd_map: HerdMap, attention: dict[str, Attention]) -> HerdMap:
+    # The map with each linked live agent session's thread attention and needs-you reason.
     return herd_map.model_copy(
         update={
             "projects": [
@@ -402,18 +503,18 @@ def read_map_with_contributions(
 ) -> MapReading:
     # The map, with plugin extras on its sessions and (given a source) thread attention, what
     # each plugin contributed, and the terminals it was built from. Plugins see every terminal
-    # the host lists. Raises HostError when the host cannot be read.
+    # the host lists. The attention read runs alongside the git reads. Raises HostError when
+    # the host cannot be read.
     terminals = host.list_terminals()
     contributions = plugin_contributions(plugins, terminals)
-    herd_map = build_map(
+    herd_map = _build_map(
         terminals,
         branch_reader,
         include_other=include_other,
         contributions=contributions,
         check_folders=check_folders,
+        attention_source=attention_source,
     )
-    if attention_source is not None:
-        herd_map = with_attention(herd_map, attention_source)
     return MapReading(herd_map=herd_map, contributions=contributions, terminals=terminals)
 
 

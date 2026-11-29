@@ -68,4 +68,7 @@ to the repository (a remote-tracking ref and FETCH_HEAD).
   `git branch -d`) and the fetch in `worktree ls` (`fetch.py`). Tests fetch only from bare
   remotes under pytest's `tmp_path`.
 - Patch-ids are cached by commit, so a fetch that moves the remote-tracking ref leaves the
-  squash cache valid.
+  squash cache valid. The same holds for the commit fact cache
+  (`~/.herdrmap/cache/commit_facts.json`: merge bases, ancestry, ahead counts and squash
+  verdicts, by commit): a moved ref is a new key, never a stale entry. `worktree rm` does not
+  use it.

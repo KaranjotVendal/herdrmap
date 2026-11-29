@@ -154,7 +154,11 @@ class PatchIdCache:
 
 
 def squash_state(
-    common: Path, tip: str, bases: dict[str, str], cache: PatchIdCache
+    common: Path,
+    tip: str,
+    bases: dict[str, str],
+    cache: PatchIdCache,
+    history: git.History | None = None,
 ) -> tuple[bool | None, MergedBy | None, str | None]:
     # Whether the branch at `tip` (a commit on none of the bases, given as ref -> commit) was
     # merged into one of them by copying its changes, compared by patch-id (exact matches
@@ -164,10 +168,12 @@ def squash_state(
     # (True, REBASE, ref) when each of its own commits is a base commit (a rebase merge);
     # (False, None, None) when every base was read and none matched; else unknown,
     # (None, None, None): an error, a timeout, more commits than the limit, or a change of
-    # the branch's (whole or in one of its commits) that has no patch-id. Reads only.
+    # the branch's (whole or in one of its commits) that has no patch-id. Reads only; merge
+    # bases go through `history` (git itself unless a cache is given).
+    reader = history if history is not None else git.LIVE_HISTORY
     unknown = False
     for ref, base_tip in bases.items():
-        merge_base = git.merge_base(common, tip, base_tip)
+        merge_base = reader.merge_base(common, tip, base_tip)
         if merge_base == "":
             # Unrelated histories: nothing on this base can be the branch's change.
             continue

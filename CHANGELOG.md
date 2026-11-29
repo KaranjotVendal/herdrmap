@@ -62,6 +62,12 @@ All notable changes to this project are recorded here. The format follows
 
 ### Changed
 
+- The worktree add-on is faster, with the same output (`map` JSON stays version 3, `worktree`
+  JSON version 1): git is read once per repository instead of once per worktree where it can
+  be (worktree list, refs, ahead counts), folders are matched to repositories from `.git`
+  files, and merge bases, ancestry, ahead counts and squash verdicts are cached by commit in
+  `~/.herdrmap/cache/commit_facts.json`; uncommitted files and `worktree rm` are always read
+  live.
 - Building the map is faster, with the same output (JSON stays version 3): each session
   folder's git branch read and folder check run concurrently (`GIT_READ_WORKERS`, 8), one
   read per distinct folder, while the Inbox attention lookup runs at the same time instead of

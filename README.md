@@ -26,7 +26,7 @@ This puts `herdrmap` on your PATH. Installing straight from the git URL
 
 ## Commands
 
-### herdrmap map [--json] [--all] [--attention NAME]
+### herdrmap map [--json] [--all] [--no-extras] [--attention NAME]
 
 A tree per project (the orchestrator, its streams indented under it, a stream's own streams
 indented further), then a `standalone` section with the agent sessions that are in no
@@ -69,6 +69,11 @@ project folder, then one by thread id for each linked thread those listings lack
 parallel), for the live agent sessions with a linked thread. A failed or
 slow read leaves attention unknown with one warning; the map still prints.
 
+`--no-extras` skips plugin contributions for this run: no plugin is asked for its extras or
+badges, so every session's `extras` is `{}`. The JSON keeps the same keys and version; plugin
+commands (`herdrmap worktree ...`) are unaffected. It is for callers that need only sessions and
+projects and want the map fast (the worktree plugin's scan is most of a map's time).
+
 A live agent session on this machine whose folder is gone, or is no longer in a git work tree
 (a removed or pruned worktree), gets one
 warning line on stderr, for example
@@ -80,7 +85,7 @@ unknown and not warned about. Each folder is checked once, only when it has no b
 `git --no-optional-locks rev-parse --is-inside-work-tree` (3 seconds), and only by `map` and
 `show` (not by the page, `link`, `unlink` or `start`).
 
-### herdrmap show <selector> [--json] [--attention NAME]
+### herdrmap show <selector> [--json] [--no-extras] [--attention NAME]
 
 Shows one project or one session. The selector is tried, in order, as a session address
 (`t48`, `build-box/t3`), a project label (`acme-shop`), then an exact session name
@@ -105,7 +110,8 @@ t48  stream-checkout  claude-code  idle, needs you (1 question)  checkout-flow  
 when it could not be read, `attention: not checked (finished)` for a finished terminal, whose
 thread is never read), `needs you` (`blocked`, `error`, `open question` or
 `open action`) when it applies, and `view of` for a view tab. A missing or stale folder is
-marked after the folder and warned about on stderr, as for `map`.
+marked after the folder and warned about on stderr, as for `map`. `--no-extras` works as for
+`map`.
 
 ### herdrmap page [--port N] [--once] [--attention NAME]
 

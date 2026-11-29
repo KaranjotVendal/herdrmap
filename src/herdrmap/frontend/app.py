@@ -26,6 +26,7 @@ from herdrmap.utils.text import terminal_safe
 logger = initialise_logger(__name__)
 
 _JSON_HELP = "Print JSON (schema in README)."
+_NO_EXTRAS_HELP = "Skip plugin extras (faster; sessions keep an empty extras)."
 
 
 _BUILT_IN_COMMANDS = frozenset({"map", "show", "page", "link", "unlink", "start"})
@@ -78,6 +79,7 @@ def _add_map_command(
         include_other: bool = typer.Option(  # noqa: FBT001 - Typer, not a caller, passes CLI flags
             False, "--all", help="Also list terminals that are not agent sessions."
         ),
+        no_extras: bool = typer.Option(False, "--no-extras", help=_NO_EXTRAS_HELP),  # noqa: FBT001 - Typer, not a caller, passes CLI flags
         attention: str = typer.Option(
             default_attention_source,
             "--attention",
@@ -92,7 +94,7 @@ def _add_map_command(
                 _host(context),
                 branch_reader,
                 include_other=include_other,
-                plugins=plugins,
+                plugins=[] if no_extras else plugins,
                 attention_source=attention_source,
                 check_folders=True,
             )
@@ -114,6 +116,7 @@ def _add_show_command(
         context: typer.Context,
         selector: str = typer.Argument(..., help="A project label, session address or name."),
         as_json: bool = typer.Option(False, "--json", help=_JSON_HELP),  # noqa: FBT001 - Typer, not a caller, passes CLI flags
+        no_extras: bool = typer.Option(False, "--no-extras", help=_NO_EXTRAS_HELP),  # noqa: FBT001 - Typer, not a caller, passes CLI flags
         attention: str = typer.Option(
             default_attention_source,
             "--attention",
@@ -124,7 +127,13 @@ def _add_show_command(
         """Show one project or one session."""
         attention_source = _attention_source(attention_sources, attention)
         try:
-            result = show(_host(context), branch_reader, selector, plugins, attention_source)
+            result = show(
+                _host(context),
+                branch_reader,
+                selector,
+                [] if no_extras else plugins,
+                attention_source,
+            )
         except HostError as e:
             _fail(str(e), ExitCode.HOST_FAILED)
         except SelectorNotFoundError as e:

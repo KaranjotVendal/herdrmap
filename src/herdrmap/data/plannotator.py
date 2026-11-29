@@ -4,12 +4,14 @@ import json
 import subprocess
 import threading
 import time
+from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from functools import partial
 from pathlib import Path
+from typing import NamedTuple
 
 from herdrmap.core.models import Attention, ThreadLink
-from herdrmap.utils.config import ATTENTION_READ_TIMEOUT_SECONDS
+from herdrmap.utils.config import ATTENTION_BACKOFF_SECONDS, ATTENTION_READ_TIMEOUT_SECONDS
 from herdrmap.utils.logging import initialise_logger
 
 logger = initialise_logger(__name__)
@@ -99,50 +101,97 @@ def attention_from_thread(reading: str, thread_id: str) -> Attention | None:
     return Attention(open_questions=open_questions, actions=actions)
 
 
+class _Backoff(NamedTuple):
+    until: float
+    generation: int
+
+
+def _folder_key(folder: Path) -> str:
+    return f"folder:{folder}"
+
+
+def _thread_key(thread_id: str) -> str:
+    return f"thread:{thread_id}"
+
+
 class PlannotatorAttentionSource:
     # The Plannotator Inbox implementation of AttentionSource: one read-only `read_thread`
     # call per distinct project folder, then one by thread id for each linked thread those
     # listings did not have (a thread that belongs to another Inbox project), all on the same
-    # worker pool. When a folder read could not run at all (a missing program, a timeout, an
-    # OS error) no by-id reads are made for that run. The by-id reads share one deadline (one
-    # timeout from when they start), and none starts after one has timed out or could not run.
-    # A failed read is left out; the first failure (a missing program, a timeout, an error,
-    # unreadable output) is a warning and later ones are logged at debug, so a page that
-    # refreshes every few seconds warns once. A thread id the Inbox does not know is left out
-    # with a debug line only.
+    # worker pool. A thread is read by id only when every folder it was linked from was read
+    # (a folder read that could not run or timed out leaves its threads unknown). The by-id
+    # reads share one deadline (one timeout from when they start), and none starts after one has
+    # timed out or could not run. A failed read is left out; the first failure (a missing
+    # program, a timeout, an error, unreadable output) is a warning and later ones are logged at
+    # debug, so a page that refreshes every few seconds warns once. A thread id the Inbox does
+    # not know is left out with a debug line only.
+    #
+    # Backoff, per folder and per thread: a folder read or a by-id read that timed out or whose
+    # program could not run is not called again until `backoff` seconds have passed on `clock`;
+    # meanwhile that folder (or thread) is skipped at once (logged at debug) while the others
+    # are read as usual, so a page server with one hung Inbox project neither waits a full
+    # timeout on every refresh nor loses the attention of the projects that answer. A read that
+    # completes (whatever its exit code or output) clears its own backoff, but only one set
+    # before its run started: a newer one set by a run in parallel stays. The state is guarded
+    # by a lock, since the page serves requests on several threads. An exit error or unreadable
+    # output never starts a backoff.
     def __init__(
         self,
         binary: str = _PLANNOTATOR_BINARY,
         timeout: float = ATTENTION_READ_TIMEOUT_SECONDS,
+        *,
+        backoff: float = ATTENTION_BACKOFF_SECONDS,
+        clock: Callable[[], float] = time.monotonic,
     ) -> None:
         self._binary = binary
         self._timeout = timeout
+        self._backoff = backoff
+        self._clock = clock
+        # By backoff key: until when it is skipped, and the generation that set it.
+        self._backoffs: dict[str, _Backoff] = {}
+        self._generation = 0
+        self._backoff_lock = threading.Lock()
         self._failure_reported = False
         self._failure_lock = threading.Lock()
 
     def thread_attention(self, links: list[ThreadLink]) -> dict[str, Attention]:
-        folders = list(dict.fromkeys(link.folder for link in links))
         wanted = list(dict.fromkeys(link.thread_id for link in links))
         if not wanted:
             return {}
-        workers = min(_READ_WORKERS, max(len(folders), len(wanted)))
+        with self._backoff_lock:
+            run_generation = self._generation
+        folders = [
+            folder
+            for folder in dict.fromkeys(link.folder for link in links)
+            if not self._backing_off(_folder_key(folder), f"folder {folder}")
+        ]
+        workers = min(_READ_WORKERS, max(len(folders), len(wanted), 1))
         with ThreadPoolExecutor(max_workers=workers) as executor:
-            readings = list(executor.map(self._read_folder, folders))
+            read_folder = partial(self._read_folder, run_generation=run_generation)
+            readings = dict(zip(folders, executor.map(read_folder, folders), strict=True))
             found = {
                 thread_id: attention
-                for reading in readings
+                for reading in readings.values()
                 if reading is not None
                 for thread_id, attention in reading.items()
                 if thread_id in wanted
             }
-            if any(reading is None for reading in readings):
-                # The program is missing, hung or cannot run: by-id reads would fail the same way.
-                return found
-            missing = [thread_id for thread_id in wanted if thread_id not in found]
+            # Only threads whose folders were all read: a folder that was skipped, hung or could
+            # not run says nothing, and a by-id read would most likely fail the same way.
+            read_folders = {folder for folder, reading in readings.items() if reading is not None}
+            unreadable = {link.thread_id for link in links if link.folder not in read_folders}
+            missing = [
+                thread_id
+                for thread_id in wanted
+                if thread_id not in found
+                and thread_id not in unreadable
+                and not self._backing_off(_thread_key(thread_id), f"thread {thread_id}")
+            ]
             read_by_id = partial(
                 self._read_thread,
                 deadline=time.monotonic() + self._timeout,
                 stopped=threading.Event(),
+                run_generation=run_generation,
             )
             by_id = list(executor.map(read_by_id, missing))
         found.update(
@@ -154,14 +203,48 @@ class PlannotatorAttentionSource:
         )
         return found
 
-    def _read_folder(self, folder: Path) -> dict[str, Attention] | None:
-        # None when the program could not run or timed out (the source is broken for this run);
+    def _backing_off(self, key: str, what: str) -> bool:
+        # True (logged at debug) while a backoff on `key` has time left.
+        with self._backoff_lock:
+            backoff = self._backoffs.get(key)
+        if backoff is None:
+            return False
+        remaining = backoff.until - self._clock()
+        if remaining <= 0:
+            return False
+        logger.debug(
+            f"{self._binary} read_thread for {what} skipped: backing off for {remaining:.0f}s "
+            "more after a read that timed out or could not run; its attention is unknown"
+        )
+        return True
+
+    def _start_backoff(self, key: str, what: str) -> None:
+        with self._backoff_lock:
+            self._generation += 1
+            self._backoffs[key] = _Backoff(
+                until=self._clock() + self._backoff, generation=self._generation
+            )
+        logger.debug(f"{self._binary} reads for {what} paused for {self._backoff:g}s")
+
+    def _end_backoff(self, key: str, run_generation: int) -> None:
+        # A read of the run that started at `run_generation` completed: a backoff set before
+        # that run ends, a newer one (set by a run in parallel) stays.
+        with self._backoff_lock:
+            backoff = self._backoffs.get(key)
+            if backoff is not None and backoff.generation <= run_generation:
+                del self._backoffs[key]
+
+    def _read_folder(self, folder: Path, *, run_generation: int) -> dict[str, Attention] | None:
+        # None when the program could not run or timed out (that folder backs off);
         # {} when it ran but failed or printed unreadable output (by-id reads may still work).
+        key = _folder_key(folder)
         completed = self._call(
             {"asked_by": "anyone", "project_path": str(folder)}, timeout=self._timeout
         )
         if completed is None:
+            self._start_backoff(key, f"folder {folder}")
             return None
+        self._end_backoff(key, run_generation)
         if completed.returncode != 0:
             self._report_failure(
                 f"{self._binary} read_thread exited with code {completed.returncode}"
@@ -174,21 +257,30 @@ class PlannotatorAttentionSource:
         return attention
 
     def _read_thread(
-        self, thread_id: str, *, deadline: float, stopped: threading.Event
+        self,
+        thread_id: str,
+        *,
+        deadline: float,
+        stopped: threading.Event,
+        run_generation: int,
     ) -> Attention | None:
         # One by-id read within the phase's shared `deadline`; skipped once `stopped` is set,
-        # which a read that times out or cannot run sets for the reads after it.
+        # which a read that times out or cannot run sets for the reads after it (and backs off
+        # its own thread).
         remaining = deadline - time.monotonic()
         if stopped.is_set() or remaining <= 0:
             logger.debug(f"{self._binary} read_thread {thread_id} skipped: by-id reads stopped")
             return None
+        key = _thread_key(thread_id)
         completed = self._call(
             {"thread_id": thread_id, "asked_by": "anyone", "limit": _READ_BY_ID_LIMIT},
             timeout=remaining,
         )
         if completed is None:
             stopped.set()
+            self._start_backoff(key, f"thread {thread_id}")
             return None
+        self._end_backoff(key, run_generation)
         if completed.returncode != 0:
             if completed.stderr.lstrip().startswith(_THREAD_NOT_FOUND_CODE):
                 logger.debug(f"{self._binary} read_thread: no thread {thread_id}")

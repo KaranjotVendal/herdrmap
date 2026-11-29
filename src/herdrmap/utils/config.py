@@ -41,12 +41,20 @@ HOST_DESCRIBE_WORKERS = 8
 ATTENTION_ENV = "HERDRMAP_ATTENTION"
 # How long one attention read (per project folder) may take.
 ATTENTION_READ_TIMEOUT_SECONDS = 10.0
+# After an attention read timed out or its program could not run, how long the source answers
+# "unknown" at once instead of calling the program again (the page asks every few seconds).
+ATTENTION_BACKOFF_SECONDS = 60.0
 
 # `herdrmap page` serves on this address only, so nothing off this machine can reach it.
 PAGE_BIND_ADDRESS = "127.0.0.1"
 PAGE_DEFAULT_PORT = 8765
 # How often the page re-fetches /graph.json.
 PAGE_REFRESH_SECONDS = 5
+
+# The widest a text table column (a session's name, an agent, a branch, a worktree's repo or
+# owner) may be, in terminal cells; a longer value is cut with an ellipsis. The last column of a
+# table is never padded, so it is not cut.
+TEXT_COLUMN_MAX_CELLS = 40
 
 # The user's config file (JSON); HERDRMAP_CONFIG points elsewhere.
 CONFIG_ENV = "HERDRMAP_CONFIG"

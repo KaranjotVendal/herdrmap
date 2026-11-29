@@ -226,7 +226,7 @@ def test_a_thread_child_hangs_from_a_solid_edge_and_a_head_child_points_up_dashe
     ]
 
 
-def test_read_graph_groups_standalone_sessions_apart_and_describes_project_sessions_only(
+def test_read_graph_groups_standalone_sessions_apart_and_asks_about_project_sessions_only(
     tmp_path: Path,
 ) -> None:
     shop = tmp_path / "acme-shop"
@@ -237,7 +237,12 @@ def test_read_graph_groups_standalone_sessions_apart_and_describes_project_sessi
         terminals=[
             make_terminal("t7", name="acme-lead", place=Place(space="acme-shop"), cwd=shop),
             make_terminal("t48", name="stream-checkout", cwd=shop, parent="t7"),
-            make_terminal("t30", name="docs-site", cwd=tmp_path / "docs-site"),
+            make_terminal(
+                "t30",
+                name="docs-site",
+                cwd=tmp_path / "docs-site",
+                details=TerminalDetails(title="Docs", model="sonnet"),
+            ),
             make_terminal("t31", agent="zsh", status=AgentStatus.NONE, cwd=shop),
         ],
         details={"t7": TerminalDetails(title="Lead the shop", model="opus")},
@@ -253,9 +258,10 @@ def test_read_graph_groups_standalone_sessions_apart_and_describes_project_sessi
         ("t7", "Lead the shop", "opus", CardStatusKind.WAITING),
         ("t48", "Ship the checkout flow.", None, CardStatusKind.NEEDS_YOU),
     ]
-    assert [(card.address, card.project, card.kind) for card in graph.standalone] == [
-        ("t30", None, CardKind.THREAD)
-    ]
+    # A standalone card takes its title and model from the listing, like a project card.
+    assert [
+        (card.address, card.project, card.kind, card.title, card.model) for card in graph.standalone
+    ] == [("t30", None, CardKind.THREAD, "Docs", "sonnet")]
 
 
 @pytest.mark.parametrize(

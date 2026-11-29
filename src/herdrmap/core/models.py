@@ -11,7 +11,9 @@ from pydantic import BaseModel, Field, JsonValue
 # meaning; adding a key keeps the version. 2: needs_you also covers an agent that is blocked or
 # hit an error, `agent` can name the agent running in a shell's foreground, and `role` has the
 # value "view". 3: `attention.open_questions` leaves out action items (they are only in
-# `actions`), and `link`'s `parent` is null when only --thread was given.
+# `actions`), and `link`'s `parent` is null when only --thread was given. The JSON is a public
+# contract: within a version, changes are additive only (the badge's `short` and `detail` were
+# added within 3).
 JSON_SCHEMA_VERSION = 3
 
 
@@ -250,8 +252,14 @@ class BadgeTone(StrEnum):
 
 
 class Badge(BaseModel, frozen=True):
+    # A short card label. A plugin may also split it into `short` (the part the page may
+    # shorten, with an ellipsis) and `detail` (the part that must stay readable): the page then
+    # draws "<short> · <detail>" and only ever shortens `short`; without both it draws `label`.
+    # Both are additive (version 3 readers ignore them); `label` always holds the whole text.
     label: str
     tone: BadgeTone = BadgeTone.NEUTRAL
+    short: str | None = None
+    detail: str | None = None
 
 
 class PluginContribution(BaseModel, frozen=True):

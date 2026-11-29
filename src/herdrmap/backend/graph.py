@@ -162,9 +162,11 @@ def read_graph(
     attention_source: AttentionSource,
     plugins: list[Plugin] | None = None,
 ) -> SessionGraph:
-    # The graph of every live agent session the host lists. Titles and models are for project
-    # sessions only: from the listing when the host gave them, else asked of the host. Raises
-    # HostError when the host cannot list its terminals.
+    # The graph of every live agent session the host lists. Titles and models come from the
+    # listing when the host gave them, for project and standalone cards alike; only project
+    # sessions the listing did not describe are asked of the host (standalone cards are hidden
+    # by default, and there can be many). Raises HostError when the host cannot list its
+    # terminals.
     reading = read_map_with_contributions(
         host,
         branch_reader,
@@ -173,13 +175,14 @@ def read_graph(
         attention_source=attention_source,
     )
     herd_map = reading.herd_map
-    project_addresses = {
-        session.address for project in herd_map.projects for session in project.sessions
+    card_addresses = {
+        *(session.address for project in herd_map.projects for session in project.sessions),
+        *(session.address for session in herd_map.standalone),
     }
     details = {
         terminal.address: terminal.details
         for terminal in reading.terminals
-        if terminal.address in project_addresses and terminal.details is not None
+        if terminal.address in card_addresses and terminal.details is not None
     }
     undescribed = [
         session.address

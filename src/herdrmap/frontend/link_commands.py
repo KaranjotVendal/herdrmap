@@ -24,13 +24,15 @@ from herdrmap.core.errors import (
 from herdrmap.core.exit_codes import ExitCode
 from herdrmap.core.models import LinkResult, StartResult
 from herdrmap.core.seams import BranchReader, TerminalHost
+from herdrmap.utils.text import terminal_safe
 
 _JSON_HELP = "Print JSON."
 _THREAD_HELP = "An Inbox thread id (msg_...) to link as well."
 
 
 def _fail(message: str, exit_code: ExitCode) -> NoReturn:
-    typer.echo(f"herdrmap: {message}", err=True)
+    # The message can quote session names (an ambiguous selector's candidates).
+    typer.echo(f"herdrmap: {terminal_safe(message)}", err=True)
     raise typer.Exit(exit_code)
 
 

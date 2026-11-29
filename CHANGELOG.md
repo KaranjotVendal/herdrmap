@@ -8,6 +8,39 @@ All notable changes to this project are recorded here. The format follows
 
 ### Fixed
 
+- Text output can no longer be steered by session text: `map`, `show`, `worktree ls`, the
+  `worktree rm` summary, CLI errors and warnings on stderr write every C0 and C1 control
+  character and DEL in a visible form (`\n`, `\r`, `\t`, else `\xNN`; ESC is `\x1b`), from
+  one helper, `utils/text.terminal_safe`. Every format character (category Cf: bidi
+  controls, zero-width characters, U+FEFF, U+00AD), U+2028, U+2029 and the tag block
+  U+E0000-U+E007F are written as `\uXXXX` (or `\UXXXXXXXX`), so text cannot reorder or hide
+  itself; only the zero-width joiner U+200D is kept, since emoji sequences need it. JSON output
+  is unchanged and exact.
+- Text tables line up by terminal cells (East Asian wide and fullwidth characters take two, a
+  character followed by U+FE0F two, an emoji ZWJ sequence two in all, combining marks none, an
+  escape its length), and the name, agent and branch columns of
+  `map` and the REPO, BRANCH and OWNER columns of `worktree ls` are capped at 40 cells
+  (`TEXT_COLUMN_MAX_CELLS`), cut with "…" between whole characters (never inside an escape or
+  an emoji sequence, never leaving a dangling joiner). A 300-character name no longer widens
+  every row.
+- A page whose Inbox hangs no longer waits a full read timeout on every refresh: after a
+  folder read (or a by-id read) times out or cannot run, that folder (or thread) is skipped at
+  once for `ATTENTION_BACKOFF_SECONDS` (60), logged at debug, then tried again, while the
+  other folders and threads are read as usual; a read that completes ends its pause (only a
+  pause set before its run started). An exit error or unreadable output starts no pause. A
+  thread is now read by id only when every folder it was linked from was read, instead of no
+  by-id reads at all after any folder read failed to run. With a hanging stand-in,
+  `/graph.json` went from about 10.3 s per request to 10.4 s for the first and about 0.3 s
+  after it.
+- The worktree badge on page cards keeps its count visible: the branch is shortened with "…"
+  and "N uncommitted" or "clean" is never cut. `Badge` gains two optional keys, `short` (the
+  part the page may shorten) and `detail` (the part it keeps whole), added within JSON version
+  3: `label` keeps its meaning and value ("checkout-flow · 2 uncommitted"), and older readers
+  ignore the new keys. The page falls back to `label` when they are absent.
+- Standalone cards show the model (and title) the host listing gave, as project cards do.
+- `show` on a finished terminal with a linked thread prints `attention: not checked
+  (finished)` instead of `attention: unknown`: finished terminals are never read for attention.
+
 - The stale-fetch hint ignores an empty `FETCH_HEAD`: git truncates it when a fetch starts,
   so a failed fetch no longer counts as a recent one.
 - A stream linked to an Inbox thread that belongs to another Inbox project now gets its
@@ -28,6 +61,13 @@ All notable changes to this project are recorded here. The format follows
   null when only `--thread` was given. `worktree ls --json` stays at its own version 1.
 
 ### Changed
+
+- The JSON shape is documented as a public contract: changes are additive within a version,
+  and a version bump is announced here.
+- `worktree rm` writes git's messages and its own failure messages terminal-safe too.
+- Log warnings on stderr use the CLI's short form, `herdrmap: warning: <message>`, instead of
+  the log file's long format; the log file keeps its full format.
+- A card's full title shows on hover, with its address and Inbox thread.
 
 - The page no longer scales a wide project down to fit the window (cards became unreadable and
   the last one was cut off). Cards are always full size; a card's children wrap onto as many

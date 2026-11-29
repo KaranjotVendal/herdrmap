@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import logging
 import stat
+import subprocess
 import time
 from pathlib import Path
 
@@ -341,3 +342,200 @@ def test_a_missing_program_is_reported_once_across_folders_and_calls() -> None:
     assert [record.getMessage() for record in records if record.levelno == logging.WARNING] == [
         "herdrmap-test-missing-plannotator not found on PATH; Inbox attention unknown"
     ]
+
+
+class _Clock:
+    # A clock the test moves by hand.
+    def __init__(self) -> None:
+        self.now = 1000.0
+
+    def __call__(self) -> float:
+        return self.now
+
+
+def _logged_requests(calls: Path) -> list[str]:
+    return calls.read_text().splitlines() if calls.exists() else []
+
+
+@pytest.mark.parametrize(
+    "body, timeout, backs_off",
+    [
+        ("sleep 5", 0.2, True),
+        ("exit 1", 5.0, False),
+        ("echo not json", 5.0, False),
+    ],
+    ids=["timed-out", "exit-error", "unreadable-output"],
+)
+def test_only_a_read_that_timed_out_or_could_not_run_starts_a_backoff(
+    tmp_path: Path, body: str, timeout: float, *, backs_off: bool
+) -> None:
+    calls = tmp_path / "calls.txt"
+    stand_in = _stand_in(tmp_path, f'echo "$4" >> {calls}\n{body}')
+    clock = _Clock()
+    source = PlannotatorAttentionSource(binary=str(stand_in), timeout=timeout, clock=clock)
+    links = [ThreadLink(thread_id="msg_01A", folder=Path("/home/dev/acme-shop"))]
+
+    source.thread_attention(links)
+    first_calls = len(_logged_requests(calls))
+    clock.now += 30
+    started = time.monotonic()
+    assert source.thread_attention(links) == {}
+    elapsed = time.monotonic() - started
+
+    assert len(_logged_requests(calls)) == (first_calls if backs_off else first_calls * 2)
+    if backs_off:
+        assert elapsed < 0.1
+
+
+def test_the_backoff_is_logged_at_debug_and_ends_after_its_time(tmp_path: Path) -> None:
+    hang = tmp_path / "hang"
+    hang.write_text("")
+    calls = tmp_path / "calls.txt"
+    listing = _listing(_thread("msg_01A", 1, 0))
+    stand_in = _stand_in(
+        tmp_path,
+        f"echo \"$4\" >> {calls}\n[ -e {hang} ] && sleep 5\ncat <<'LISTING'\n{listing}\nLISTING",
+    )
+    clock = _Clock()
+    source = PlannotatorAttentionSource(
+        binary=str(stand_in), timeout=0.2, backoff=60.0, clock=clock
+    )
+    links = [ThreadLink(thread_id="msg_01A", folder=Path("/home/dev/acme-shop"))]
+    handler = RecordingHandler()
+    plannotator_logger = logging.getLogger("herdrmap.data.plannotator")
+    plannotator_logger.addHandler(handler)
+    try:
+        assert source.thread_attention(links) == {}
+        clock.now += 59
+        # A timed-out read may be stopped before it records itself: count from here.
+        before_the_skip = len(_logged_requests(calls))
+        assert source.thread_attention(links) == {}
+        after_the_skip = len(_logged_requests(calls))
+        hang.unlink()
+        clock.now += 2
+        recovered = source.thread_attention(links)
+    finally:
+        plannotator_logger.removeHandler(handler)
+
+    assert recovered == {"msg_01A": Attention(open_questions=1, actions=0)}
+    assert after_the_skip == before_the_skip
+    assert len(_logged_requests(calls)) == after_the_skip + 1
+    skipped = [record for record in handler.records if "backing off" in record.getMessage()]
+    assert [record.levelno for record in skipped] == [logging.DEBUG]
+    warnings = [record for record in handler.records if record.levelno == logging.WARNING]
+    assert len(warnings) == 1
+
+
+def test_a_by_id_read_that_timed_out_backs_off_that_thread_only(tmp_path: Path) -> None:
+    by_id = _by_id("msg_01C", _entry("q-1", "open"))
+    stand_in, calls = _routing_stand_in(
+        tmp_path,
+        _listing(),
+        f"case \"$4\" in\n*msg_01B*) sleep 5;;\n*) cat <<'THREAD'\n{by_id}\nTHREAD\n;;\nesac",
+    )
+    clock = _Clock()
+    source = PlannotatorAttentionSource(binary=str(stand_in), timeout=0.5, clock=clock)
+    links = [ThreadLink(thread_id="msg_01B", folder=Path("/home/dev/acme-shop"))]
+    answered = [ThreadLink(thread_id="msg_01C", folder=Path("/home/dev/acme-shop"))]
+
+    source.thread_attention(links)
+    hung_reads = _by_id_reads(calls)
+    clock.now += 30
+    second = source.thread_attention(links + answered)
+
+    assert second == {"msg_01C": Attention(open_questions=1, actions=0)}
+    assert _by_id_reads(calls).count("msg_01B") == hung_reads.count("msg_01B")
+
+
+def _by_id_reads(calls: Path) -> list[str]:
+    return [
+        json.loads(call)["thread_id"]
+        for call in _logged_requests(calls)
+        if "thread_id" in json.loads(call)
+    ]
+
+
+def test_a_hung_folder_backs_off_alone_and_the_others_keep_their_attention(
+    tmp_path: Path,
+) -> None:
+    hung = "/home/dev/acme-hung"
+    calls = tmp_path / "calls.txt"
+    listings = {
+        "/home/dev/acme-shop": _listing(_thread("msg_01SHOP", 2, 0)),
+        "/home/dev/acme-blog": _listing(_thread("msg_01BLOG", 1, 1)),
+    }
+    cases = "".join(
+        f"*{folder}*)\ncat <<'LISTING'\n{listing}\nLISTING\n;;\n"
+        for folder, listing in listings.items()
+    )
+    stand_in = _stand_in(
+        tmp_path,
+        f'echo "$4" >> {calls}\ncase "$4" in\n*{hung}*)\nsleep 5\n;;\n{cases}esac',
+    )
+    # The first run of a new script can be slow (the OS checks it): run it once beforehand.
+    subprocess.run([str(stand_in), "warm", "up", "only", "{}"], check=False, capture_output=True)
+    calls.unlink(missing_ok=True)
+    timeout = 1.0
+    clock = _Clock()
+    source = PlannotatorAttentionSource(
+        binary=str(stand_in), timeout=timeout, backoff=60.0, clock=clock
+    )
+    links = [
+        ThreadLink(thread_id="msg_01SHOP", folder=Path("/home/dev/acme-shop")),
+        ThreadLink(thread_id="msg_01HUNG", folder=Path(hung)),
+        ThreadLink(thread_id="msg_01BLOG", folder=Path("/home/dev/acme-blog")),
+    ]
+    expected = {
+        "msg_01SHOP": Attention(open_questions=2, actions=0),
+        "msg_01BLOG": Attention(open_questions=0, actions=1),
+    }
+
+    def hung_reads() -> int:
+        return sum(1 for call in _logged_requests(calls) if hung in call)
+
+    results = []
+    hung_counts = []
+    for advance in (0, 20, 20, 21):
+        clock.now += advance
+        started = time.monotonic()
+        results.append(source.thread_attention(links))
+        hung_counts.append((hung_reads(), time.monotonic() - started))
+
+    assert results == [expected] * 4
+    # Run 1 reads the hung folder (it may be stopped before it records itself); runs 2 and 3
+    # (20 and 40 seconds on) skip it at once; run 4 (61 seconds on) tries it again.
+    first_count = hung_counts[0][0]
+    assert [count for count, _ in hung_counts[1:3]] == [first_count, first_count]
+    assert all(elapsed < timeout / 2 for _, elapsed in hung_counts[1:3])
+    assert hung_counts[3][1] >= timeout
+    # No by-id read is made for the hung folder's thread: its folder said nothing.
+    assert not any("msg_01HUNG" in call for call in _logged_requests(calls))
+
+
+def test_a_completed_read_clears_only_a_backoff_set_before_its_run(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    calls = tmp_path / "calls.txt"
+    stand_in = _stand_in(tmp_path, f'echo "$4" >> {calls}\nexit 1')
+    clock = _Clock()
+    source = PlannotatorAttentionSource(binary=str(stand_in), backoff=60.0, clock=clock)
+    folder = Path("/home/dev/acme-shop")
+    links = [ThreadLink(thread_id="msg_01A", folder=folder)]
+    original_call = source._call  # noqa: SLF001 - stages two runs racing on one folder
+
+    def call_while_another_run_times_out(
+        request: dict[str, object], *, timeout: float
+    ) -> subprocess.CompletedProcess[str] | None:
+        # This run's read completes only after a run in parallel backed the folder off.
+        completed = original_call(request, timeout=timeout)
+        source._start_backoff(f"folder:{folder}", f"folder {folder}")  # noqa: SLF001
+        return completed
+
+    monkeypatch.setattr(source, "_call", call_while_another_run_times_out)
+    source.thread_attention(links)
+    monkeypatch.undo()
+    clock.now += 30
+    source.thread_attention(links)
+
+    folder_reads = [call for call in _logged_requests(calls) if "project_path" in call]
+    assert len(folder_reads) == 1

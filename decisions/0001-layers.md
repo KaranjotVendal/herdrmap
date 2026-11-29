@@ -18,7 +18,7 @@ project, where it started as a prototype.
 | Layer | Modules |
 | --- | --- |
 | `core` | `models`, `errors`, `seams` (domain vocabulary; no I/O, imports only `core`) |
-| `utils` | `config`, `logging` |
+| `utils` | `config`, `logging`, `text` |
 | `data` | `hc`, `hosts`, `git`, `workset`, `plannotator`, `attention` |
 | `backend` | `project_map`, `herd_map`, `graph` |
 | `frontend` | `app`, `render`, `page` |

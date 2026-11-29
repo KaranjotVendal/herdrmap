@@ -14,6 +14,8 @@ from herdrmap_fakes import RecordingHandler
 
 from herdrmap.core.errors import HostError
 from herdrmap.core.models import (
+    Badge,
+    BadgeTone,
     Card,
     CardKind,
     CardStatus,
@@ -210,3 +212,36 @@ def test_only_requests_that_are_not_answered_200_are_logged() -> None:
         if record.getMessage().startswith("page request")
     ]
     assert request_messages == ["page request 'GET /nowhere HTTP/1.1' answered 404"]
+
+
+def test_the_page_receives_the_full_title_and_the_badge_parts() -> None:
+    title = "Ship the one-page checkout " * 8
+    card = _card("t7", title).model_copy(
+        update={
+            "badges": [
+                Badge(
+                    label="checkout-flow \u00b7 2 uncommitted",
+                    short="checkout-flow",
+                    detail="2 uncommitted",
+                    tone=BadgeTone.WARN,
+                )
+            ]
+        }
+    )
+    graph = SessionGraph(
+        projects=[GraphProject(label="acme-shop", root="t7", cards=[card], edges=[])]
+    )
+
+    document = _embedded_graph(page_html(graph, live=False))
+
+    assert isinstance(document, dict)
+    [embedded] = document["projects"][0]["cards"]
+    assert embedded["title"] == title
+    assert embedded["badges"] == [
+        {
+            "label": "checkout-flow \u00b7 2 uncommitted",
+            "tone": "warn",
+            "short": "checkout-flow",
+            "detail": "2 uncommitted",
+        }
+    ]

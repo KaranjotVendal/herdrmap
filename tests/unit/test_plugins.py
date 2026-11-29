@@ -228,7 +228,9 @@ def test_plugin_badges_reach_the_page_cards() -> None:
         [Badge(label="tag t7", tone=BadgeTone.GOOD)],
         [Badge(label="tag t48", tone=BadgeTone.GOOD)],
     ]
-    assert '"badges":[{"label":"tag t7","tone":"good"}]' in page_html(graph, live=False)
+    assert '"badges":[{"label":"tag t7","tone":"good","short":null,"detail":null}]' in page_html(
+        graph, live=False
+    )
 
 
 def test_a_plugin_command_group_is_mounted_under_its_name() -> None:

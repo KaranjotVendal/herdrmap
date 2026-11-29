@@ -15,6 +15,8 @@ from herdrmap.core.models import (
     ShowResult,
     TerminalState,
 )
+from herdrmap.utils.config import TEXT_COLUMN_MAX_CELLS
+from herdrmap.utils.text import aligned_rows, fit_cells, terminal_safe
 
 _MISSING = "-"
 _COLUMN_GAP = "  "
@@ -25,6 +27,8 @@ _OTHER_HEADING = "other"
 _NEEDS_YOU = "needs you"
 _VIEW_OF = "view of"
 _UNKNOWN_ATTENTION = "unknown"
+# A finished terminal's thread is never read (only live agent sessions are).
+_UNCHECKED_ATTENTION = "not checked (finished)"
 _FOLDER_PROBLEM_TEXT = {
     FolderProblem.MISSING: "no longer exists",
     FolderProblem.NOT_A_WORK_TREE: "is no longer in a git work tree",
@@ -85,27 +89,16 @@ def _note(session: Session) -> str:
 
 
 def _cells(session: Session, depth: int) -> list[str]:
+    # Every value is terminal_safe; the name, agent and branch are cut to
+    # TEXT_COLUMN_MAX_CELLS. The last column (goal or view) is not padded, so it is kept whole.
     return [
-        f"{_INDENT * depth}{session.address}",
-        _label(session),
-        session.agent or _MISSING,
+        f"{_INDENT * depth}{terminal_safe(session.address)}",
+        fit_cells(_label(session), TEXT_COLUMN_MAX_CELLS),
+        fit_cells(session.agent or _MISSING, TEXT_COLUMN_MAX_CELLS),
         _state(session),
-        session.branch or _MISSING,
-        _note(session),
+        fit_cells(session.branch or _MISSING, TEXT_COLUMN_MAX_CELLS),
+        terminal_safe(_note(session)),
     ]
-
-
-def _aligned(rows: list[list[str]], widths: list[int]) -> list[str]:
-    return [
-        _COLUMN_GAP.join(
-            cell.ljust(width) for cell, width in zip(row, widths, strict=True)
-        ).rstrip()
-        for row in rows
-    ]
-
-
-def _widths(rows: list[list[str]]) -> list[int]:
-    return [max(len(cell) for cell in column) for column in zip(*rows, strict=True)]
 
 
 def _sections(herd_map: HerdMap) -> list[tuple[str, list[list[str]]]]:
@@ -132,8 +125,11 @@ def map_text(herd_map: HerdMap) -> str:
     sections = _sections(herd_map)
     if not sections:
         return _NO_SESSIONS
-    widths = _widths([row for _heading, rows in sections for row in rows])
-    blocks = ["\n".join([heading, *_aligned(rows, widths)]) for heading, rows in sections]
+    lines = aligned_rows([row for _heading, rows in sections for row in rows])
+    blocks: list[str] = []
+    for heading, rows in sections:
+        blocks.append("\n".join([terminal_safe(heading), *lines[: len(rows)]]))
+        lines = lines[len(rows) :]
     return "\n\n".join(blocks)
 
 
@@ -141,15 +137,23 @@ def _project_text(project: Project) -> str:
     return map_text(HerdMap(projects=[project]))
 
 
-def _attention_text(attention: Attention | None) -> str:
+def _attention_text(attention: Attention | None, state: TerminalState) -> str:
     if attention is None:
-        return _UNKNOWN_ATTENTION
+        return _UNCHECKED_ATTENTION if state is TerminalState.FINISHED else _UNKNOWN_ATTENTION
     questions = _counted(attention.open_questions, "open question")
     return f"{questions}, {_counted(attention.actions, 'action')}"
 
 
 def _session_text(session: Session, project: str | None) -> str:
-    row = _cells(session, 0)
+    # One session's row, uncut (it is not a table), then its details, all terminal_safe.
+    row = [
+        terminal_safe(session.address),
+        terminal_safe(_label(session)),
+        terminal_safe(session.agent or _MISSING),
+        _state(session),
+        terminal_safe(session.branch or _MISSING),
+        terminal_safe(_note(session)),
+    ]
     folder_text = (
         f"{session.cwd} ({_FOLDER_PROBLEM_TEXT[session.folder_problem]})"
         if session.folder_problem is not None
@@ -164,14 +168,19 @@ def _session_text(session: Session, project: str | None) -> str:
         ("place", place_text(session.place)),
         ("machine", session.machine),
         ("inbox thread", session.inbox_thread),
-        ("attention", _attention_text(session.attention) if session.inbox_thread else None),
+        (
+            "attention",
+            _attention_text(session.attention, session.state) if session.inbox_thread else None,
+        ),
         (
             "needs you",
             _NEEDS_YOU_REASON_TEXT[session.needs_you] if session.needs_you is not None else None,
         ),
     ]
-    detail_lines = [f"{_INDENT}{key}: {value}" for key, value in details if value is not None]
-    return "\n".join([*_aligned([row], [len(cell) for cell in row]), *detail_lines])
+    detail_lines = [
+        f"{_INDENT}{key}: {terminal_safe(value)}" for key, value in details if value is not None
+    ]
+    return "\n".join([_COLUMN_GAP.join(row).rstrip(), *detail_lines])
 
 
 def show_text(result: ShowResult) -> str:
@@ -200,8 +209,10 @@ def _shown_sessions(shown: HerdMap | ShowResult) -> list[Session]:
 def folder_warnings(shown: HerdMap | ShowResult) -> list[str]:
     # One line per shown session whose folder is gone or is no longer a git work tree.
     return [
-        f"warning: {session.address} ({_label(session)}): folder {session.cwd} "
-        f"{_FOLDER_PROBLEM_TEXT[session.folder_problem]}"
+        terminal_safe(
+            f"warning: {session.address} ({_label(session)}): folder {session.cwd} "
+            f"{_FOLDER_PROBLEM_TEXT[session.folder_problem]}"
+        )
         for session in _shown_sessions(shown)
         if session.folder_problem is not None
     ]

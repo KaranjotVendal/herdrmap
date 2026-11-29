@@ -13,7 +13,9 @@ from worktree_repos import add_worktree, branches, commit, git, make_repository
 from herdrmap.core.errors import HostError
 from herdrmap.core.models import Settings, Terminal, TerminalState
 from herdrmap.frontend.app import create_app
+from herdrmap.plugins.worktrees import cli as worktree_cli
 from herdrmap.plugins.worktrees import git as worktree_git
+from herdrmap.plugins.worktrees.models import RemovalOutcome, RemovalPlan
 from herdrmap.plugins.worktrees.plugin import WorktreePlugin
 
 
@@ -259,3 +261,39 @@ def test_a_worktree_already_gone_from_disk_points_at_git_worktree_prune(
     assert "already gone from disk" in result.stderr
     assert "git worktree prune" in result.stderr
     assert str(worktree) in git(shop, "worktree", "list", "--porcelain")
+
+
+def test_a_failure_message_never_sends_control_characters(tmp_path: Path) -> None:
+    plain = tmp_path / "plain\x1b[2J"
+    plain.mkdir()
+
+    result = _rm(tmp_path, plain, terminals=[])
+
+    assert result.exit_code == 4
+    assert "\x1b" not in result.stderr
+    assert "plain\\x1b[2J" in result.stderr
+
+
+@pytest.mark.parametrize("removed", [True, False], ids=["removed", "git-failed"])
+def test_gits_removal_messages_never_send_control_characters(
+    tmp_path: Path, shop: Path, monkeypatch: pytest.MonkeyPatch, *, removed: bool
+) -> None:
+    worktree = _merged_worktree(shop)
+
+    def removal_with_hostile_messages(plan: RemovalPlan, *, force: bool) -> RemovalOutcome:
+        return RemovalOutcome(
+            removed=removed,
+            message="fatal: \x1b[31mred\nsecond line",
+            branch_deleted=removed,
+            branch_message="Deleted branch \x1b]0;title\x07" if removed else None,
+        )
+
+    monkeypatch.setattr(worktree_cli, "execute_removal", removal_with_hostile_messages)
+
+    result = _rm(tmp_path, worktree, "--yes", terminals=[])
+
+    assert "\x1b" not in result.output
+    assert "\x07" not in result.output
+    assert "fatal: \\x1b[31mred\\nsecond line" in result.output
+    if removed:
+        assert "Deleted branch \\x1b]0;title\\x07" in result.stdout

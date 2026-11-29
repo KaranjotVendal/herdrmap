@@ -38,6 +38,21 @@ Columns: address, name (else the space / tab it sits in, else its folder name), 
 that needs you says so after its state: `blocked, needs you` or `error, needs you` (its agent
 is stuck), `idle, needs you (2 questions)` or `(1 action)` (its Inbox thread asks something).
 
+Text output is safe to print whatever the sessions are called: in `map`, `show` and the
+warnings on stderr, every control character in session-supplied text (C0, C1 and DEL: escape
+sequences, line breaks, tabs) is written as a visible escape: `\n`, `\r`, `\t`, or `\xNN`
+for any other (ESC is `\x1b`). Every format character (Unicode category Cf: bidi controls,
+zero-width characters, U+FEFF, the soft hyphen U+00AD), the line and paragraph separators
+U+2028 and U+2029, and the tag block U+E0000 to U+E007F are written as `\uXXXX` (or
+`\UXXXXXXXX`), so a name cannot reorder or hide text; only the zero-width joiner (U+200D) is
+kept, since emoji sequences need it. Columns line up by terminal cells (CJK and other wide
+characters take two cells, a character followed by U+FE0F two, an emoji ZWJ sequence two in
+all, combining marks none, an escape its length), and the name, agent and branch columns are at
+most 40 cells wide, cut with "…" between whole characters (never inside an escape or an emoji
+sequence). The last column (goal) is
+not cut, and `show` prints its one row uncut. `--json` keeps every string exactly as the host
+gave it.
+
 ```
 acme-shop
   t7                acme-lead        claude-code  blocked, needs you            -
@@ -87,7 +102,8 @@ t48  stream-checkout  claude-code  idle, needs you (1 question)  checkout-flow  
 ```
 
 `inbox thread` and `attention` appear for a session with a linked thread (`attention: unknown`
-when it could not be read), `needs you` (`blocked`, `error`, `open question` or
+when it could not be read, `attention: not checked (finished)` for a finished terminal, whose
+thread is never read), `needs you` (`blocked`, `error`, `open question` or
 `open action`) when it applies, and `view of` for a view tab. A missing or stale folder is
 marked after the folder and warned about on stderr, as for `map`.
 
@@ -116,8 +132,10 @@ on the left. The layout is redone when the window's width changes. Each session 
 - A stream's goal and Inbox thread each come from the first workset that has it (under the
   orchestrator's folder, then the stream's own), so they may come from different folders.
 - The title: the stream's workset goal, else the title the session's program set, else its
-  name, else its address.
-- Bottom left: agent and model (the model from `--model` on its command line, when present).
+  name, else its address. A long title is clamped on the card; hovering the card shows it in
+  full, with the address and Inbox thread.
+- Bottom left: agent and model (the model from `--model` on its command line, when present),
+  on project and standalone cards alike.
   Bottom right: "unblocks N", the number of WAITING heads above it.
 - Lines: a solid line from a parent down to a THREAD child; a dashed arrow from a HEAD child up
   to its parent (a head waiting on a head).
@@ -139,13 +157,21 @@ project). The Inbox's `questions.open` counts open action items too, so herdrmap
 questions as `questions.open` minus `questions.actions`; the by-id read gives the same
 numbers from its `open_questions` (entries in state `open`: kind `action` are actions, the
 rest questions; a picked, unsent one is in neither; `open_questions` covers the whole thread
-whatever the limit). A thread with only an action item is `open_action`. If any folder read
-could not run at all (missing program, timeout, OS error), no by-id reads are made for that
-run; a folder read that exits with an error still falls back. The by-id reads share one
+whatever the limit). A thread with only an action item is `open_action`. A thread is read by
+id only when every folder it was linked from was read: a folder read that could not run at all
+(missing program, timeout, OS error) leaves its threads unknown; a folder read that exits with
+an error still falls back. The by-id reads share one
 deadline (one timeout), and none starts after one has timed out or could not run. A thread id
 the Inbox does not know stays unknown without a warning. `none` reads nothing. A failed, slow
 (10 seconds) or missing read leaves that attention unknown and logs a warning (once per run);
-the page still draws. Titles and models come from the same hc snapshot
+the page still draws. After a folder read (or a by-id read) that timed out or whose program could
+not run (missing, not executable), herdrmap does not read that folder (or thread) again for 60
+seconds: until then its attention is unknown at once (logged at debug), while every other
+folder and thread is read as usual. So a page with one hung Inbox project neither waits 10
+seconds on every refresh nor loses the attention of the projects that answer. The first read
+after that tries again, and one that completes ends the pause. A read that exits with an error
+or prints unreadable output does not pause anything. One-shot commands
+(`map`, `show`) read once and are unaffected. Titles and models come from the same hc snapshot
 the terminals come from (see Hosts); only when that snapshot could not be read does herdrmap ask
 `hc get <address> --json` per project session (several at once, 3 seconds each).
 
@@ -186,13 +212,16 @@ A card:
   "depth": 1,
   "inbox_thread": "msg_01EXAMPLE",
   "attention": {"open_questions": 0, "actions": 1},
-  "badges": [{"label": "checkout-flow \u00b7 2 uncommitted", "tone": "warn"}]
+  "badges": [
+    {"label": "checkout-flow \u00b7 2 uncommitted", "tone": "warn",
+     "short": "checkout-flow", "detail": "2 uncommitted"}
+  ]
 }
 ```
 
 `kind` is `head` or `thread`; `status.kind` is `needs_you`, `building`, `waiting`, `idle` or
 `done` (the child counts are null unless it is `waiting`; `reason` is null unless it is
-`needs_you`, then `blocked`, `error`, `open_question` or `open_action`); `badges` are the plugins' short labels (`tone` is `neutral`, `good` or `warn`). `attention` is null when the
+`needs_you`, then `blocked`, `error`, `open_question` or `open_action`); `badges` are the plugins' short labels (`tone` is `neutral`, `good` or `warn`; `label` is always the whole text; `short` and `detail`, optional and null when absent, split it so the page can shorten only `short` with "…" and keep `detail` whole, drawn as "short · detail"; without both the page draws `label`, shortened at its end). `attention` is null when the
 session has no linked thread or its thread could not be read; `project` is null for a
 standalone card. Cards are in tree order, each right after its parent.
 
@@ -302,6 +331,11 @@ Both commands print an object with `"version": 3` (as do `link`, `unlink` and `s
 `--json`, and the page's `/graph.json`). The version changes only when a key is removed or
 changes meaning; new keys may appear without a bump. `worktree ls --json` has its own version,
 still 1.
+
+The JSON shape is a public contract: changes are additive within a version; a version bump is announced in the CHANGELOG.
+
+Added within version 3: a badge may carry `short` and `detail` (both optional, null when
+absent) beside its unchanged `label`; see the card above.
 
 Changes from version 2:
 
@@ -493,7 +527,9 @@ herdrmap never writes this file.
 1. Write a class with a `name` property, `contribute(terminals)` and `command_group()` (see
    `Plugin` in `src/herdrmap/core/seams.py`). `contribute` gets every terminal the host lists
    and returns a `PluginContribution`: `extras` (JSON-ready values by session address) and
-   `badges` (a list of `Badge(label, tone)` by session address). `command_group` returns a
+   `badges` (a list of `Badge(label, tone, short, detail)` by session address; `label` is the
+   whole text, and the optional `short` and `detail` split it so the page shortens only
+   `short` and keeps `detail` visible). `command_group` returns a
    Typer app or None; its commands find the chosen host through
    `context.find_object(CommandContext).open_host()`.
 2. Expose a factory that takes the user's `Settings` and returns the plugin, and declare it in
@@ -534,6 +570,8 @@ acme-shop: last fetched 12 days ago; run: git -C /home/dev/acme-shop fetch
 acme-shop: 1 worktree folder is gone; run: git -C /home/dev/acme-shop worktree prune
 ```
 
+- REPO, BRANCH and OWNER are at most 40 terminal cells wide (cut with "…"), columns line up by
+  terminal cells, and control characters are escaped, as in `map`; PATH is never cut.
 - DIRTY counts uncommitted entries as `git status` shows them (untracked files count, an
   untracked folder counts once, ignored files do not); `worktree rm` lists every file.
 - A count git could not read (a failure or a timeout) shows as `?` (null in JSON): it is
@@ -667,8 +705,9 @@ folder is already gone (`(missing)` in `ls`) is not removed: herdrmap says so an
 When the host cannot be read, removal is refused (exit 3): herdrmap cannot check for live
 sessions.
 
-On page cards, a session in a worktree gets a badge with its branch and "N uncommitted"
-(amber) or "clean".
+On page cards, a session in a worktree gets a badge "<branch> · N uncommitted" (amber) or
+"<branch> · clean" (its `label`, with the branch as `short` and the rest as `detail`); a long
+branch is shortened with "…" and the count stays visible.
 
 Cost: with the plugin on, `map`, `show` and `page` also run a few git reads per repository
 holding a session and a `git status` per worktree holding one (in parallel). The page asks
@@ -678,7 +717,8 @@ config (`"plugins": []`) to drop the cost.
 
 ## Logging
 
-Warnings and errors go to stderr; set `HERDRMAP_LOG_LEVEL` (for example `DEBUG` or `INFO`)
+Warnings and errors go to stderr in the same short form as the CLI's own messages
+(`herdrmap: warning: <message>`, control characters escaped as in text output); set `HERDRMAP_LOG_LEVEL` (for example `DEBUG` or `INFO`)
 to see more. Everything, down to DEBUG, is appended to `~/.herdrmap/logs/herdrmap.log`; the
 folder is created on the first record. The file rotates at about 1 MB and keeps three older
 copies (`herdrmap.log.1` to `herdrmap.log.3`). If the file cannot be written (a read-only home,

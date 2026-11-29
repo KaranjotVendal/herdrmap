@@ -66,10 +66,13 @@
     display: -webkit-box; -webkit-line-clamp: 3; -webkit-box-orient: vertical; overflow: hidden;
   }
   .card .badges { margin-top: 6px; display: flex; gap: 6px; overflow: hidden; white-space: nowrap; }
+  /* A badge's label shrinks (ending in an ellipsis) before its detail, which never does. */
   .card .badge {
+    display: inline-flex; min-width: 0; max-width: 100%;
     border: 1px solid #333; border-radius: 6px; padding: 0 7px; font-size: 11px; color: var(--muted);
-    overflow: hidden; text-overflow: ellipsis; max-width: 100%;
   }
+  .card .badge .badge-label { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+  .card .badge .badge-detail { flex-shrink: 0; }
   .card .badge.warn { color: #f2b84b; border-color: #5a4520; }
   .card .badge.good { color: #6fcf8e; border-color: #24503a; }
   .card.with-badges .title { -webkit-line-clamp: 2; }
@@ -132,12 +135,27 @@
     }
   }
 
+  function badgeNode(badge) {
+    // With `short` and `detail` the two go in separate spans, so only `short` is shortened;
+    // otherwise the whole label, shortened at its end.
+    const node = element("span", "badge " + (badge.tone || "neutral"));
+    if (badge.short && badge.detail) {
+      node.append(element("span", "badge-label", badge.short));
+      node.append(element("span", "badge-detail", "\u00a0\u00b7 " + badge.detail));
+    } else {
+      node.append(element("span", "badge-label", badge.label));
+    }
+    node.title = badge.label;
+    return node;
+  }
+
   function cardNode(card) {
     const classes = ["card"];
     if (card.status.kind === "needs_you") classes.push("needs-you");
     if (card.status.kind === "building") classes.push("building");
     const node = element("div", classes.join(" "));
-    node.title = card.address + (card.inbox_thread ? "  " + card.inbox_thread : "");
+    // The full title on hover (the card clamps it), then the address and Inbox thread.
+    node.title = card.title + "\n" + card.address + (card.inbox_thread ? "  " + card.inbox_thread : "");
     const top = element("div", "top");
     top.append(element("span", "kind", card.kind.toUpperCase()), element("span", "pill", statusText(card.status)));
     const setup = [card.agent || "unknown agent"];
@@ -150,7 +168,7 @@
     if (badges.length > 0) {
       node.classList.add("with-badges");
       const row = element("div", "badges");
-      badges.forEach(badge => row.append(element("span", "badge " + (badge.tone || "neutral"), badge.label)));
+      badges.forEach(badge => row.append(badgeNode(badge)));
       node.append(row);
     }
     node.append(bottom);

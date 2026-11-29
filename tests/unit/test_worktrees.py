@@ -15,6 +15,8 @@ from herdrmap.plugins.worktrees.models import MergedBy, Owner, Worktree
 from herdrmap.plugins.worktrees.plugin import WorktreePlugin
 from herdrmap.plugins.worktrees.render import worktree_table
 from herdrmap.plugins.worktrees.sizes import SizeCache
+from herdrmap.utils.config import TEXT_COLUMN_MAX_CELLS
+from herdrmap.utils.text import ELLIPSIS, display_width
 
 
 def _by_path(worktrees: list[Worktree]) -> dict[Path, Worktree]:
@@ -244,12 +246,14 @@ def test_a_session_gets_its_worktree_as_extras_and_a_badge(tmp_path: Path) -> No
     extras = contribution.extras["t2"]
     assert isinstance(extras, dict)
     assert (extras["branch"], extras["uncommitted"], extras["is_main"]) == ("checkout", 1, False)
-    assert [(badge.label, badge.tone.value) for badge in contribution.badges["t2"]] == [
-        ("checkout \u00b7 1 uncommitted", "warn")
-    ]
-    assert [(badge.label, badge.tone.value) for badge in contribution.badges["t1"]] == [
-        ("main \u00b7 clean", "neutral")
-    ]
+    assert [
+        (badge.label, badge.short, badge.detail, badge.tone.value)
+        for badge in contribution.badges["t2"]
+    ] == [("checkout \u00b7 1 uncommitted", "checkout", "1 uncommitted", "warn")]
+    assert [
+        (badge.label, badge.short, badge.detail, badge.tone.value)
+        for badge in contribution.badges["t1"]
+    ] == [("main \u00b7 clean", "main", "clean", "neutral")]
 
 
 def test_a_tag_named_like_the_branch_is_never_read_as_the_branch(tmp_path: Path) -> None:
@@ -342,3 +346,40 @@ def test_session_contributions_are_reused_while_the_worktrees_stay_the_same(
 
     assert reads_while_cached == 1
     assert len(status_reads) == 4
+
+
+def _listed_worktree(path: Path, branch: str) -> Worktree:
+    return Worktree(
+        repo="acme-shop",
+        common_dir=Path("/home/dev/acme-shop/.git"),
+        path=path,
+        branch=branch,
+        head="0123456789abcdef",
+        is_main=False,
+        missing=False,
+        uncommitted=0,
+        default_branch="main",
+        ahead=0,
+        merged=False,
+        merged_by=None,
+        owner=None,
+        orphan=False,
+    )
+
+
+def test_the_worktree_table_is_terminal_safe_cut_and_aligned_by_display_width() -> None:
+    worktrees = [
+        _listed_worktree(Path("/home/dev/acme-shop-red"), "fix/\x1b[31mred\x1b[0m"),
+        _listed_worktree(Path("/home/dev/acme-shop-cjk"), "fix/漢字-🚀"),
+        _listed_worktree(Path("/home/dev/acme-shop-long"), "feature/" + "checkout-" * 32),
+    ]
+
+    lines = worktree_table(worktrees).splitlines()
+
+    assert not any(character == "\x1b" for line in lines for character in line)
+    assert "fix/\\x1b[31mred\\x1b[0m" in lines[1]
+    owner_columns = {display_width(line.partition(" -  ")[0]) for line in lines[1:]}
+    assert len(owner_columns) == 1
+    long_branch = lines[3].split()[1]
+    assert display_width(long_branch) == TEXT_COLUMN_MAX_CELLS
+    assert long_branch.endswith(ELLIPSIS)

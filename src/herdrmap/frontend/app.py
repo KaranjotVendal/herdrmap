@@ -21,6 +21,7 @@ from herdrmap.frontend.page import create_page_server, page_html, serve_until_in
 from herdrmap.frontend.render import folder_warnings, map_text, show_text
 from herdrmap.utils.config import ATTENTION_ENV, HOST_ENV, PAGE_BIND_ADDRESS, PAGE_DEFAULT_PORT
 from herdrmap.utils.logging import initialise_logger
+from herdrmap.utils.text import terminal_safe
 
 logger = initialise_logger(__name__)
 
@@ -31,7 +32,8 @@ _BUILT_IN_COMMANDS = frozenset({"map", "show", "page", "link", "unlink", "start"
 
 
 def _fail(message: str, exit_code: ExitCode) -> NoReturn:
-    typer.echo(f"herdrmap: {message}", err=True)
+    # The message can quote session names (an ambiguous selector's candidates).
+    typer.echo(f"herdrmap: {terminal_safe(message)}", err=True)
     raise typer.Exit(exit_code)
 
 

@@ -72,3 +72,29 @@ def test_the_log_file_rotates_and_keeps_three_backups(
         "herdrmap.log.3",
     ]
     assert "record 39" in (log_folder / "herdrmap.log").read_text()
+
+
+def test_stderr_gets_the_short_form_and_the_file_the_full_one(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    logger = initialise_logger("herdrmap.test_console_form")
+
+    logger.warning("plannotator read_thread timed out after 10.0s")
+    logger.info("not shown on stderr")
+
+    assert capsys.readouterr().err == (
+        "herdrmap: warning: plannotator read_thread timed out after 10.0s\n"
+    )
+    file_lines = (tmp_path / "logs" / "herdrmap.log").read_text().splitlines()
+    assert file_lines[0].startswith("WARNING | plannotator read_thread timed out after 10.0s | ")
+    assert file_lines[0].endswith(
+        " | herdrmap.test_console_form | test_stderr_gets_the_short_form_and_the_file_the_full_one"
+    )
+
+
+def test_stderr_messages_are_terminal_safe(capsys: pytest.CaptureFixture[str]) -> None:
+    logger = initialise_logger("herdrmap.test_console_safe")
+
+    logger.warning("session stream-\x1b[31mred\nline")
+
+    assert capsys.readouterr().err == "herdrmap: warning: session stream-\\x1b[31mred\\nline\n"

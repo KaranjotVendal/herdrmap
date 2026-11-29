@@ -6,6 +6,8 @@ import os
 import sys
 from pathlib import Path
 
+from herdrmap.utils.text import terminal_safe
+
 LOG_DIR = Path.home() / ".herdrmap" / "logs"
 LOG_FILE = LOG_DIR / "herdrmap.log"
 LOG_FORMAT = "%(levelname)s | %(message)s | %(asctime)s | %(name)s | %(funcName)s"
@@ -62,6 +64,17 @@ class _LazyFileHandler(logging.Handler):
         super().close()
 
 
+class _ConsoleFormatter(logging.Formatter):
+    # The short form CLI messages use on stderr: "herdrmap: warning: <message>" (the level in
+    # lower case), the message terminal_safe since it can quote session text. A traceback, if
+    # any, follows on its own lines. The log file keeps LOG_FORMAT.
+    def format(self, record: logging.LogRecord) -> str:
+        line = f"herdrmap: {record.levelname.lower()}: {terminal_safe(record.getMessage())}"
+        if record.exc_info:
+            line = f"{line}\n{self.formatException(record.exc_info)}"
+        return line
+
+
 class _StderrHandler(logging.StreamHandler):
     # Writes to the current sys.stderr, looked up per record, so a test runner that swaps
     # stderr captures the output.
@@ -79,8 +92,9 @@ def _console_level() -> int:
 
 
 def initialise_logger(name: str, overwrite_level: int | None = None) -> logging.Logger:
-    """Return a configured logger for `name`: everything to the log file, warnings and worse
-    (or HERDRMAP_LOG_LEVEL) to stderr. Stdout is left to command output."""
+    """Return a configured logger for `name`: everything to the log file (LOG_FORMAT), warnings
+    and worse (or HERDRMAP_LOG_LEVEL) to stderr as "herdrmap: warning: <message>". Stdout is
+    left to command output."""
     logger = logging.getLogger(name)
 
     if logger.handlers:
@@ -100,7 +114,7 @@ def initialise_logger(name: str, overwrite_level: int | None = None) -> logging.
 
     console_handler = _StderrHandler(sys.stderr)
     console_handler.setLevel(_console_level())
-    console_handler.setFormatter(formatter)
+    console_handler.setFormatter(_ConsoleFormatter())
     logger.addHandler(console_handler)
 
     return logger

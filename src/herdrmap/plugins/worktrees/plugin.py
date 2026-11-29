@@ -32,15 +32,19 @@ CONTRIBUTION_TTL_SECONDS = 10.0
 
 
 def _badge(worktree: Worktree) -> Badge:
-    # The branch, and how many files are uncommitted (warn) or "clean".
+    # "<branch> · N uncommitted" (warn) or "<branch> · clean", with the branch as `short` and
+    # the rest as `detail` so the page shortens only the branch; just the branch when git could
+    # not count the files.
+    branch = branch_text(worktree)
     if worktree.uncommitted is None:
-        return Badge(label=branch_text(worktree), tone=BadgeTone.NEUTRAL)
-    if worktree.uncommitted:
-        return Badge(
-            label=f"{branch_text(worktree)} \u00b7 {worktree.uncommitted} uncommitted",
-            tone=BadgeTone.WARN,
-        )
-    return Badge(label=f"{branch_text(worktree)} \u00b7 clean", tone=BadgeTone.NEUTRAL)
+        return Badge(label=branch, tone=BadgeTone.NEUTRAL)
+    detail = f"{worktree.uncommitted} uncommitted" if worktree.uncommitted else "clean"
+    return Badge(
+        label=f"{branch} \u00b7 {detail}",
+        short=branch,
+        detail=detail,
+        tone=BadgeTone.WARN if worktree.uncommitted else BadgeTone.NEUTRAL,
+    )
 
 
 def _session_worktree(worktree: Worktree) -> SessionWorktree:

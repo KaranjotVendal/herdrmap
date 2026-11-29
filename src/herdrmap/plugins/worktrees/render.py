@@ -5,11 +5,14 @@ from datetime import datetime
 from pathlib import Path
 
 from herdrmap.plugins.worktrees.models import MergedBy, RemovalPlan, Worktree
+from herdrmap.utils.config import TEXT_COLUMN_MAX_CELLS
+from herdrmap.utils.text import aligned_rows, fit_cells, terminal_safe
 
 _MISSING = "-"
 _UNKNOWN = "?"
-_COLUMN_GAP = "  "
 _HEADINGS = ["REPO", "BRANCH", "OWNER", "DIRTY", "AHEAD", "MERGED", "SIZE", "PATH"]
+# The columns cut to TEXT_COLUMN_MAX_CELLS: repo, branch and owner (PATH, the last, is whole).
+_CUT_COLUMNS = frozenset({0, 1, 2})
 _SHOWN_FILES = 20
 _SHOWN_COMMITS = 50
 # A repository with a remote that was last fetched longer ago than this (or never) gets a
@@ -85,17 +88,19 @@ def _row(worktree: Worktree) -> list[str]:
     ]
 
 
+def _table_cells(row: list[str]) -> list[str]:
+    # Every cell terminal_safe, and the repo, branch and owner cut to TEXT_COLUMN_MAX_CELLS.
+    return [
+        fit_cells(cell, TEXT_COLUMN_MAX_CELLS) if column in _CUT_COLUMNS else terminal_safe(cell)
+        for column, cell in enumerate(row)
+    ]
+
+
 def worktree_table(worktrees: list[Worktree]) -> str:
     if not worktrees:
         return "no worktrees found"
-    rows = [_HEADINGS, *(_row(worktree) for worktree in worktrees)]
-    widths = [max(len(row[column]) for row in rows) for column in range(len(_HEADINGS))]
-    return "\n".join(
-        _COLUMN_GAP.join(
-            cell.ljust(width) for cell, width in zip(row, widths, strict=True)
-        ).rstrip()
-        for row in rows
-    )
+    rows = [_HEADINGS, *(_table_cells(_row(worktree)) for worktree in worktrees)]
+    return "\n".join(aligned_rows(rows))
 
 
 def _limited(lines: list[str], limit: int) -> list[str]:
@@ -162,7 +167,7 @@ def removal_summary(plan: RemovalPlan) -> str:
         lines.extend(_files_lines(plan.uncommitted_files))
         lines.extend(_commit_lines(plan))
     lines.append(_branch_line(plan))
-    return "\n".join(lines)
+    return "\n".join(terminal_safe(line) for line in lines)
 
 
 def _fetch_failure(repository: Worktree) -> str | None:
@@ -199,7 +204,7 @@ def _prune_hint(repository: Worktree, missing: int, path: Path) -> str | None:
 def repository_hints(worktrees: list[Worktree], now: datetime) -> list[str]:
     # One line per repository, in listing order, for a fetch this run that failed, for a
     # stale (or missing) fetch and for worktree folders git still lists but that are gone; the
-    # last two name the git command to run in the main worktree.
+    # last two name the git command to run in the main worktree. Each line is terminal_safe.
     by_repository: dict[Path, list[Worktree]] = {}
     for worktree in worktrees:
         by_repository.setdefault(worktree.common_dir, []).append(worktree)
@@ -218,4 +223,4 @@ def repository_hints(worktrees: list[Worktree], now: datetime) -> list[str]:
             )
             if hint is not None
         )
-    return hints
+    return [terminal_safe(hint) for hint in hints]

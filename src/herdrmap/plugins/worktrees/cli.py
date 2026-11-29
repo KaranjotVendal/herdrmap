@@ -26,6 +26,7 @@ from herdrmap.plugins.worktrees.removal import execute_removal, plan_removal
 from herdrmap.plugins.worktrees.render import removal_summary, repository_hints, worktree_table
 from herdrmap.plugins.worktrees.sizes import SizeCache
 from herdrmap.plugins.worktrees.squash import PatchIdCache
+from herdrmap.utils.text import terminal_safe
 
 
 def stderr_is_terminal() -> bool:
@@ -41,7 +42,8 @@ def _announce_fetch(count: int) -> None:
 
 
 def _fail(message: str, exit_code: ExitCode) -> NoReturn:
-    typer.echo(f"herdrmap: {message}", err=True)
+    # The message can quote a path, a branch or git's own output.
+    typer.echo(f"herdrmap: {terminal_safe(message)}", err=True)
     raise typer.Exit(exit_code)
 
 
@@ -168,8 +170,8 @@ def create_command_group(
         outcome = execute_removal(plan, force=force)
         if not outcome.removed:
             _fail(f"git could not remove the worktree: {outcome.message}", ExitCode.GIT_FAILED)
-        typer.echo(outcome.message)
+        typer.echo(terminal_safe(outcome.message))
         if outcome.branch_message is not None:
-            typer.echo(outcome.branch_message)
+            typer.echo(terminal_safe(outcome.branch_message))
 
     return group

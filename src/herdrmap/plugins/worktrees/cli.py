@@ -12,6 +12,7 @@ from herdrmap.core.errors import HostError
 from herdrmap.core.exit_codes import ExitCode
 from herdrmap.core.models import Terminal
 from herdrmap.core.seams import CommandContext
+from herdrmap.plugins.worktrees.commit_facts import CommitFactCache
 from herdrmap.plugins.worktrees.fetch import FETCH_DEADLINE_SECONDS
 from herdrmap.plugins.worktrees.fetch_record import FetchRecord
 from herdrmap.plugins.worktrees.inventory import inventory
@@ -103,6 +104,7 @@ def create_command_group(
     gh_binary: str,
     fetch_record: Callable[[], FetchRecord] = FetchRecord,
     fetch_by_default: bool = True,
+    commit_facts: Callable[[], CommitFactCache] = CommitFactCache,
 ) -> typer.Typer:
     """`herdrmap worktree ls` and `herdrmap worktree rm`."""
     group = typer.Typer(no_args_is_help=True, help="List and safely remove git worktrees.")
@@ -137,6 +139,7 @@ def create_command_group(
             fetch=fetch_by_default if fetch is None else fetch,
             announce_fetch=_announce_fetch,
             fetch_record=fetch_record(),
+            commit_facts=commit_facts(),
         )
         worktrees = [worktree for worktree in everything if worktree.orphan or not orphans]
         if as_json:

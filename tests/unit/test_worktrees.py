@@ -281,13 +281,20 @@ def test_a_worktree_on_the_default_branch_is_never_an_orphan(tmp_path: Path) -> 
     assert worktree.orphan is False
 
 
-@pytest.mark.parametrize("failing", ["uncommitted_count", "commits_ahead"])
+@pytest.mark.parametrize(
+    "failing, also_failing",
+    [("uncommitted_count", None), ("commits_ahead", "ahead_counts")],
+    ids=["uncommitted_count", "commits_ahead"],
+)
 def test_a_count_git_cannot_read_stays_unknown_and_is_never_an_orphan(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failing: str
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failing: str, also_failing: str | None
 ) -> None:
     shop = make_repository(tmp_path)
     merged = add_worktree(shop, "acme-shop-merged", "merged-work")
-    monkeypatch.setattr(worktree_git, failing, lambda *arguments: None)
+    add_worktree(shop, "acme-shop-pricing", "pricing")
+    for name in (failing, also_failing):
+        if name is not None:
+            monkeypatch.setattr(worktree_git, name, lambda *arguments: None)
 
     worktrees = _by_path(inventory([make_terminal("t1", cwd=shop)], []))
 

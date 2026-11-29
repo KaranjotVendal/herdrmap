@@ -45,14 +45,14 @@ def _find_worktree(
 ) -> Worktree | None:
     # The worktree at `folder`: from the repository holding it, or, when its folder is gone,
     # from any repository herdrmap knows (the terminals', the roots' and the app folder's)
-    # that still lists it.
+    # that still lists it. Read live (no commit fact cache), and only that worktree in full.
     if folder.is_dir():
         common = git.common_dir(folder)
         candidates = [common] if common is not None else []
     else:
         candidates = discover_repositories(terminals, roots, live_only=False, checkouts=checkouts)
     for common in candidates:
-        for worktree in worktrees_of(common, terminals, patch_ids=patch_ids):
+        for worktree in worktrees_of(common, terminals, patch_ids=patch_ids, only=folder):
             if worktree.path == folder:
                 return worktree
     return None

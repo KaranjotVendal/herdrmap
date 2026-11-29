@@ -603,7 +603,10 @@ acme-shop: 1 worktree folder is gone; run: git -C /home/dev/acme-shop worktree p
   that was edited while merging does not match and stays `no`. Past 2000 commits on the
   default branch since the merge base, when git fails or times out, or when a change of the
   branch has no patch-id, MERGED is `?`, never `no`. Patch-ids are kept in `~/.herdrmap/cache/patch_ids.json` (by commit, so they never go
-  stale), which makes repeat runs fast.
+  stale), which makes repeat runs fast. So are merge bases, ancestry, AHEAD counts and settled
+  squash verdicts, in `~/.herdrmap/cache/commit_facts.json` (by the commits they name; not for
+  shallow repositories or ones with grafts or replace refs). Uncommitted files are always read
+  live, and `worktree rm` reads everything live.
 - With `--check-prs`, a merged GitHub pull request for the branch also counts (`yes (PR)`),
   but only when the pull request's head commit is the tip or comes after it: a branch name
   re-used for new work stays unmerged. This asks

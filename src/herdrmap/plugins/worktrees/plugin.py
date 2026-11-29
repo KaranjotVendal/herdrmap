@@ -10,8 +10,13 @@ import typer
 from herdrmap.core.models import Badge, BadgeTone, PluginContribution, Settings, Terminal
 from herdrmap.data.app_worktrees import app_worktree_folder
 from herdrmap.plugins.worktrees.cli import create_command_group
+from herdrmap.plugins.worktrees.commit_facts import (
+    CommitFactCache,
+    default_commit_fact_cache_path,
+)
 from herdrmap.plugins.worktrees.fetch_record import FetchRecord, default_fetch_record_path
 from herdrmap.plugins.worktrees.inventory import (
+    WorktreeListings,
     app_worktree_checkouts,
     describe_scans,
     discover_repositories,
@@ -69,6 +74,7 @@ class WorktreePlugin:
         size_cache_path: Path | None = None,
         fetch_record_path: Path | None = None,
         patch_id_cache_path: Path | None = None,
+        commit_fact_cache_path: Path | None = None,
         gh_binary: str = "gh",
         contribution_ttl: float = CONTRIBUTION_TTL_SECONDS,
         clock: Callable[[], float] = time.monotonic,
@@ -80,6 +86,9 @@ class WorktreePlugin:
         self._size_cache_path = size_cache_path
         self._fetch_record_path = fetch_record_path
         self._patch_ids = PatchIdCache(patch_id_cache_path or default_patch_id_cache_path())
+        self._commit_facts = CommitFactCache(
+            commit_fact_cache_path or default_commit_fact_cache_path()
+        )
         self._gh_binary = gh_binary
         self._contribution_ttl = contribution_ttl
         self._clock = clock
@@ -112,14 +121,24 @@ class WorktreePlugin:
         return PluginContribution.model_validate({"extras": extras, "badges": badges})
 
     def _owned_worktrees(self, terminals: list[Terminal]) -> list[Worktree]:
-        scans = scan_repositories(discover_repositories(terminals, [], live_only=False), terminals)
-        paths = owned_paths(scans)
+        # The worktree lists decide whether the last answer can be reused; the default branch,
+        # the status and the merge state are read only when it cannot. Facts fixed by commit
+        # ids come from the commit fact cache; the status is read live.
+        listings = WorktreeListings()
+        common_dirs = discover_repositories(terminals, [], live_only=False, listings=listings)
+        paths = owned_paths(common_dirs, terminals, listings)
         with self._cache_lock:
             now = self._clock()
             if paths == self._cached_paths and now - self._cached_at < self._contribution_ttl:
                 return self._cached_worktrees
-        worktrees = describe_scans(scans, owned_only=True, patch_ids=self._patch_ids)
+        scans = scan_repositories(
+            common_dirs, terminals, listings=listings, history=self._commit_facts
+        )
+        worktrees = describe_scans(
+            scans, owned_only=True, patch_ids=self._patch_ids, commit_facts=self._commit_facts
+        )
         self._patch_ids.save()
+        self._commit_facts.save()
         with self._cache_lock:
             self._cached_paths, self._cached_at, self._cached_worktrees = paths, now, worktrees
         return worktrees
@@ -136,6 +155,7 @@ class WorktreePlugin:
             checkouts=self._checkouts,
             size_cache=lambda: SizeCache(self._size_cache_path or default_size_cache_path()),
             patch_ids=lambda: self._patch_ids,
+            commit_facts=lambda: self._commit_facts,
             fetch_record=lambda: FetchRecord(
                 self._fetch_record_path or default_fetch_record_path()
             ),

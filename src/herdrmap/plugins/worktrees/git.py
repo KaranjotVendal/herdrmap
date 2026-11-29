@@ -1,7 +1,10 @@
 from __future__ import annotations
 
+import os
 import subprocess
+from dataclasses import dataclass, field
 from pathlib import Path
+from typing import Protocol
 
 from herdrmap.plugins.worktrees.models import DefaultBranch, GitWorktree
 from herdrmap.utils.logging import initialise_logger
@@ -42,6 +45,21 @@ _HEX_DIGITS = frozenset("0123456789abcdef")
 # `git status --porcelain -z` marks a renamed or copied entry with R or C; its old path
 # follows as the next NUL-separated field.
 _RENAME_STATUS_LETTERS = frozenset("RC")
+_GIT_ENTRY = ".git"
+_GIT_FILE_PREFIX = "gitdir:"
+_COMMON_DIR_FILE = "commondir"
+_REFTABLE_FOLDER = "reftable"
+# What makes a folder look like a git folder to git's own discovery (a bare repository).
+_GIT_FOLDER_MARKERS = ("HEAD", "objects", "refs")
+# Environment that changes how git finds a repository from a folder: with any of them set,
+# every folder is asked of git itself.
+_DISCOVERY_ENVIRONMENT = (
+    "GIT_DIR",
+    "GIT_WORK_TREE",
+    "GIT_COMMON_DIR",
+    "GIT_CEILING_DIRECTORIES",
+    "GIT_DISCOVERY_ACROSS_FILESYSTEM",
+)
 
 
 def _run(
@@ -88,6 +106,143 @@ def _output(args: list[str]) -> str | None:
 
 def _repository(common_dir: Path) -> list[str]:
     return ["--git-dir", str(common_dir)]
+
+
+class History(Protocol):
+    # Answers about commits that are fixed by the commits they name (merge bases and
+    # ancestry): LIVE_HISTORY asks git every time; a cache can answer from what it kept.
+    def merge_base(self, common: Path, tip: str, base: str) -> str | None: ...
+
+    def is_ancestor(self, common: Path, commit: str, descendant: str) -> bool: ...
+
+
+class LiveHistory:
+    def merge_base(self, common: Path, tip: str, base: str) -> str | None:
+        return merge_base(common, tip, base)
+
+    def is_ancestor(self, common: Path, commit: str, descendant: str) -> bool:
+        return is_ancestor(common, commit, descendant)
+
+
+LIVE_HISTORY = LiveHistory()
+
+
+@dataclass(frozen=True)
+class DiskDiscovery:
+    # What the files on disk say about the repository holding a folder. `checked` False:
+    # they cannot settle it, ask git. Checked with no `common`: no repository holds it.
+    # Checked with `common`: the checkout at `top_level` names that common git folder, which
+    # the caller still confirms against the repository's own worktree list.
+    checked: bool
+    top_level: Path | None = None
+    common: Path | None = None
+
+
+_ASK_GIT = DiskDiscovery(checked=False)
+
+
+def _kind(path: Path) -> str | None:
+    # "folder", "file" or "absent" (symlinks followed); None when it cannot be read.
+    try:
+        path.stat()
+    except FileNotFoundError, NotADirectoryError:
+        return "absent"
+    except OSError:
+        return None
+    if path.is_dir():
+        return "folder"
+    return "file" if path.is_file() else None
+
+
+def _owned_by_this_user(*paths: Path) -> bool:
+    # git refuses a repository another user owns (safe.directory); such a folder is asked of
+    # git rather than read here.
+    user = os.geteuid()
+    if user == 0:
+        return False
+    try:
+        return all(path.stat().st_uid == user for path in paths)
+    except OSError:
+        return False
+
+
+def _may_be_git_folder(folder: Path) -> bool:
+    return any(_kind(folder / marker) != "absent" for marker in _GIT_FOLDER_MARKERS)
+
+
+def _git_folder_of(entry: Path, kind: str) -> Path | None:
+    # The git folder a .git entry stands for: the folder itself, or the one its
+    # "gitdir: <path>" line names (relative to the folder holding it).
+    if kind == "folder":
+        return entry
+    try:
+        line = entry.read_text(encoding="utf-8").strip()
+    except OSError, UnicodeDecodeError:
+        return None
+    if not line.startswith(_GIT_FILE_PREFIX):
+        return None
+    target = Path(line.removeprefix(_GIT_FILE_PREFIX).strip())
+    return target if target.is_absolute() else entry.parent / target
+
+
+def _common_of(git_folder: Path) -> Path | None:
+    # A worktree's git folder names the shared one in its commondir file; a main or
+    # submodule git folder is its own.
+    common_file = git_folder / _COMMON_DIR_FILE
+    kind = _kind(common_file)
+    if kind == "absent":
+        return git_folder.resolve()
+    if kind != "file":
+        return None
+    try:
+        named = Path(common_file.read_text(encoding="utf-8").strip())
+    except OSError, UnicodeDecodeError:
+        return None
+    return (named if named.is_absolute() else git_folder / named).resolve()
+
+
+def discover_on_disk(folder: Path) -> DiskDiscovery:
+    # Reads the files git's own discovery reads (the nearest .git above the folder, its
+    # gitdir line and commondir file) instead of running git. Anything unusual is left to git:
+    # a discovery environment variable, a parent folder on another device than the folder,
+    # a folder that may itself be a git folder, a .git that is not plainly a repository, or
+    # files another user owns. On macOS /Users and / are different devices, so a folder in
+    # no repository there walks up to / and falls back to `git rev-parse`.
+    if any(name in os.environ for name in _DISCOVERY_ENVIRONMENT):
+        return _ASK_GIT
+    try:
+        start = folder.resolve()
+        device = start.stat().st_dev
+    except OSError:
+        return _ASK_GIT
+    for candidate in (start, *start.parents):
+        try:
+            # Another device on the way up (git stops there): ask `git rev-parse`.
+            if candidate.stat().st_dev != device:
+                return _ASK_GIT
+        except OSError:
+            return _ASK_GIT
+        entry = candidate / _GIT_ENTRY
+        kind = _kind(entry)
+        if kind is None:
+            return _ASK_GIT
+        if kind == "absent":
+            if _may_be_git_folder(candidate):
+                return _ASK_GIT
+            continue
+        git_folder = _git_folder_of(entry, kind)
+        common = _common_of(git_folder) if git_folder is not None else None
+        if (
+            git_folder is None
+            or common is None
+            or _kind(git_folder / "HEAD") != "file"
+            or _kind(common / "objects") != "folder"
+            or _kind(common / "refs") != "folder"
+            or not _owned_by_this_user(candidate, entry, git_folder)
+        ):
+            return _ASK_GIT
+        return DiskDiscovery(checked=True, top_level=candidate, common=common)
+    return DiskDiscovery(checked=True)
 
 
 def top_level(folder: Path) -> Path | None:
@@ -200,6 +355,60 @@ def _ref_tips(common: Path, refs: list[str]) -> dict[str, str] | None:
     return tips
 
 
+@dataclass(frozen=True)
+class RepositoryRefs:
+    # One read of every local branch and remote-tracking ref: its commit, and the target of
+    # each symbolic one ("" for a ref that is not symbolic).
+    tips: dict[str, str] = field(default_factory=dict)
+    symbolic: dict[str, str] = field(default_factory=dict)
+
+    def tips_of(self, refs: list[str]) -> dict[str, str]:
+        return {ref: self.tips[ref] for ref in refs if ref in self.tips}
+
+    def branch_tip(self, branch: str) -> str | None:
+        return self.tips.get(branch_ref(branch))
+
+
+def repository_refs(common: Path) -> RepositoryRefs | None:
+    # All of refs/heads and refs/remotes in one for-each-ref; None when git cannot tell.
+    output = _output(
+        [
+            *_read_repository(common),
+            "for-each-ref",
+            "--format=%(objectname) %(refname) %(symref)",
+            _LOCAL_BRANCH_PREFIX,
+            _REMOTES_PREFIX,
+        ]
+    )
+    if output is None:
+        return None
+    tips: dict[str, str] = {}
+    symbolic: dict[str, str] = {}
+    for line in output.splitlines():
+        commit, _separator, rest = line.partition(" ")
+        ref, _separator, target = rest.partition(" ")
+        if commit and ref:
+            tips[ref] = commit
+            symbolic[ref] = target
+    return RepositoryRefs(tips=tips, symbolic=symbolic)
+
+
+def _remote_head(common: Path, refs: RepositoryRefs | None) -> str | None:
+    # origin/HEAD's target ref. A symbolic ref is only ever a loose file (packed-refs holds
+    # none), so when the refs read shows none and there is no such file, git has none either;
+    # a dangling one (its target gone, so for-each-ref leaves it out) is asked of git.
+    if refs is not None:
+        if _REMOTE_HEAD in refs.symbolic:
+            return refs.symbolic[_REMOTE_HEAD] or None
+        if (
+            _kind(common / _REMOTE_HEAD) == "absent"
+            and _kind(common / _REFTABLE_FOLDER) == "absent"
+        ):
+            return None
+    output = _output([*_read_repository(common), "symbolic-ref", "-q", _REMOTE_HEAD])
+    return output.strip() if output and output.strip() else None
+
+
 def remotes(common: Path) -> list[str] | None:
     output = _output([*_read_repository(common), "remote"])
     return [line for line in output.splitlines() if line] if output is not None else None
@@ -217,7 +426,7 @@ def short_ref(ref: str) -> str:
     return ref.removeprefix(_LOCAL_BRANCH_PREFIX).removeprefix(_REMOTES_PREFIX)
 
 
-def _newest_refs(common: Path, tips: dict[str, str]) -> list[str]:
+def _newest_refs(history: History, common: Path, tips: dict[str, str]) -> list[str]:
     # The refs (in preference order) that no other one contains: when one is an ancestor of
     # another, only the descendant is kept; refs at the same commit count once.
     kept: list[str] = []
@@ -225,14 +434,14 @@ def _newest_refs(common: Path, tips: dict[str, str]) -> list[str]:
         if any(tips[other] == commit for other in kept):
             continue
         others = [other for other in tips if tips[other] != commit]
-        if any(is_ancestor(common, commit, tips[other]) for other in others):
+        if any(history.is_ancestor(common, commit, tips[other]) for other in others):
             continue
         kept.append(ref)
     return kept
 
 
 def _related_refs(
-    common: Path, tips: dict[str, str], name: str
+    history: History, common: Path, tips: dict[str, str], name: str
 ) -> tuple[dict[str, str], dict[str, str]]:
     # The candidates that share history with the anchor: origin's remote-tracking branch when
     # it exists, else the local branch, else the first candidate. An upstream remote (or a
@@ -245,26 +454,45 @@ def _related_refs(
     related: dict[str, str] = {}
     unrelated: dict[str, str] = {}
     for ref, commit in tips.items():
-        shares_history = ref == anchor or merge_base(common, commit, tips[anchor]) != ""
+        shares_history = ref == anchor or history.merge_base(common, commit, tips[anchor]) != ""
         (related if shares_history else unrelated)[ref] = commit
     return related, unrelated
 
 
-def default_branch(common: Path, known_remotes: list[str] | None = None) -> DefaultBranch | None:
+def _may_hold(refs: RepositoryRefs, name: str, remote_names: list[str]) -> bool:
+    # Whether any candidate ref of the default branch `name` exists, before reading the
+    # upstream remote's name from the config.
+    return branch_ref(name) in refs.tips or any(
+        f"{_REMOTES_PREFIX}{remote}/{name}" in refs.tips for remote in [*remote_names, _ORIGIN]
+    )
+
+
+def default_branch(
+    common: Path,
+    known_remotes: list[str] | None = None,
+    *,
+    refs: RepositoryRefs | None = None,
+    history: History | None = None,
+) -> DefaultBranch | None:
     # origin/HEAD's branch, else main, else master. Its candidate refs are the remote-tracking
     # branch of the local branch's upstream remote, origin's, and the local branch, in that
     # order of preference; `refs` keeps those that exist, share history with origin's (or,
     # without it, the local branch) and that no other candidate contains (two when they have
     # diverged). The newest of the others, which hold an unrelated project, are kept in
-    # `unrelated_tips`. Never fetches.
+    # `unrelated_tips`. Never fetches. The refs are read once (or given, already read), and
+    # merge bases and ancestry go through `history` (git itself unless a cache is given).
     remote_list = known_remotes if known_remotes is not None else (remotes(common) or [])
-    remote_head = _output([*_read_repository(common), "symbolic-ref", "-q", _REMOTE_HEAD])
+    repository_ref_tips = refs if refs is not None else repository_refs(common)
+    reader = history if history is not None else LIVE_HISTORY
+    remote_head = _remote_head(common, repository_ref_tips)
     names = (
-        [remote_head.strip().removeprefix(f"{_REMOTES_PREFIX}{_ORIGIN}/")]
-        if remote_head and remote_head.strip()
+        [remote_head.removeprefix(f"{_REMOTES_PREFIX}{_ORIGIN}/")]
+        if remote_head
         else list(_FALLBACK_DEFAULT_BRANCHES)
     )
     for name in names:
+        if repository_ref_tips is None or not _may_hold(repository_ref_tips, name, remote_list):
+            continue
         candidate_remotes = [
             remote
             for remote in (_upstream_remote(common, name, remote_list), _ORIGIN)
@@ -278,19 +506,17 @@ def default_branch(common: Path, known_remotes: list[str] | None = None) -> Defa
                 ]
             )
         )
-        tips = _ref_tips(common, candidates)
+        tips = repository_ref_tips.tips_of(candidates)
         if not tips:
             continue
-        ordered, unrelated = _related_refs(
-            common, {ref: tips[ref] for ref in candidates if ref in tips}, name
-        )
-        refs = _newest_refs(common, ordered)
-        unrelated_refs = _newest_refs(common, unrelated) if unrelated else []
+        ordered, unrelated = _related_refs(reader, common, tips, name)
+        kept_refs = _newest_refs(reader, common, ordered)
+        unrelated_refs = _newest_refs(reader, common, unrelated) if unrelated else []
         return DefaultBranch(
             name=name,
-            refs=refs,
-            tips={ref: ordered[ref] for ref in refs},
-            compared_to=short_ref(refs[0]),
+            refs=kept_refs,
+            tips={ref: ordered[ref] for ref in kept_refs},
+            compared_to=short_ref(kept_refs[0]),
             unrelated_tips={ref: unrelated[ref] for ref in unrelated_refs},
             tracking_remotes=[
                 remote
@@ -315,9 +541,44 @@ def commits_ahead(common: Path, tip: str, base_refs: list[str]) -> list[str] | N
     return [line for line in output.splitlines() if line] if output is not None else None
 
 
-def is_ancestor(common: Path, tip: str, ref: str) -> bool:
+def ancestry(common: Path, tip: str, ref: str) -> bool | None:
+    # Whether `tip` is `ref` or one of its ancestors; None when git cannot tell (it exits
+    # with neither 0 nor 1).
     completed = _run([*_read_repository(common), "merge-base", "--is-ancestor", tip, ref])
-    return completed is not None and completed.returncode == 0
+    if completed is None or completed.returncode not in {0, 1}:
+        return None
+    return completed.returncode == 0
+
+
+def is_ancestor(common: Path, tip: str, ref: str) -> bool:
+    # False also when git cannot tell.
+    return ancestry(common, tip, ref) is True
+
+
+def ahead_counts(common: Path, branches: list[str], base: str) -> dict[str, tuple[str, int]] | None:
+    # For each of the local `branches` that exists: (its commit, how many of its commits are
+    # not on `base`), all in one for-each-ref (%(ahead-behind:), git 2.41 or later). None when
+    # git cannot tell; the caller then counts each branch on its own.
+    if not branches:
+        return {}
+    output = _output(
+        [
+            *_read_repository(common),
+            "for-each-ref",
+            f"--format=%(objectname) %(refname) %(ahead-behind:{base})",
+            *(branch_ref(branch) for branch in branches),
+        ]
+    )
+    if output is None:
+        return None
+    counts: dict[str, tuple[str, int]] = {}
+    wanted = {branch_ref(branch): branch for branch in branches}
+    for line in output.splitlines():
+        parts = line.split(" ")
+        if len(parts) != 4 or parts[1] not in wanted or not parts[2].isdigit():
+            continue
+        counts[wanted[parts[1]]] = (parts[0], int(parts[2]))
+    return counts
 
 
 def merge_base(common: Path, tip: str, base: str) -> str | None:

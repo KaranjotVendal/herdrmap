@@ -62,6 +62,10 @@ All notable changes to this project are recorded here. The format follows
 
 ### Changed
 
+- Building the map is faster, with the same output (JSON stays version 3): each session
+  folder's git branch read and folder check run concurrently (`GIT_READ_WORKERS`, 8), one
+  read per distinct folder, while the Inbox attention lookup runs at the same time instead of
+  after; `map`, `show` and the page all gain.
 - The JSON shape is documented as a public contract: changes are additive within a version,
   and a version bump is announced here.
 - `worktree rm` writes git's messages and its own failure messages terminal-safe too.
@@ -158,6 +162,10 @@ All notable changes to this project are recorded here. The format follows
 
 ### Added
 
+- `map` and `show` take `--no-extras`, which skips plugin contributions for the run (no
+  plugin's `contribute` is called), so a caller that needs only sessions and projects gets the
+  map without the worktree scan. Additive: every session keeps its `extras` key, empty, and
+  the JSON stays version 3. Plugin commands still load.
 - `worktree ls` fetches each repository before reading merges, so squash merges made on the
   remote since the last fetch are found. Only the default branch, only from the remotes it is
   compared with (`git --git-dir <repo> fetch --no-tags --no-recurse-submodules --no-prune

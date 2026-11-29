@@ -2,8 +2,10 @@ from __future__ import annotations
 
 import json
 import logging
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import Any
 
 import pytest
 import typer
@@ -201,6 +203,40 @@ def test_show_json_carries_plugin_extras() -> None:
     result = CliRunner().invoke(_app(FakePlugin()), ["show", "t48", "--json"])
 
     assert json.loads(result.stdout)["session"]["extras"] == {"tagger": {"tag": "tag-t48"}}
+
+
+@pytest.mark.parametrize(
+    "arguments, sessions_of",
+    [
+        (["map", "--json"], lambda document: document["projects"][0]["sessions"]),
+        (["show", "t48", "--json"], lambda document: [document["session"]]),
+    ],
+    ids=["map", "show"],
+)
+def test_no_extras_calls_no_plugin_and_leaves_extras_empty(
+    arguments: list[str], sessions_of: Callable[[dict[str, Any]], list[dict[str, Any]]]
+) -> None:
+    plugin = FakePlugin()
+
+    result = CliRunner().invoke(_app(plugin), [*arguments, "--no-extras"])
+
+    assert result.exit_code == 0
+    assert plugin.seen == []
+    document = json.loads(result.stdout)
+    assert document["version"] == 3
+    assert all(session["extras"] == {} for session in sessions_of(document))
+
+
+@pytest.mark.parametrize(
+    "arguments", [["map", "--json"], ["show", "t48", "--json"]], ids=["map", "show"]
+)
+def test_without_no_extras_the_plugin_is_called_once(arguments: list[str]) -> None:
+    plugin = FakePlugin()
+
+    result = CliRunner().invoke(_app(plugin), arguments)
+
+    assert result.exit_code == 0
+    assert plugin.seen == [["t7", "t48"]]
 
 
 def test_a_plugin_that_fails_is_skipped_and_the_map_still_prints() -> None:

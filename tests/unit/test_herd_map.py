@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import logging
+import threading
+from collections import Counter
 from pathlib import Path
 
 import pytest
@@ -12,11 +14,12 @@ from herdrmap_fakes import (
     make_terminal,
 )
 
-from herdrmap.backend.herd_map import build_map, read_map
+from herdrmap.backend.herd_map import build_map, read_map, thread_links
 from herdrmap.core.models import (
     AgentStatus,
     Attention,
     FolderProblem,
+    HerdMap,
     NeedsYouReason,
     Place,
     SessionRole,
@@ -24,6 +27,7 @@ from herdrmap.core.models import (
     TerminalState,
     ThreadLink,
 )
+from herdrmap.utils.config import GIT_READ_WORKERS
 
 
 def _write_workset(folder: Path, stream: str, goal: str) -> None:
@@ -46,7 +50,7 @@ def test_the_branch_is_read_once_per_folder_of_live_local_agent_sessions() -> No
 
     herd_map = build_map(terminals, branch_reader, include_other=True)
 
-    assert branch_reader.calls == [shared, Path("/home/dev/docs-site")]
+    assert Counter(branch_reader.calls) == Counter([shared, Path("/home/dev/docs-site")])
     assert [session.branch for session in herd_map.projects[0].sessions] == ["main", "main"]
 
 
@@ -387,3 +391,149 @@ def test_folders_are_not_checked_unless_asked() -> None:
 
     assert branch_reader.checked == []
     assert herd_map.standalone[0].folder_problem is None
+
+
+# Long enough that a correct run never trips it; a serial read instead waits this long at the
+# barrier, which then breaks and fails the test.
+_BARRIER_TIMEOUT_SECONDS = 2.0
+
+
+def _folders(count: int) -> list[Path]:
+    return [Path(f"/home/dev/acme-shop-{index}") for index in range(count)]
+
+
+@pytest.mark.parametrize("reads", ["branch", "check"])
+def test_folders_are_read_concurrently(reads: str) -> None:
+    # The barrier passes only when GIT_READ_WORKERS reads are in flight at once; read one after
+    # another, the first read times out and the map fails. With one worker it would pass
+    # vacuously.
+    assert GIT_READ_WORKERS > 1
+    folders = _folders(GIT_READ_WORKERS)
+    barrier = threading.Barrier(GIT_READ_WORKERS, timeout=_BARRIER_TIMEOUT_SECONDS)
+    branch_reader = (
+        FakeBranchReader(branches=dict.fromkeys(folders, "main"), branch_barrier=barrier)
+        if reads == "branch"
+        else FakeBranchReader(
+            problems=dict.fromkeys(folders, FolderProblem.MISSING),
+            check_barrier=barrier,
+        )
+    )
+    terminals = [make_terminal(f"t{index}", cwd=folder) for index, folder in enumerate(folders)]
+
+    herd_map = build_map(terminals, branch_reader, include_other=False, check_folders=True)
+
+    if reads == "branch":
+        assert [session.branch for session in herd_map.standalone] == ["main"] * len(folders)
+    else:
+        assert [session.folder_problem for session in herd_map.standalone] == [
+            FolderProblem.MISSING
+        ] * len(folders)
+
+
+def _mixed_terminals() -> list[Terminal]:
+    shop, docs, gone, plain = (
+        Path("/home/dev/acme-shop"),
+        Path("/home/dev/docs-site"),
+        Path("/home/dev/acme-shop-checkout"),
+        Path("/home/dev/scratch"),
+    )
+    return [
+        make_terminal("t7", name="lead", cwd=shop),
+        make_terminal("t30", cwd=plain),
+        make_terminal("t48", name="stream-checkout", cwd=gone, parent="t7"),
+        make_terminal("t31", cwd=shop, agent="zsh", status=AgentStatus.NONE),
+        make_terminal("t49", name="stream-docs", cwd=docs, parent="t7"),
+        make_terminal("t50", cwd=shop, parent="t48"),
+        make_terminal("build-box/t3", cwd=docs, machine="build-box", parent="t7"),
+        make_terminal("t51", cwd=gone),
+    ]
+
+
+def test_the_concurrent_map_matches_a_folder_by_folder_read_in_order() -> None:
+    shop, docs, gone = (
+        Path("/home/dev/acme-shop"),
+        Path("/home/dev/docs-site"),
+        Path("/home/dev/acme-shop-checkout"),
+    )
+    branch_reader = FakeBranchReader(
+        branches={shop: "main", docs: "docs-refresh"}, problems={gone: FolderProblem.MISSING}
+    )
+
+    herd_map = build_map(_mixed_terminals(), branch_reader, include_other=True, check_folders=True)
+
+    assert _rows(herd_map) == [
+        ("t7", "main", None),
+        ("t48", None, FolderProblem.MISSING),
+        ("t50", "main", None),
+        ("t49", "docs-refresh", None),
+        ("build-box/t3", None, None),
+        ("t30", None, None),
+        ("t51", None, FolderProblem.MISSING),
+        ("t31", None, None),
+    ]
+    # Each distinct folder is read once, and only a folder without a branch is checked.
+    assert Counter(branch_reader.calls) == Counter([shop, Path("/home/dev/scratch"), gone, docs])
+    assert branch_reader.checked.count(gone) == 1
+    assert Counter(branch_reader.checked) == Counter([Path("/home/dev/scratch"), gone])
+
+
+def _rows(herd_map: HerdMap) -> list[tuple[str, str | None, FolderProblem | None]]:
+    return [
+        (session.address, session.branch, session.folder_problem)
+        for session in [
+            *(session for project in herd_map.projects for session in project.sessions),
+            *herd_map.standalone,
+            *herd_map.other,
+        ]
+    ]
+
+
+def test_a_folder_read_that_raises_fails_the_map_with_its_error() -> None:
+    shop, gone = Path("/home/dev/acme-shop"), Path("/home/dev/acme-shop-checkout")
+    failure = RuntimeError("git broke")
+    branch_reader = FakeBranchReader(branches={shop: "main"}, failing={gone}, failure=failure)
+    terminals = [make_terminal("t7", cwd=shop), make_terminal("t48", cwd=gone, parent="t7")]
+
+    with pytest.raises(RuntimeError) as raised:
+        build_map(terminals, branch_reader, include_other=False)
+
+    assert raised.value is failure
+
+
+def test_attention_is_read_while_the_folders_are_read() -> None:
+    # One branch read and the attention read meet at a two-party barrier: it passes only when
+    # both are in flight at once.
+    shop = Path("/home/dev/acme-shop")
+    barrier = threading.Barrier(2, timeout=_BARRIER_TIMEOUT_SECONDS)
+    source = FakeAttentionSource(
+        attention={"msg_01A": Attention(open_questions=1, actions=0)}, barrier=barrier
+    )
+    branch_reader = FakeBranchReader(branches={shop: "main"}, branch_barrier=barrier)
+
+    herd_map = read_map(
+        FakeTerminalHost(terminals=[make_terminal("t30", cwd=shop, inbox_thread="msg_01A")]),
+        branch_reader,
+        include_other=False,
+        attention_source=source,
+    )
+
+    session = herd_map.standalone[0]
+    assert (session.branch, session.attention, session.needs_you) == (
+        "main",
+        Attention(open_questions=1, actions=0),
+        NeedsYouReason.OPEN_QUESTION,
+    )
+
+
+def test_attention_is_asked_for_the_links_of_the_finished_map() -> None:
+    shop = Path("/home/dev/acme-shop")
+    source = FakeAttentionSource()
+
+    herd_map = read_map(
+        FakeTerminalHost(terminals=_linked_project(shop)),
+        FakeBranchReader(),
+        include_other=True,
+        attention_source=source,
+    )
+
+    assert source.calls == [thread_links(herd_map)]

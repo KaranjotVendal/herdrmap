@@ -16,6 +16,7 @@ from herdrmap.data.plannotator import (
     attention_from_listing,
     attention_from_thread,
 )
+from herdrmap.utils.config import ATTENTION_READ_WORKERS
 
 
 def _listing(*threads: object) -> str:
@@ -271,7 +272,7 @@ def test_by_id_reads_share_one_deadline_and_stop_after_a_timeout(tmp_path: Path)
     )
     links = [
         ThreadLink(thread_id=f"msg_01T{idx}", folder=Path("/home/dev/acme-shop"))
-        for idx in range(8)
+        for idx in range(ATTENTION_READ_WORKERS * 2)
     ]
     timeout = 1.0
     source = PlannotatorAttentionSource(binary=str(stand_in), timeout=timeout)
@@ -281,9 +282,10 @@ def test_by_id_reads_share_one_deadline_and_stop_after_a_timeout(tmp_path: Path)
     elapsed = time.monotonic() - started
 
     assert attention == {}
-    # Four workers start four reads; all time out at the shared deadline and no others start.
+    # Twice as many threads as workers: each worker starts one read, all time out at the shared
+    # deadline, and no others start.
     by_id_calls = calls.read_text().splitlines() if calls.exists() else []
-    assert len(by_id_calls) <= 4
+    assert len(by_id_calls) <= ATTENTION_READ_WORKERS
     assert elapsed < timeout * 2.5
 
 

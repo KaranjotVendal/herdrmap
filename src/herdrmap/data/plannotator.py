@@ -11,14 +11,17 @@ from pathlib import Path
 from typing import NamedTuple
 
 from herdrmap.core.models import Attention, ThreadLink
-from herdrmap.utils.config import ATTENTION_BACKOFF_SECONDS, ATTENTION_READ_TIMEOUT_SECONDS
+from herdrmap.utils.config import (
+    ATTENTION_BACKOFF_SECONDS,
+    ATTENTION_READ_TIMEOUT_SECONDS,
+    ATTENTION_READ_WORKERS,
+)
 from herdrmap.utils.logging import initialise_logger
 
 logger = initialise_logger(__name__)
 
 _PLANNOTATOR_BINARY = "plannotator"
 _READ_THREAD_ARGUMENTS = ("inbox", "call", "read_thread")
-_READ_WORKERS = 4
 # The one message a by-id read asks for: only the thread's header is used. Its open_questions
 # covers the whole thread (questions asked in older messages too), whatever the limit.
 _READ_BY_ID_LIMIT = 1
@@ -165,7 +168,7 @@ class PlannotatorAttentionSource:
             for folder in dict.fromkeys(link.folder for link in links)
             if not self._backing_off(_folder_key(folder), f"folder {folder}")
         ]
-        workers = min(_READ_WORKERS, max(len(folders), len(wanted), 1))
+        workers = min(ATTENTION_READ_WORKERS, max(len(folders), len(wanted), 1))
         with ThreadPoolExecutor(max_workers=workers) as executor:
             read_folder = partial(self._read_folder, run_generation=run_generation)
             readings = dict(zip(folders, executor.map(read_folder, folders), strict=True))

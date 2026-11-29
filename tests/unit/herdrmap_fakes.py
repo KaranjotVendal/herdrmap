@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import logging
+import threading
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -121,29 +122,46 @@ class FakeTerminalHost:
 @dataclass
 class FakeBranchReader:
     # Branches and folder problems by folder (None for any other folder); records every folder
-    # it is asked about, for each.
+    # it is asked about, for each, in the order asked. With `branch_barrier` (or
+    # `check_barrier`) each branch read (or folder check) waits there first, so the reads pass
+    # only when the barrier's parties are in flight at once; a barrier that times out raises
+    # threading.BrokenBarrierError. `failing` folders raise `failure` on their branch read.
     branches: dict[Path, str] = field(default_factory=dict)
     problems: dict[Path, FolderProblem] = field(default_factory=dict)
     calls: list[Path] = field(default_factory=list)
     checked: list[Path] = field(default_factory=list)
+    branch_barrier: threading.Barrier | None = None
+    check_barrier: threading.Barrier | None = None
+    failing: set[Path] = field(default_factory=set)
+    failure: Exception = field(default_factory=lambda: RuntimeError("git broke"))
 
     def current_branch(self, folder: Path) -> str | None:
         self.calls.append(folder)
+        if self.branch_barrier is not None:
+            self.branch_barrier.wait()
+        if folder in self.failing:
+            raise self.failure
         return self.branches.get(folder)
 
     def folder_problem(self, folder: Path) -> FolderProblem | None:
         self.checked.append(folder)
+        if self.check_barrier is not None:
+            self.check_barrier.wait()
         return self.problems.get(folder)
 
 
 @dataclass
 class FakeAttentionSource:
-    # Attention by thread id; records every list of links asked about.
+    # Attention by thread id; records every list of links asked about. With `barrier` each read
+    # waits there first, as FakeBranchReader's barriers do.
     attention: dict[str, Attention] = field(default_factory=dict)
     calls: list[list[ThreadLink]] = field(default_factory=list)
+    barrier: threading.Barrier | None = None
 
     def thread_attention(self, links: list[ThreadLink]) -> dict[str, Attention]:
         self.calls.append(list(links))
+        if self.barrier is not None:
+            self.barrier.wait()
         return {
             link.thread_id: self.attention[link.thread_id]
             for link in links

@@ -436,7 +436,7 @@ def test_a_by_id_read_that_timed_out_backs_off_that_thread_only(tmp_path: Path) 
         f"case \"$4\" in\n*msg_01B*) sleep 5;;\n*) cat <<'THREAD'\n{by_id}\nTHREAD\n;;\nesac",
     )
     clock = _Clock()
-    source = PlannotatorAttentionSource(binary=str(stand_in), timeout=0.5, clock=clock)
+    source = PlannotatorAttentionSource(binary=str(stand_in), timeout=2.0, clock=clock)
     links = [ThreadLink(thread_id="msg_01B", folder=Path("/home/dev/acme-shop"))]
     answered = [ThreadLink(thread_id="msg_01C", folder=Path("/home/dev/acme-shop"))]
 

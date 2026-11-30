@@ -80,6 +80,26 @@ def folder_verdict(facts: FolderFacts) -> tuple[FolderVerdict, FolderReason | No
     return FolderVerdict.SAFE, None
 
 
+def with_ignored_files(
+    verdict: FolderVerdict, reason: FolderReason | None, precious: list[str] | None
+) -> tuple[FolderVerdict, FolderReason | None]:
+    # The verdict of a folder judged without its ignored files (Reads.ignored off), once they
+    # are read: only a safe one can change, to ask (precious files) or keep: unknown (git could
+    # not read them), by the rows of folder_verdict.
+    if verdict is not FolderVerdict.SAFE:
+        return verdict, reason
+    return folder_verdict(
+        FolderFacts(
+            in_use=False,
+            is_main=False,
+            missing=False,
+            uncommitted=0,
+            unpushed=0,
+            precious_ignored=precious,
+        )
+    )
+
+
 def needs_ignored_files(facts: FolderFacts) -> bool:
     # Ignored files are read only for a folder that would be safe without them: for any other,
     # a row above "ask" decides, so reading them could change nothing.

@@ -286,7 +286,8 @@ def test_worktree_rm_reads_live_and_ignores_the_commit_fact_cache(tmp_path: Path
     unmerged = worktrees["unmerged"]
     tip = git(shop, "rev-parse", "refs/heads/unmerged-work").strip()
     main = git(shop, "rev-parse", "refs/heads/main").strip()
-    # A cache that says, wrongly, that the unmerged branch is merged into main.
+    # A cache that says, wrongly, that the unmerged branch is merged into main: read, it would
+    # make the branch done and so its folder's commits count as nothing unpushed.
     cache_file = tmp_path / "cache" / "commit_facts.json"
     cache_file.parent.mkdir(parents=True)
     poisoned = {
@@ -310,6 +311,8 @@ def test_worktree_rm_reads_live_and_ignores_the_commit_fact_cache(tmp_path: Path
     result = CliRunner().invoke(app, ["worktree", "rm", str(unmerged)], input="y\n")
 
     assert result.exit_code == 7
+    assert "keep: unpushed" in result.stderr
+    assert "Unpushed commits: 1" in result.stdout
     assert "unmerged work" in result.stdout
     assert unmerged.is_dir()
     assert json.loads(cache_file.read_text()) == poisoned

@@ -1,31 +1,40 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Mapping
+from datetime import UTC, datetime
 from pathlib import Path
 
 from herdrmap.core.models import Terminal, TerminalState
 from herdrmap.plugins.worktrees import git
 from herdrmap.plugins.worktrees.fetch import RefreshFailure, refresh_repository
 from herdrmap.plugins.worktrees.fetch_record import FetchRecord
+from herdrmap.plugins.worktrees.ignored import precious_paths
 from herdrmap.plugins.worktrees.inventory import (
+    RemovalRead,
+    VerdictSettings,
     WorktreeListings,
     comparison_for,
     configured_trunks,
     discover_repositories,
     is_inside,
     local_folder,
-    worktrees_of,
+    read_for_removal,
 )
 from herdrmap.plugins.worktrees.models import (
+    FolderReason,
+    FolderVerdict,
     GitWorktree,
     MergedBy,
     Owner,
+    PreciousFile,
     RemovalOutcome,
     RemovalPlan,
     RemovalRefusal,
     Worktree,
 )
+from herdrmap.plugins.worktrees.sizes import measure_within
 from herdrmap.plugins.worktrees.squash import PatchIdCache
+from herdrmap.plugins.worktrees.verdicts import with_ignored_files
 from herdrmap.utils.logging import initialise_logger
 
 logger = initialise_logger(__name__)
@@ -61,23 +70,29 @@ def _find_worktree(
     terminals: list[Terminal],
     roots: list[Path],
     checkouts: list[Path],
-    patch_ids: PatchIdCache,
     trunks: Mapping[Path, str] | None,
-) -> Worktree | None:
+    verdict_settings: VerdictSettings,
+) -> RemovalRead | None:
     # The worktree at `folder`: from the repository holding it, or, when its folder is gone,
     # from any repository herdrmap knows (the terminals', the roots' and the app folder's)
-    # that still lists it. Read live (no commit fact cache), and only that worktree in full.
+    # that still lists it. Read live, with no cache at all (no commit facts, patch-ids only
+    # for this run), and only that worktree in full.
     if folder.is_dir():
         common = git.common_dir(folder)
         candidates = [common] if common is not None else []
     else:
         candidates = discover_repositories(terminals, roots, live_only=False, checkouts=checkouts)
     for common in candidates:
-        for worktree in worktrees_of(
-            common, terminals, patch_ids=patch_ids, only=folder, trunks=trunks
-        ):
-            if worktree.path == folder:
-                return worktree
+        found = read_for_removal(
+            common,
+            folder,
+            terminals,
+            patch_ids=PatchIdCache(),
+            trunks=trunks,
+            verdict_settings=verdict_settings,
+        )
+        if found is not None:
+            return found
     return None
 
 
@@ -98,21 +113,56 @@ def _branch_kept_because(worktree: Worktree, others: list[GitWorktree]) -> str |
     return None
 
 
-def _refusal(
+def _folder_verdict(
     worktree: Worktree,
-    live_owners: list[Owner],
     files: list[str] | None,
-    unmerged: list[str] | None,
-) -> RemovalRefusal | None:
+    unpushed: list[str] | None,
+    precious: list[str] | None,
+) -> tuple[FolderVerdict, FolderReason | None]:
+    # The folder verdict, judged with the ignored files and with the lists the summary shows,
+    # so what rm prints is what it decided on (a change between the reads keeps the folder).
+    verdict, reason = with_ignored_files(worktree.folder_verdict, worktree.folder_reason, precious)
+    if verdict not in {FolderVerdict.SAFE, FolderVerdict.ASK}:
+        return verdict, reason
+    if files is None or unpushed is None:
+        return FolderVerdict.KEEP, FolderReason.UNKNOWN
+    if files:
+        return FolderVerdict.KEEP, FolderReason.UNCOMMITTED
+    if unpushed:
+        return FolderVerdict.KEEP, FolderReason.UNPUSHED
+    return verdict, reason
+
+
+def _refusal(worktree: Worktree, live_owners: list[Owner]) -> RemovalRefusal | None:
     if worktree.is_main:
         return RemovalRefusal.MAIN_WORKTREE
     if worktree.missing:
         return RemovalRefusal.MISSING
     if live_owners:
         return RemovalRefusal.LIVE_SESSION
-    if files is None or files or worktree.merged is not True or unmerged is None:
+    if worktree.folder_verdict is FolderVerdict.KEEP:
         return RemovalRefusal.UNSAFE
     return None
+
+
+def _ignored_files(
+    folder: Path, rebuildable: tuple[str, ...]
+) -> tuple[list[PreciousFile] | None, list[str] | None]:
+    # The worktree's ignored paths, read live: the precious ones with their sizes, and the
+    # rebuildable ones by name. Both None when git could not read them.
+    ignored = git.ignored_paths(folder)
+    if ignored is None:
+        return None, None
+    precious = precious_paths(ignored, rebuildable)
+    sizes = measure_within([folder / path.rstrip("/") for path in precious])
+    precious_set = set(precious)
+    return (
+        [
+            PreciousFile(path=path, size_kib=sizes.get(folder / path.rstrip("/")))
+            for path in precious
+        ],
+        [path for path in ignored if path not in precious_set],
+    )
 
 
 def plan_removal(
@@ -120,19 +170,25 @@ def plan_removal(
     terminals: list[Terminal],
     roots: list[Path] | None = None,
     checkouts: list[Path] | None = None,
-    patch_ids: PatchIdCache | None = None,
     trunks: Mapping[Path, str] | None = None,
+    verdict_settings: VerdictSettings | None = None,
+    *,
+    read_ignored: bool = True,
 ) -> RemovalPlan | None:
     """What removing the worktree at `path` would lose and whether it may go ahead; None when
-    no repository herdrmap can find lists `path` as a worktree. Reads only. Anything git cannot
-    read is kept as unknown (None) and makes the removal unsafe."""
+    no repository herdrmap can find lists `path` as a worktree. Reads only, and everything
+    live (no cache). It goes ahead without --force when its folder verdict is safe or ask; a
+    branch that is pushed but not merged does not hold its folder back. Anything git cannot
+    read is kept as unknown (None) and makes the removal unsafe. `verdict_settings` give the
+    time now and worktree_rebuildable (the defaults without them). Without `read_ignored`
+    the ignored files are neither listed nor measured (both shown as none): for a first plan
+    that only decides whether a refresh is worth it, never for one rm acts on."""
     folder = path.expanduser().resolve()
-    run_patch_ids = patch_ids if patch_ids is not None else PatchIdCache()
-    worktree = _find_worktree(
-        folder, terminals, roots or [], checkouts or [], run_patch_ids, trunks
-    )
-    if worktree is None:
+    settings = verdict_settings or VerdictSettings(now=datetime.now(tz=UTC))
+    found = _find_worktree(folder, terminals, roots or [], checkouts or [], trunks, settings)
+    if found is None:
         return None
+    worktree = found.worktree
     files = None if worktree.missing else git.uncommitted_files(folder)
     default = comparison_for(
         worktree.common_dir, worktree.head, git.default_branch(worktree.common_dir)
@@ -148,23 +204,50 @@ def plan_removal(
             else None
         )
     live_owners = _live_terminals_inside(folder, terminals)
+    always_refused = worktree.is_main or worktree.missing or bool(live_owners)
+    precious, rebuildable = (
+        _ignored_files(folder, settings.rebuildable)
+        if read_ignored and not always_refused
+        else ([], [])
+    )
+    precious_names = [entry.path for entry in precious] if precious is not None else None
+    verdict, reason = _folder_verdict(worktree, files, found.unpushed_commits, precious_names)
+    worktree = worktree.model_copy(
+        update={
+            "precious_ignored": precious_names,
+            "folder_verdict": verdict,
+            "folder_reason": reason,
+        }
+    )
     kept_because = _branch_kept_because(worktree, git.list_worktrees(worktree.common_dir))
-    run_patch_ids.save()
     return RemovalPlan(
         worktree=worktree,
         uncommitted_files=files,
         unmerged_commits=unmerged,
+        unpushed_commits=found.unpushed_commits,
+        precious_files=precious,
+        rebuildable_ignored=rebuildable,
         delete_branch=worktree.branch is not None and kept_because is None,
         branch_kept_because=kept_because,
         live_owners=live_owners,
-        refusal=_refusal(worktree, live_owners, files, unmerged),
+        refusal=_refusal(worktree, live_owners),
     )
 
 
-def execute_removal(plan: RemovalPlan, *, force: bool) -> RemovalOutcome:
-    """Removes the worktree with `git worktree remove` (never by deleting the folder), then its
-    branch with `git branch -d` when the plan says it is merged. The caller has already
-    checked the plan's refusal and asked the person."""
+def needs_ignored_agreement(plan: RemovalPlan) -> bool:
+    """Whether removing the folder needs a yes for its ignored files, which
+    `git worktree remove` deletes with it: it holds precious ones, or git could not read
+    them (so it may)."""
+    return plan.precious_files is None or bool(plan.precious_files)
+
+
+def execute_removal(
+    plan: RemovalPlan, *, force: bool, delete_precious: bool = False
+) -> RemovalOutcome:
+    """Removes the worktree with `git worktree remove` (never by deleting the folder; git
+    deletes its ignored files with it), then its branch with `git branch -d` when the plan
+    says it is merged. The caller has already checked the plan's refusal and asked the
+    person, also about its precious or unreadable ignored files (`delete_precious`)."""
     if plan.refusal in {
         RemovalRefusal.MAIN_WORKTREE,
         RemovalRefusal.LIVE_SESSION,
@@ -173,6 +256,8 @@ def execute_removal(plan: RemovalPlan, *, force: bool) -> RemovalOutcome:
         raise ValueError(f"refusing to remove {plan.worktree.path}: {plan.refusal}")
     if plan.refusal is RemovalRefusal.UNSAFE and not force:
         raise ValueError(f"refusing to remove {plan.worktree.path} without force")
+    if needs_ignored_agreement(plan) and not delete_precious:
+        raise ValueError(f"refusing to delete the ignored files of {plan.worktree.path}")
     worktree = plan.worktree
     removed, detail = git.remove_worktree(worktree.common_dir, worktree.path, force=force)
     if not removed:

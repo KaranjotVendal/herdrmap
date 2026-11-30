@@ -6,9 +6,13 @@ All notable changes to this project are recorded here. The format follows
 
 ## [Unreleased]
 
+### Changed
+
+- Behaviour change: `worktree rm` decides by the folder verdict, read live: it refuses without `--force` (exit 7) only `keep: uncommitted`, `keep: unpushed` or `keep: unknown`, so a pushed but unmerged branch's clean folder no longer needs `--force` (its branch is kept); the summary adds the unpushed commits, the precious ignored files with their sizes and the rebuildable ones by name, and precious files, or ignored files git could not read, get their own "Delete these too? y/N" (`--yes` alone stops at exit 7; `--force` lifts that).
+
 ### Added
 
-- `worktree ls --json` gains, per worktree, `unpushed`, `behind_trunk`, `last_commit_at`, `upstream`, `upstream_gone`, `precious_ignored` and the two verdicts `folder_verdict` (with `folder_reason`) and `branch_verdict` (with `branch_done_by`), and map's `worktree` extras gain `folder_verdict`, `branch_verdict`, `trunk` and `last_commit_at`; config keys `worktree_stale_days` and `worktree_rebuildable` tune them. Additive: worktree JSON stays version 1, map JSON stays version 3, and the text table and `worktree rm` are unchanged. Ignored files are read (one `git ls-files --directory` per worktree) only for worktrees that are otherwise safe, so DIRTY's `git status` and its cost are unchanged.
+- `worktree ls --json` gains, per worktree, `unpushed`, `behind_trunk`, `last_commit_at`, `upstream`, `upstream_gone`, `precious_ignored` and the two verdicts `folder_verdict` (with `folder_reason`) and `branch_verdict` (with `branch_done_by`), and map's `worktree` extras gain `folder_verdict`, `branch_verdict`, `trunk` and `last_commit_at`; config keys `worktree_stale_days` and `worktree_rebuildable` tune them. Additive: worktree JSON stays version 1, map JSON stays version 3, and the text table is unchanged (`worktree rm` uses the verdicts too; see Changed). For `ls`, `map`, `show` and `page`, ignored files are read (one `git ls-files --directory` per worktree) only for worktrees that are otherwise safe, so DIRTY's `git status` and its cost are unchanged; `worktree rm` reads them for any folder it may remove.
 
 ### Fixed
 

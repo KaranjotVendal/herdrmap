@@ -11,7 +11,8 @@ class ExitCode(IntEnum):
     NOT_FOUND = 4
     AMBIGUOUS = 5
     PORT_UNAVAILABLE = 6
-    # `herdrmap worktree rm`: uncommitted files or unmerged commits, and no --force.
+    # `herdrmap worktree rm`: the folder is keep (uncommitted, unpushed or unknown) and no
+    # --force, or it holds precious ignored files and --yes came without --force.
     UNSAFE_WITHOUT_FORCE = 7
     # `herdrmap worktree rm`: a live session is inside it, or it is the main worktree.
     ALWAYS_REFUSED = 8

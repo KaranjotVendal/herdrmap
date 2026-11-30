@@ -880,13 +880,18 @@ def _recorded(tmp_path: Path) -> set[str]:
 
 
 @pytest.mark.parametrize(
-    "options, removed",
-    [([], True), (["--no-fetch"], False)],
+    "options, refreshed, branch_message",
+    [
+        ([], True, "Branch checkout deleted (merged)."),
+        (["--no-fetch"], False, "Branch checkout kept: it is not merged."),
+    ],
     ids=["refreshes-first", "no-fetch"],
 )
 def test_rm_refreshes_only_its_own_repository_before_deciding(
-    tmp_path: Path, shop: Path, options: list[str], removed: bool
+    tmp_path: Path, shop: Path, options: list[str], refreshed: bool, branch_message: str
 ) -> None:
+    # The branch is pushed, so its clean folder goes either way; only the refresh shows it
+    # merged, and so whether its branch goes too.
     feature = _merged_on_the_remote(tmp_path, shop)
     cart = _advanced_elsewhere(tmp_path)
     shop_origin_main = git(shop, "rev-parse", "origin/main")
@@ -895,13 +900,13 @@ def test_rm_refreshes_only_its_own_repository_before_deciding(
 
     result = _run(tmp_path, terminals, ["worktree", "rm", str(feature), "--yes", *options])
 
-    expected_exit = 0 if removed else ExitCode.UNSAFE_WITHOUT_FORCE
-    assert result.exit_code == expected_exit, result.output
-    assert feature.exists() is not removed
-    assert ("Worktree removed." in result.stdout) is removed
-    assert (git(shop, "rev-parse", "origin/main") != shop_origin_main) is removed
+    assert result.exit_code == 0, result.output
+    assert not feature.exists()
+    assert "Worktree removed." in result.stdout
+    assert branch_message in result.stdout
+    assert (git(shop, "rev-parse", "origin/main") != shop_origin_main) is refreshed
     assert git(cart, "rev-parse", "origin/main") == cart_origin_main
-    assert _recorded(tmp_path) == ({str(shop / ".git")} if removed else set())
+    assert _recorded(tmp_path) == ({str(shop / ".git")} if refreshed else set())
     assert "could not refresh" not in result.stderr
 
 

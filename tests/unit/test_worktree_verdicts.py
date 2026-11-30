@@ -17,7 +17,7 @@ from herdrmap.core.models import Settings, TerminalState
 from herdrmap.frontend.app import create_app
 from herdrmap.plugins.worktrees import git as worktree_git
 from herdrmap.plugins.worktrees.ignored import DEFAULT_REBUILDABLE, precious_paths
-from herdrmap.plugins.worktrees.inventory import VerdictSettings, inventory, worktrees_of
+from herdrmap.plugins.worktrees.inventory import VerdictSettings, inventory, read_for_removal
 from herdrmap.plugins.worktrees.models import (
     BranchVerdict,
     FolderReason,
@@ -26,6 +26,7 @@ from herdrmap.plugins.worktrees.models import (
     Worktree,
 )
 from herdrmap.plugins.worktrees.plugin import WorktreePlugin
+from herdrmap.plugins.worktrees.squash import PatchIdCache
 from herdrmap.plugins.worktrees.verdicts import (
     BranchFacts,
     FolderFacts,
@@ -673,19 +674,43 @@ def test_one_unreadable_detached_commit_does_not_hide_the_others_times(
 
 
 def _must_not_run(*arguments: object) -> None:
-    raise AssertionError(f"a verdict read ran: {arguments}")
+    raise AssertionError(f"a read ran that worktree rm leaves out: {arguments}")
 
 
-def test_worktree_rm_s_read_skips_the_verdict_reads(
+def test_worktree_rm_s_read_lists_unpushed_commits_and_leaves_ignored_files_to_rm(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     shop = make_repository(tmp_path)
     detached = add_worktree(shop, "acme-shop-detached", None)
     commit(detached, "probe.txt", "probe")
-    for name in ("ignored_paths", "unpushed_counts", "on_a_local_branch", "commits_behind"):
+    for name in ("ignored_paths", "commits_behind"):
         monkeypatch.setattr(worktree_git, name, _must_not_run)
+    git_reads: list[tuple[list[str], bytes]] = []
+    real_run_bytes = worktree_git._run_bytes  # noqa: SLF001 - spying on how git is called
 
-    [found] = worktrees_of(worktree_git.common_dir(shop) or shop, [], only=detached)
+    def recorded_run_bytes(args: list[str], stdin: bytes, **options: Any) -> bytes | None:
+        git_reads.append((args, stdin))
+        return real_run_bytes(args, stdin, **options)
 
-    assert (found.uncommitted, found.ahead, found.merged) == (0, 1, False)
-    assert (found.unpushed, found.precious_ignored, found.behind_trunk) == (None, None, None)
+    monkeypatch.setattr(worktree_git, "_run_bytes", recorded_run_bytes)
+
+    found = read_for_removal(
+        worktree_git.common_dir(shop) or shop, detached, [], patch_ids=PatchIdCache()
+    )
+
+    assert found is not None
+    # The excluded commits (here the trunk's) go to git log on stdin, never on its argv.
+    main = git(shop, "rev-parse", "main").strip()
+    [(log_args, log_stdin)] = [(args, stdin) for args, stdin in git_reads if "log" in args]
+    assert "--stdin" in log_args
+    assert not any(main in argument for argument in log_args)
+    assert f"^{main}\n".encode() in log_stdin
+    probe = git(detached, "log", "-1", "--format=%h %s").strip()
+    assert found.unpushed_commits == [probe]
+    worktree = found.worktree
+    assert (worktree.uncommitted, worktree.unpushed, worktree.behind_trunk) == (0, 1, None)
+    assert (worktree.folder_verdict, worktree.folder_reason) == (
+        FolderVerdict.KEEP,
+        FolderReason.UNPUSHED,
+    )
+    assert worktree.precious_ignored is None

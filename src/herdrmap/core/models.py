@@ -275,11 +275,14 @@ class Settings(BaseModel, frozen=True):
     # plugin also scans the terminal app's own worktree folder unless
     # `scan_app_worktree_folder` is False; `app_worktree_folder` overrides where that is.
     # `worktree_fetch` True makes `worktree ls` fetch by default (--no-fetch still skips it).
+    # `worktree_trunks` names a repository's trunk (a branch, "origin/release-2" or
+    # "release-2") by its main worktree's path, overriding the worked-out one.
     plugins: list[str] | None = None
     worktree_roots: list[Path] = Field(default_factory=list)
     scan_app_worktree_folder: bool = True
     app_worktree_folder: Path | None = None
     worktree_fetch: bool = False
+    worktree_trunks: dict[Path, str] = Field(default_factory=dict)
 
 
 class CardKind(StrEnum):

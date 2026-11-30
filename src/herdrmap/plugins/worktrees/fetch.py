@@ -242,9 +242,9 @@ def _run_fetch(
 
 @dataclass(frozen=True)
 class _FetchPlan:
-    # What to do for one repository: fetch `targets` (remote, branch), or report `outcome`.
+    # What to do for one repository: fetch `targets`, or report `outcome`.
     common: Path
-    targets: list[tuple[str, str]]
+    targets: git.FetchTargets
     ssh_command: str | None = None
     outcome: FetchOutcome | None = None
 
@@ -257,14 +257,16 @@ def _is_recent(common: Path, record: FetchRecord) -> bool:
     )
 
 
-def _plan(common: Path, run: _FetchRun, record: FetchRecord) -> _FetchPlan | None:
+def _plan(
+    common: Path, run: _FetchRun, record: FetchRecord, configured_trunk: str | None
+) -> _FetchPlan | None:
     # None when there is nothing to fetch (no remote, no remote-tracking default branch) or
     # the phase ran out of time before that was known; a recent fetch is skipped. Checks the
     # deadline between its git reads.
     if run.past_deadline():
         return None
-    targets = git.fetch_targets(common)
-    if not targets:
+    targets = git.fetch_targets(common, configured_trunk)
+    if not targets.default:
         return None
     if _is_recent(common, record):
         return _FetchPlan(
@@ -287,7 +289,7 @@ def _fetch_repository(plan: _FetchPlan, run: _FetchRun, record: FetchRecord) -> 
         return _not_started()
     environment = fetch_environment(os.environ, plan.ssh_command)
     repository_deadline = min(time.monotonic() + FETCH_TIMEOUT_SECONDS, run.deadline)
-    for remote, branch in plan.targets:
+    for remote, branch in plan.targets.default:
         error = _run_fetch(
             git.fetch_command(plan.common, remote, branch), environment, repository_deadline, run
         )
@@ -295,7 +297,37 @@ def _fetch_repository(plan: _FetchPlan, run: _FetchRun, record: FetchRecord) -> 
             logger.info(f"fetch of {remote}/{branch} into {plan.common} failed: {error}")
             return FetchOutcome(fetched=False, error=error)
     record.record(plan.common, time.time())
+    failure = _fetch_unless_gone(
+        plan.common, plan.targets.trunk, environment, repository_deadline, run
+    )
+    if failure is not None:
+        return FetchOutcome(fetched=False, error=failure.reason)
     return FetchOutcome(fetched=True)
+
+
+def _fetch_unless_gone(
+    common: Path,
+    targets: list[tuple[str, str]],
+    environment: dict[str, str],
+    deadline: float,
+    run: _FetchRun,
+    limit_seconds: float | None = None,
+) -> RefreshFailure | None:
+    # Fetches each (remote, branch) on its own after the default branch: the trunk, or a
+    # worktree branch's upstream. A branch gone from the remote is not a failure (it is
+    # logged); the first other failure stops it.
+    for remote, branch in targets:
+        error = _run_fetch(
+            git.fetch_command(common, remote, branch), environment, deadline, run, limit_seconds
+        )
+        if error is None:
+            continue
+        if error.startswith(_GONE_REMOTE_BRANCH):
+            logger.info(f"{remote}/{branch} of {common} is gone from the remote")
+            continue
+        logger.info(f"fetch of {remote}/{branch} into {common} failed: {error}")
+        return RefreshFailure(remote=remote, reason=error)
+    return None
 
 
 def _in_pool[Item, Result](
@@ -319,20 +351,25 @@ def fetch_repositories(
     common_dirs: list[Path],
     record: FetchRecord | None = None,
     announce: Callable[[int], None] | None = None,
+    trunks_by_common: Mapping[Path, str] | None = None,
 ) -> dict[Path, FetchOutcome]:
     """Fetch each repository's default branch from the remotes `worktree ls` compares with,
-    FETCH_WORKERS at a time, each within FETCH_TIMEOUT_SECONDS and all within
-    FETCH_DEADLINE_SECONDS; never asks for credentials and never writes FETCH_HEAD. A
+    and its trunk (configured in `trunks_by_common`, by common dir, else worked out) in the
+    same fetch when that differs, FETCH_WORKERS at a time, each within FETCH_TIMEOUT_SECONDS
+    and all within FETCH_DEADLINE_SECONDS; never asks for credentials and never writes FETCH_HEAD. A
     repository with nothing to fetch is left out; one fetched in the last FETCH_FRESH_SECONDS
     is skipped as recent. `announce` is told how many will be fetched (not when none).
     Successful fetches are kept in `record`, which is saved. No fetch process is left
     running when this returns, on any path."""
     fetch_record = record if record is not None else FetchRecord()
+    configured = trunks_by_common or {}
     planning = _FetchRun(time.monotonic() + FETCH_DEADLINE_SECONDS)
     plans = [
         plan
         for plan in _in_pool(
-            lambda common: _plan(common, planning, fetch_record), common_dirs, planning
+            lambda common: _plan(common, planning, fetch_record, configured.get(common)),
+            common_dirs,
+            planning,
         )
         if plan is not None
     ]
@@ -361,29 +398,31 @@ def refresh_repository(
     branch: str | None,
     record: FetchRecord | None = None,
     announce: Callable[[list[str]], None] | None = None,
+    configured_trunk: str | None = None,
 ) -> RefreshFailure | None:
     """Fetch one repository for `worktree rm`: the default branch from the remotes
-    `worktree ls --fetch` uses, then the worktree branch's own upstream (when it has one),
-    with the same narrow command and non-interactive environment, all within
-    FETCH_TIMEOUT_SECONDS. A recent fetch is not skipped. An upstream branch gone from the
-    remote is not a failure. A successful fetch of the default branch is kept in `record`,
+    `worktree ls --fetch` uses, then the trunk when it differs, then the worktree branch's own
+    upstream (when it has one), each with the same narrow command and non-interactive
+    environment, all within FETCH_TIMEOUT_SECONDS. A recent fetch is not skipped. A trunk or
+    upstream branch gone from the remote is not a failure. A successful fetch of the default branch is kept in `record`,
     which is saved. `announce` is told the remotes before anything is fetched. None when it
     succeeded or there was nothing to fetch."""
-    targets = git.fetch_targets(common)
-    if not targets:
+    targets = git.fetch_targets(common, configured_trunk)
+    if not targets.default:
         return None
     fetch_record = record if record is not None else FetchRecord()
     upstream = git.branch_upstream(common, branch) if branch is not None else None
+    later = [*targets.trunk]
+    if upstream is not None and not targets.covers(*upstream):
+        later.append(upstream)
     if announce is not None:
-        remotes = [remote for remote, _branch in targets]
-        if upstream is not None:
-            remotes.append(upstream[0])
+        remotes = [remote for remote, _branch in [*targets.default, *later]]
         announce(list(dict.fromkeys(remotes)))
     environment = fetch_environment(os.environ, git.configured_ssh_command(common))
     # No phase deadline: only this repository's own limit applies.
     run = _FetchRun(math.inf)
     repository_deadline = time.monotonic() + FETCH_TIMEOUT_SECONDS
-    for remote, remote_branch in targets:
+    for remote, remote_branch in targets.default:
         error = _run_fetch(
             git.fetch_command(common, remote, remote_branch),
             environment,
@@ -396,20 +435,6 @@ def refresh_repository(
             return RefreshFailure(remote=remote, reason=error)
     fetch_record.record(common, time.time())
     fetch_record.save()
-    if upstream is None or upstream in targets:
-        return None
-    remote, remote_branch = upstream
-    error = _run_fetch(
-        git.fetch_command(common, remote, remote_branch),
-        environment,
-        repository_deadline,
-        run,
-        FETCH_TIMEOUT_SECONDS,
+    return _fetch_unless_gone(
+        common, later, environment, repository_deadline, run, FETCH_TIMEOUT_SECONDS
     )
-    if error is None:
-        return None
-    if error.startswith(_GONE_REMOTE_BRANCH):
-        logger.info(f"upstream {remote}/{remote_branch} of {common} is gone from the remote")
-        return None
-    logger.info(f"refresh of {remote}/{remote_branch} into {common} failed: {error}")
-    return RefreshFailure(remote=remote, reason=error)

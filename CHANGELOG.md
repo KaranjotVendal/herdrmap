@@ -169,6 +169,13 @@ All notable changes to this project are recorded here. The format follows
 
 ### Added
 
+- `worktree ls` works out each repository's trunk (the `worktree_trunks` setting, else the
+  remote-tracking branch most local branches track under another name, else the default
+  branch), names one that is not the default branch in a line under the table, and fetches it
+  with `--fetch` and in `rm`'s refresh (in its own fetch; a trunk deleted on the remote is
+  not a failure). Worktree JSON gains `trunk`, `trunk_source`,
+  `trunk_compared_to` and `ahead_of_trunk`; additive, it stays version 1 and every existing
+  key keeps comparing with the default branch.
 - `map` and `show` take `--no-extras`, which skips plugin contributions for the run (no
   plugin's `contribute` is called), so a caller that needs only sessions and projects gets the
   map without the worktree scan. Additive: every session keeps its `extras` key, empty, and

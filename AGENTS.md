@@ -29,8 +29,9 @@ the fake with `--host`. Adapter tests use small stand-in scripts, never the real
   A plugin may import `core`, `utils` and `data`, never `backend` or `frontend`
   (`src/herdrmap/plugins/ruff.toml`). See decisions/0002-plugins.md.
 - The worktree plugin writes to real repositories only through `worktree rm` (its narrow
-  refresh fetch of that one repository, then the removal) and the narrow default-branch fetch
-  of `worktree ls --fetch` (decisions/0003); everything else only reads. A plain
+  refresh fetch of that one repository, then the removal) and the narrow fetch of the
+  default branch and the trunk in `worktree ls --fetch` (decisions/0003); everything else
+  only reads. A plain
   `worktree ls` no longer fetches. `git worktree remove` and `git branch -d` run only from
   `herdrmap worktree rm`, and `git fetch` only from `herdrmap worktree rm` and
   `herdrmap worktree ls --fetch` (`fetch.py`); tests run them only against throwaway

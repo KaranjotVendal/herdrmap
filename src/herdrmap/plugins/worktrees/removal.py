@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from pathlib import Path
 
 from herdrmap.core.models import Terminal, TerminalState
@@ -8,7 +8,9 @@ from herdrmap.plugins.worktrees import git
 from herdrmap.plugins.worktrees.fetch import RefreshFailure, refresh_repository
 from herdrmap.plugins.worktrees.fetch_record import FetchRecord
 from herdrmap.plugins.worktrees.inventory import (
+    WorktreeListings,
     comparison_for,
+    configured_trunks,
     discover_repositories,
     is_inside,
     local_folder,
@@ -33,11 +35,15 @@ def refresh_before_removal(
     worktree: Worktree,
     record: FetchRecord | None = None,
     announce: Callable[[list[str]], None] | None = None,
+    trunks: Mapping[Path, str] | None = None,
 ) -> RefreshFailure | None:
     """Refresh the worktree's repository from its remote (fetch.refresh_repository: the
-    default branch, then the branch's upstream) so its plan can be decided on fresh refs.
-    Why it failed; None when it succeeded or there was nothing to fetch."""
-    return refresh_repository(worktree.common_dir, worktree.branch, record, announce)
+    default branch and the trunk when it differs, then the branch's upstream) so its plan can
+    be decided on fresh refs. `trunks` is the worktree_trunks setting (by main worktree
+    path). Why it failed; None when it succeeded or there was nothing to fetch."""
+    common = worktree.common_dir
+    configured = configured_trunks([common], trunks, WorktreeListings()).get(common)
+    return refresh_repository(common, worktree.branch, record, announce, configured)
 
 
 def _live_terminals_inside(path: Path, terminals: list[Terminal]) -> list[Owner]:
@@ -56,6 +62,7 @@ def _find_worktree(
     roots: list[Path],
     checkouts: list[Path],
     patch_ids: PatchIdCache,
+    trunks: Mapping[Path, str] | None,
 ) -> Worktree | None:
     # The worktree at `folder`: from the repository holding it, or, when its folder is gone,
     # from any repository herdrmap knows (the terminals', the roots' and the app folder's)
@@ -66,7 +73,9 @@ def _find_worktree(
     else:
         candidates = discover_repositories(terminals, roots, live_only=False, checkouts=checkouts)
     for common in candidates:
-        for worktree in worktrees_of(common, terminals, patch_ids=patch_ids, only=folder):
+        for worktree in worktrees_of(
+            common, terminals, patch_ids=patch_ids, only=folder, trunks=trunks
+        ):
             if worktree.path == folder:
                 return worktree
     return None
@@ -112,13 +121,16 @@ def plan_removal(
     roots: list[Path] | None = None,
     checkouts: list[Path] | None = None,
     patch_ids: PatchIdCache | None = None,
+    trunks: Mapping[Path, str] | None = None,
 ) -> RemovalPlan | None:
     """What removing the worktree at `path` would lose and whether it may go ahead; None when
     no repository herdrmap can find lists `path` as a worktree. Reads only. Anything git cannot
     read is kept as unknown (None) and makes the removal unsafe."""
     folder = path.expanduser().resolve()
     run_patch_ids = patch_ids if patch_ids is not None else PatchIdCache()
-    worktree = _find_worktree(folder, terminals, roots or [], checkouts or [], run_patch_ids)
+    worktree = _find_worktree(
+        folder, terminals, roots or [], checkouts or [], run_patch_ids, trunks
+    )
     if worktree is None:
         return None
     files = None if worktree.missing else git.uncommitted_files(folder)

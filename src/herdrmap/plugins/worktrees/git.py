@@ -2,11 +2,12 @@ from __future__ import annotations
 
 import os
 import subprocess
+import threading
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Protocol
 
-from herdrmap.plugins.worktrees.models import DefaultBranch, GitWorktree
+from herdrmap.plugins.worktrees.models import DefaultBranch, GitWorktree, Trunk, TrunkSource
 from herdrmap.utils.logging import initialise_logger
 
 logger = initialise_logger(__name__)
@@ -19,6 +20,15 @@ _REMOTES_PREFIX = "refs/remotes/"
 _ORIGIN = "origin"
 _REMOTE_HEAD = "refs/remotes/origin/HEAD"
 _FALLBACK_DEFAULT_BRANCHES = ("main", "master")
+# How many local branches must track one remote-tracking branch (under another name) for it
+# to be worked out as the repository's trunk.
+TRUNK_MIN_TRACKING_BRANCHES = 2
+# repository_refs separates its fields with NUL, which no ref, remote name or path holds;
+# a line has the commit, ref and symbolic target, then the upstream's ref, remote and ref on
+# that remote.
+_REF_FIELD_SEPARATOR = "\0"
+_REF_FIELDS = 3
+_UPSTREAM_FIELDS = 3
 # Reading a whole branch diff or a base's patches can take longer than a plain read.
 _PATCH_TIMEOUT_SECONDS = 60.0
 # The same plumbing diff options for a branch's whole change and for each commit, pinned so
@@ -60,6 +70,9 @@ _DISCOVERY_ENVIRONMENT = (
     "GIT_CEILING_DIRECTORIES",
     "GIT_DISCOVERY_ACROSS_FILESYSTEM",
 )
+# The (common dir, setting) pairs a missing configured trunk was already warned about.
+_WARNED_TRUNKS: set[tuple[Path, str]] = set()
+_WARNED_TRUNKS_LOCK = threading.Lock()
 
 
 def _run(
@@ -356,11 +369,22 @@ def _ref_tips(common: Path, refs: list[str]) -> dict[str, str] | None:
 
 
 @dataclass(frozen=True)
+class Upstream:
+    # What a local branch tracks: the remote-tracking ref ("refs/remotes/origin/release-2"),
+    # its remote ("origin") and the branch's ref on that remote ("refs/heads/release-2").
+    ref: str
+    remote: str
+    merge_ref: str
+
+
+@dataclass(frozen=True)
 class RepositoryRefs:
-    # One read of every local branch and remote-tracking ref: its commit, and the target of
-    # each symbolic one ("" for a ref that is not symbolic).
+    # One read of every local branch and remote-tracking ref: its commit, the target of each
+    # symbolic one ("" for a ref that is not symbolic) and each local branch's upstream (only
+    # those that have one).
     tips: dict[str, str] = field(default_factory=dict)
     symbolic: dict[str, str] = field(default_factory=dict)
+    upstreams: dict[str, Upstream] = field(default_factory=dict)
 
     def tips_of(self, refs: list[str]) -> dict[str, str]:
         return {ref: self.tips[ref] for ref in refs if ref in self.tips}
@@ -370,12 +394,16 @@ class RepositoryRefs:
 
 
 def repository_refs(common: Path) -> RepositoryRefs | None:
-    # All of refs/heads and refs/remotes in one for-each-ref; None when git cannot tell.
+    # All of refs/heads and refs/remotes in one for-each-ref, with each local branch's
+    # upstream; None when git cannot tell. The commit, ref and symbolic target are always
+    # read; the upstream fields only when all three are there (a remote named by a path with
+    # spaces or odd characters never costs a ref).
     output = _output(
         [
             *_read_repository(common),
             "for-each-ref",
-            "--format=%(objectname) %(refname) %(symref)",
+            "--format=%(objectname)%00%(refname)%00%(symref)%00%(upstream)"
+            "%00%(upstream:remotename)%00%(upstream:remoteref)",
             _LOCAL_BRANCH_PREFIX,
             _REMOTES_PREFIX,
         ]
@@ -384,13 +412,19 @@ def repository_refs(common: Path) -> RepositoryRefs | None:
         return None
     tips: dict[str, str] = {}
     symbolic: dict[str, str] = {}
+    upstreams: dict[str, Upstream] = {}
     for line in output.splitlines():
-        commit, _separator, rest = line.partition(" ")
-        ref, _separator, target = rest.partition(" ")
-        if commit and ref:
-            tips[ref] = commit
-            symbolic[ref] = target
-    return RepositoryRefs(tips=tips, symbolic=symbolic)
+        fields = line.split(_REF_FIELD_SEPARATOR)
+        commit, ref, target = [*fields, "", ""][:_REF_FIELDS]
+        if not commit or not ref:
+            continue
+        tips[ref] = commit
+        symbolic[ref] = target
+        upstream_fields = fields[_REF_FIELDS:]
+        if len(upstream_fields) == _UPSTREAM_FIELDS and all(upstream_fields):
+            upstream_ref, upstream_remote, merge_ref = upstream_fields
+            upstreams[ref] = Upstream(ref=upstream_ref, remote=upstream_remote, merge_ref=merge_ref)
+    return RepositoryRefs(tips=tips, symbolic=symbolic, upstreams=upstreams)
 
 
 def _remote_head(common: Path, refs: RepositoryRefs | None) -> str | None:
@@ -498,33 +532,189 @@ def default_branch(
             for remote in (_upstream_remote(common, name, remote_list), _ORIGIN)
             if remote is not None
         ]
-        candidates = list(
-            dict.fromkeys(
-                [
-                    *(f"{_REMOTES_PREFIX}{remote}/{name}" for remote in candidate_remotes),
-                    branch_ref(name),
-                ]
-            )
-        )
-        tips = repository_ref_tips.tips_of(candidates)
-        if not tips:
-            continue
-        ordered, unrelated = _related_refs(reader, common, tips, name)
-        kept_refs = _newest_refs(reader, common, ordered)
-        unrelated_refs = _newest_refs(reader, common, unrelated) if unrelated else []
-        return DefaultBranch(
-            name=name,
-            refs=kept_refs,
-            tips={ref: ordered[ref] for ref in kept_refs},
-            compared_to=short_ref(kept_refs[0]),
-            unrelated_tips={ref: unrelated[ref] for ref in unrelated_refs},
-            tracking_remotes=[
-                remote
-                for remote in dict.fromkeys(candidate_remotes)
-                if f"{_REMOTES_PREFIX}{remote}/{name}" in ordered
-            ],
-        )
+        found = _compared_branch(common, name, candidate_remotes, repository_ref_tips, reader)
+        if found is not None:
+            return found
     return None
+
+
+def _compared_branch(
+    common: Path, name: str, candidate_remotes: list[str], refs: RepositoryRefs, reader: History
+) -> DefaultBranch | None:
+    # The branch `name` as a worktree is compared with it: of the remote-tracking branches of
+    # `candidate_remotes` and the local branch (in that order of preference), those that exist,
+    # share history with origin's (or, without it, the local branch) and that no other one
+    # contains; None when none exists.
+    candidates = list(
+        dict.fromkeys(
+            [
+                *(f"{_REMOTES_PREFIX}{remote}/{name}" for remote in candidate_remotes),
+                branch_ref(name),
+            ]
+        )
+    )
+    tips = refs.tips_of(candidates)
+    if not tips:
+        return None
+    ordered, unrelated = _related_refs(reader, common, tips, name)
+    kept_refs = _newest_refs(reader, common, ordered)
+    unrelated_refs = _newest_refs(reader, common, unrelated) if unrelated else []
+    return DefaultBranch(
+        name=name,
+        refs=kept_refs,
+        tips={ref: ordered[ref] for ref in kept_refs},
+        compared_to=short_ref(kept_refs[0]),
+        unrelated_tips={ref: unrelated[ref] for ref in unrelated_refs},
+        tracking_remotes=[
+            remote
+            for remote in dict.fromkeys(candidate_remotes)
+            if f"{_REMOTES_PREFIX}{remote}/{name}" in ordered
+        ],
+    )
+
+
+def _names_default(upstream: Upstream, default: DefaultBranch | None) -> bool:
+    return default is not None and (
+        upstream.ref in default.tips
+        or upstream.ref in default.unrelated_tips
+        or upstream.merge_ref == branch_ref(default.name)
+    )
+
+
+def tracked_trunk(refs: RepositoryRefs, default: DefaultBranch | None) -> Upstream | None:
+    # The remote-tracking branch the most local branches track, counting only upstreams whose
+    # branch has another name than the local branch (a branch pushed with -u tracks its own
+    # copy, which says nothing about its base) and that exist. It needs
+    # TRUNK_MIN_TRACKING_BRANCHES of them. None when there is none, or when it is the default
+    # branch (also on a tie with the default branch); other ties go to the first ref by name.
+    counts: dict[str, int] = {}
+    tracked: dict[str, Upstream] = {}
+    for local_ref, upstream in refs.upstreams.items():
+        if (
+            not local_ref.startswith(_LOCAL_BRANCH_PREFIX)
+            or not upstream.ref.startswith(_REMOTES_PREFIX)
+            or upstream.ref not in refs.tips
+            or upstream.merge_ref == local_ref
+        ):
+            continue
+        counts[upstream.ref] = counts.get(upstream.ref, 0) + 1
+        tracked[upstream.ref] = upstream
+    if not counts:
+        return None
+    most = max(counts.values())
+    if most < TRUNK_MIN_TRACKING_BRANCHES:
+        return None
+    tied = sorted(ref for ref, count in counts.items() if count == most)
+    if any(_names_default(tracked[ref], default) for ref in tied):
+        return None
+    return tracked[tied[0]]
+
+
+def _trunk_candidate_remotes(
+    name: str, preferred_remote: str | None, refs: RepositoryRefs, known_remotes: list[str]
+) -> list[str]:
+    # The named remote first, then the remote the local branch `name` pulls from (read from
+    # the refs, no config read), then origin.
+    local_upstream = refs.upstreams.get(branch_ref(name))
+    pulls_from = (
+        local_upstream.remote
+        if local_upstream is not None and local_upstream.remote in known_remotes
+        else None
+    )
+    return list(
+        dict.fromkeys(
+            remote for remote in (preferred_remote, pulls_from, _ORIGIN) if remote is not None
+        )
+    )
+
+
+def _configured_branch(
+    configured: str, refs: RepositoryRefs, known_remotes: list[str]
+) -> tuple[str | None, str]:
+    # (remote, branch name) for a configured trunk: "origin/release-2" (or
+    # "refs/remotes/origin/release-2") names origin's release-2 when origin is a known remote,
+    # even before its remote-tracking branch exists (a fetch makes it; the local release-2
+    # stands in until then), unless a local branch is named "origin/release-2" itself.
+    # Anything else ("release-2", "refs/heads/release-2") is a branch name.
+    value = configured.strip()
+    if value.startswith(_LOCAL_BRANCH_PREFIX):
+        return None, value.removeprefix(_LOCAL_BRANCH_PREFIX)
+    value = value.removeprefix(_REMOTES_PREFIX)
+    remote = next(
+        (
+            known
+            for known in sorted(known_remotes, key=len, reverse=True)
+            if value.startswith(f"{known}/")
+        ),
+        None,
+    )
+    if remote is None:
+        return None, value
+    if f"{_REMOTES_PREFIX}{value}" not in refs.tips and branch_ref(value) in refs.tips:
+        return None, value
+    return remote, value.removeprefix(f"{remote}/")
+
+
+def _warn_missing_trunk(common: Path, place: Path, configured: str) -> None:
+    # Once per repository and setting in a process, however often it is read.
+    key = (common, configured)
+    with _WARNED_TRUNKS_LOCK:
+        if key in _WARNED_TRUNKS:
+            return
+        _WARNED_TRUNKS.add(key)
+    logger.warning(
+        f"worktree_trunks: {configured} is not a branch in {place}; using the worked-out trunk"
+    )
+
+
+def trunk(
+    common: Path,
+    default: DefaultBranch | None,
+    refs: RepositoryRefs | None,
+    known_remotes: list[str],
+    configured: str | None = None,
+    *,
+    history: History | None = None,
+    place: Path | None = None,
+) -> Trunk | None:
+    # The branch the repository's work is based on: the configured one (worktree_trunks),
+    # else the one most branches track (tracked_trunk), else the default branch. Compared like
+    # the default branch (_compared_branch); when it is the default branch, `branch` is
+    # `default` itself. A configured branch that does not exist is warned about once (when
+    # `place`, the main worktree, is given) and the worked-out trunk is used. None without a
+    # default branch or a trunk. Reads no more than the refs already read.
+    reader = history if history is not None else LIVE_HISTORY
+    if refs is None and configured:
+        logger.debug(f"worktree_trunks: {configured} skipped for {common}: its refs are unknown")
+    if refs is not None and configured:
+        remote, name = _configured_branch(configured, refs, known_remotes)
+        shown_as = f"{remote}/{name}" if remote is not None else name
+        if default is not None and name == default.name:
+            return Trunk(branch=default, source=TrunkSource.SETTING, shown_as=shown_as)
+        found = _compared_branch(
+            common, name, _trunk_candidate_remotes(name, remote, refs, known_remotes), refs, reader
+        )
+        if found is not None:
+            return Trunk(branch=found, source=TrunkSource.SETTING, shown_as=shown_as)
+        if place is not None:
+            _warn_missing_trunk(common, place, configured)
+    upstream = tracked_trunk(refs, default) if refs is not None else None
+    if refs is not None and upstream is not None:
+        name = upstream.merge_ref.removeprefix(_LOCAL_BRANCH_PREFIX)
+        found = _compared_branch(
+            common,
+            name,
+            _trunk_candidate_remotes(name, upstream.remote, refs, known_remotes),
+            refs,
+            reader,
+        )
+        if found is not None:
+            return Trunk(branch=found, source=TrunkSource.TRACKED, shown_as=short_ref(upstream.ref))
+    if default is None:
+        return None
+    return Trunk(
+        branch=default, source=TrunkSource.DEFAULT, shown_as=default.compared_to or default.name
+    )
 
 
 def branch_ref(branch: str) -> str:
@@ -703,17 +893,50 @@ def configured_ssh_command(common: Path) -> str | None:
     return output.strip() if output and output.strip() else None
 
 
-def fetch_targets(common: Path) -> list[tuple[str, str]]:
-    # (remote, default branch) for each remote `worktree ls` fetches: the remotes of the
-    # default branch's related remote-tracking candidates. Empty without a remote, or when the
-    # default branch has no remote-tracking candidate.
+@dataclass(frozen=True)
+class FetchTargets:
+    # (remote, branch) pairs `worktree ls --fetch` and `worktree rm` fetch: the default
+    # branch's first, then the trunk's, each in its own fetch, when the trunk is not the
+    # default branch. Both empty when there is nothing to fetch.
+    default: list[tuple[str, str]] = field(default_factory=list)
+    trunk: list[tuple[str, str]] = field(default_factory=list)
+
+    def covers(self, remote: str, branch: str) -> bool:
+        return (remote, branch) in self.default or (remote, branch) in self.trunk
+
+
+def fetch_targets(common: Path, configured_trunk: str | None = None) -> FetchTargets:
+    # The default branch from the remotes of its related remote-tracking candidates, and the
+    # trunk (`configured_trunk`, else the one most branches track) from its own when it is
+    # not the default branch; a configured "<remote>/<branch>" naming a known remote is
+    # fetched from it even before its remote-tracking branch exists. Nothing without a remote,
+    # or when the default branch has no remote-tracking candidate.
     remote_names = remotes(common) or []
     if not remote_names:
-        return []
-    default = default_branch(common, remote_names)
-    if default is None:
-        return []
-    return [(remote, default.name) for remote in default.tracking_remotes]
+        return FetchTargets()
+    refs = repository_refs(common)
+    default = default_branch(common, remote_names, refs=refs)
+    if default is None or not default.tracking_remotes:
+        return FetchTargets()
+    default_targets = [(remote, default.name) for remote in default.tracking_remotes]
+    trunk_targets: list[tuple[str, str]] = []
+    found = trunk(common, default, refs, remote_names, configured_trunk)
+    if found is not None and found.branch is not default:
+        trunk_targets.extend(
+            (remote, found.branch.name) for remote in found.branch.tracking_remotes
+        )
+    if configured_trunk and refs is not None:
+        configured_remote, configured_name = _configured_branch(
+            configured_trunk, refs, remote_names
+        )
+        named = (configured_remote, configured_name)
+        if (
+            configured_remote is not None
+            and configured_name != default.name
+            and named not in trunk_targets
+        ):
+            trunk_targets.append((configured_remote, configured_name))
+    return FetchTargets(default=default_targets, trunk=trunk_targets)
 
 
 def branch_upstream(common: Path, branch: str) -> tuple[str, str] | None:
@@ -731,7 +954,8 @@ def branch_upstream(common: Path, branch: str) -> tuple[str, str] | None:
 
 
 def fetch_command(common: Path, remote: str, branch: str) -> list[str]:
-    # Fetches only the default branch into its remote-tracking ref: no tags, no submodules, no
+    # Fetches only `branch` (the default branch, the trunk or a worktree's upstream) from
+    # `remote` into its remote-tracking ref: no tags, no submodules, no
     # prune, no auto maintenance or commit-graph write, and no opportunistic updates through
     # the configured refspecs (--refmap=), so no local branch, the index or a working tree is
     # ever touched. FETCH_HEAD is never written (the user's stays as it was, even when the

@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import threading
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Mapping
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from datetime import datetime
@@ -23,6 +23,7 @@ from herdrmap.plugins.worktrees.models import (
     GitWorktree,
     MergedBy,
     Owner,
+    Trunk,
     Worktree,
 )
 from herdrmap.plugins.worktrees.prs import merged_pull_request_heads
@@ -259,6 +260,30 @@ def _merged_by_pull_request(common: Path, entry: GitWorktree, gh_binary: str) ->
     )
 
 
+def _by_commit(tip_commit: str | None, default: DefaultBranch) -> list[str] | None:
+    # The commits of the default branch's refs, when they and the tip's commit are all known
+    # (then facts are read by commit, through the cache); else None.
+    base_commits = [default.tips.get(ref) for ref in default.refs]
+    if tip_commit is None or any(commit is None for commit in base_commits):
+        return None
+    return [commit for commit in base_commits if commit is not None]
+
+
+def _ahead_of(
+    common: Path,
+    tip: str,
+    tip_commit: str | None,
+    default: DefaultBranch,
+    facts: CommitFactCache,
+) -> int | None:
+    # How many of the tip's commits are on none of the default branch's (or trunk's) refs.
+    bases = _by_commit(tip_commit, default)
+    if tip_commit is not None and bases is not None:
+        return facts.ahead(common, tip_commit, bases)
+    ahead_commits = git.commits_ahead(common, tip, default.refs)
+    return len(ahead_commits) if ahead_commits is not None else None
+
+
 def _ahead_and_containing(
     common: Path,
     tip: str,
@@ -270,17 +295,12 @@ def _ahead_and_containing(
     # ref holding the tip. By commit (through the cache) when the tip's and the refs' commits
     # are known, else by name. With commits ahead no ref can hold the tip; with none ahead of
     # a single ref, that ref holds it.
-    base_commits = [default.tips.get(ref) for ref in default.refs]
-    by_commit = tip_commit is not None and all(commit is not None for commit in base_commits)
-    if tip_commit is not None and by_commit:
-        bases = [commit for commit in base_commits if commit is not None]
-        ahead = facts.ahead(common, tip_commit, bases)
+    ahead = _ahead_of(common, tip, tip_commit, default, facts)
+    if tip_commit is not None and _by_commit(tip_commit, default) is not None:
 
         def holds(ref: str) -> bool:
             return facts.is_ancestor(common, tip_commit, default.tips[ref])
     else:
-        ahead_commits = git.commits_ahead(common, tip, default.refs)
-        ahead = len(ahead_commits) if ahead_commits is not None else None
 
         def holds(ref: str) -> bool:
             return git.is_ancestor(common, tip, ref)
@@ -310,11 +330,7 @@ def _merge_state(
     tip = tip_of(entry)
     if default is None or tip is None:
         return None, None, None, None
-    tip_commit = (
-        (repository.refs.branch_tip(entry.branch) if repository.refs is not None else None)
-        if entry.branch is not None
-        else entry.head
-    )
+    tip_commit = _tip_commit(repository, entry)
     ahead, containing = _ahead_and_containing(common, tip, tip_commit, default, facts)
     if containing is not None:
         return ahead, True, MergedBy.GIT, git.short_ref(containing)
@@ -337,6 +353,37 @@ def _merge_state(
     return ahead, squashed, None, None
 
 
+def _tip_commit(repository: RepositoryScan, entry: GitWorktree) -> str | None:
+    # The branch's commit from the refs read once, else the detached commit.
+    if entry.branch is None:
+        return entry.head
+    return repository.refs.branch_tip(entry.branch) if repository.refs is not None else None
+
+
+def _trunk_state(
+    repository: RepositoryScan,
+    entry: GitWorktree,
+    default_comparison: DefaultBranch | None,
+    ahead: int | None,
+    facts: CommitFactCache,
+) -> tuple[str | None, int | None]:
+    # (trunk_compared_to, ahead_of_trunk): compared the way the default branch is. When the
+    # trunk is the default branch, its values are copied (no git call).
+    trunk = repository.trunk
+    if trunk is None:
+        return None, None
+    if trunk.branch is repository.default:
+        return (default_comparison.compared_to if default_comparison is not None else None), ahead
+    comparison = comparison_for(repository.common, entry.head, trunk.branch, facts)
+    compared_to = comparison.compared_to if comparison is not None else None
+    tip = tip_of(entry)
+    if comparison is None or tip is None:
+        return compared_to, None
+    return compared_to, _ahead_of(
+        repository.common, tip, _tip_commit(repository, entry), comparison, facts
+    )
+
+
 @dataclass(frozen=True)
 class RepositoryScan:
     # One repository's worktrees and, for each, the terminals inside it.
@@ -353,6 +400,9 @@ class RepositoryScan:
     fetch_skipped: FetchSkip | None = None
     # Every local branch's and remote-tracking ref's commit, read once with the default branch.
     refs: git.RepositoryRefs | None = None
+    # The branch the repository's work is based on (worktree_trunks, else the one most
+    # branches track, else the default branch); None without either.
+    trunk: Trunk | None = None
 
 
 def _scan(
@@ -362,16 +412,18 @@ def _scan(
     fetch_record: FetchRecord | None,
     listings: WorktreeListings,
     history: git.History | None,
+    configured_trunk: str | None,
 ) -> RepositoryScan | None:
     entries = listings.of(common)
     if not entries:
         return None
     remote_names = git.remotes(common) or []
     refs = git.repository_refs(common)
+    default = git.default_branch(common, remote_names, refs=refs, history=history)
     return RepositoryScan(
         common=common,
         name=entries[0].path.name,
-        default=git.default_branch(common, remote_names, refs=refs, history=history),
+        default=default,
         entries=entries,
         owners=owners_of([entry.path for entry in entries], terminals),
         last_fetched=last_fetched(common, fetch_record),
@@ -381,6 +433,15 @@ def _scan(
         fetch_error=fetch_outcome.error if fetch_outcome is not None else None,
         fetch_skipped=fetch_outcome.skipped if fetch_outcome is not None else None,
         refs=refs,
+        trunk=git.trunk(
+            common,
+            default,
+            refs,
+            remote_names,
+            configured_trunk,
+            history=history,
+            place=entries[0].path,
+        ),
     )
 
 
@@ -405,6 +466,8 @@ def _describe(
         patch_ids=patch_ids,
         facts=facts,
     )
+    trunk_compared_to, ahead_of_trunk = _trunk_state(repository, entry, comparison, ahead, facts)
+    trunk = repository.trunk
     entry_owners = repository.owners[entry.path]
     on_default_branch = repository.default is not None and entry.branch == repository.default.name
     return Worktree(
@@ -439,7 +502,27 @@ def _describe(
         fetch_error=repository.fetch_error,
         fetch_skipped=repository.fetch_skipped,
         last_fetch_recorded=repository.last_fetch_recorded,
+        trunk=trunk.branch.name if trunk is not None else None,
+        trunk_source=trunk.source if trunk is not None else None,
+        trunk_compared_to=trunk_compared_to,
+        ahead_of_trunk=ahead_of_trunk,
+        trunk_shown_as=trunk.shown_as if trunk is not None else None,
     )
+
+
+def configured_trunks(
+    common_dirs: list[Path], trunks: Mapping[Path, str] | None, listings: WorktreeListings
+) -> dict[Path, str]:
+    # The worktree_trunks setting (by main worktree path, resolved) by common dir, for the
+    # repositories it names. No git call without a setting.
+    if not trunks:
+        return {}
+    found: dict[Path, str] = {}
+    for common in common_dirs:
+        entries = listings.of(common)
+        if entries and entries[0].is_main and entries[0].path in trunks:
+            found[common] = trunks[entries[0].path]
+    return found
 
 
 def scan_repositories(
@@ -450,17 +533,26 @@ def scan_repositories(
     *,
     listings: WorktreeListings | None = None,
     history: git.History | None = None,
+    trunks_by_common: Mapping[Path, str] | None = None,
 ) -> list[RepositoryScan]:
-    # Each repository's worktree list, default branch and owners (cheap: no status reads),
-    # with how its fetch went when `worktree ls` fetched first. A few git calls per
-    # repository, none per worktree; repositories are read in parallel.
+    # Each repository's worktree list, default branch, trunk (`trunks_by_common` holds the
+    # configured ones, by common dir) and owners (cheap: no status reads), with how its fetch
+    # went when `worktree ls` fetched first. A few git calls per repository, none per
+    # worktree; repositories are read in parallel.
     outcomes = fetch_outcomes or {}
     run_listings = listings or WorktreeListings()
+    configured = trunks_by_common or {}
     return [
         repository
         for repository in _in_parallel(
             lambda common: _scan(
-                common, terminals, outcomes.get(common), fetch_record, run_listings, history
+                common,
+                terminals,
+                outcomes.get(common),
+                fetch_record,
+                run_listings,
+                history,
+                configured.get(common),
             ),
             common_dirs,
         )
@@ -481,14 +573,16 @@ def owned_paths(
 
 
 def _count_ahead_together(
-    repository: RepositoryScan, entries: list[GitWorktree], facts: CommitFactCache
+    repository: RepositoryScan,
+    entries: list[GitWorktree],
+    facts: CommitFactCache,
+    default: DefaultBranch | None,
 ) -> None:
-    # The ahead counts of the repository's branch worktrees against its one default ref, in a
-    # single git call, kept in `facts` for _describe. Skipped when the comparison can differ
-    # per worktree (unrelated candidates, diverged refs), when `facts` keeps nothing for the
-    # repository (shallow, grafts, replace refs) or nothing is missing; when git
-    # cannot do it, each worktree counts its own.
-    default = repository.default
+    # The ahead counts of the repository's branch worktrees against the one ref of `default`
+    # (the default branch, or the trunk), in a single git call, kept in `facts` for _describe.
+    # Skipped when the comparison can differ per worktree (unrelated candidates, diverged
+    # refs), when `facts` keeps nothing for the repository (shallow, grafts, replace refs) or
+    # nothing is missing; when git cannot do it, each worktree counts its own.
     if (
         default is None
         or repository.refs is None
@@ -514,6 +608,14 @@ def _count_ahead_together(
             facts.record_ahead(repository.common, tip, [base], count)
 
 
+def _compared_branches(repository: RepositoryScan) -> list[DefaultBranch | None]:
+    # The default branch, and the trunk when it is another branch.
+    trunk = repository.trunk
+    if trunk is None or trunk.branch is repository.default:
+        return [repository.default]
+    return [repository.default, trunk.branch]
+
+
 def describe_scans(
     repositories: list[RepositoryScan],
     *,
@@ -536,13 +638,19 @@ def describe_scans(
         if (not owned_only or repository.owners[entry.path])
         and (only is None or entry.path == only)
     ]
+    comparisons = [
+        (repository, comparison)
+        for repository in repositories
+        for comparison in _compared_branches(repository)
+    ]
     _in_parallel(
-        lambda repository: _count_ahead_together(
-            repository,
-            [entry for job_repository, entry in jobs if job_repository is repository],
+        lambda pair: _count_ahead_together(
+            pair[0],
+            [entry for job_repository, entry in jobs if job_repository is pair[0]],
             run_facts,
+            pair[1],
         ),
-        repositories,
+        comparisons,
     )
     return _in_parallel(
         lambda job: _describe(
@@ -565,10 +673,18 @@ def worktrees_of(
     gh_binary: str = "gh",
     patch_ids: PatchIdCache | None = None,
     only: Path | None = None,
+    trunks: Mapping[Path, str] | None = None,
 ) -> list[Worktree]:
-    # Read live: no commit fact cache from earlier runs.
+    # Read live: no commit fact cache from earlier runs. `trunks` is the worktree_trunks
+    # setting (by main worktree path).
+    listings = WorktreeListings()
     return describe_scans(
-        scan_repositories([common], terminals),
+        scan_repositories(
+            [common],
+            terminals,
+            listings=listings,
+            trunks_by_common=configured_trunks([common], trunks, listings),
+        ),
         check_prs=check_prs,
         gh_binary=gh_binary,
         patch_ids=patch_ids,
@@ -589,11 +705,13 @@ def inventory(
     announce_fetch: Callable[[int], None] | None = None,
     fetch_record: FetchRecord | None = None,
     commit_facts: CommitFactCache | None = None,
+    trunks: Mapping[Path, str] | None = None,
 ) -> list[Worktree]:
     """Every worktree of the repositories holding live terminals, of those under `roots` and
-    of the `checkouts`. With `fetch`, each repository's default branch is fetched first
-    (fetch.fetch_repositories, the only write); everything else only reads. Sizes are measured
-    only when a size cache is given; the patch-id cache is saved once at the end. Patch-ids
+    of the `checkouts`. With `fetch`, each repository's default branch (and its trunk, when
+    that differs) is fetched first (fetch.fetch_repositories, the only write); everything
+    else only reads. `trunks` is the worktree_trunks setting (by main worktree path). Sizes
+    are measured only when a size cache is given; the patch-id cache is saved once at the end. Patch-ids
     are cached by commit, so a fetch that moves a remote-tracking ref leaves them valid.
     `announce_fetch` is told how many repositories are about to be fetched (not when none);
     `fetch_record` keeps herdrmap's own fetch times, which count as fetches like FETCH_HEAD.
@@ -605,8 +723,9 @@ def inventory(
     common_dirs = discover_repositories(
         terminals, roots, live_only=True, checkouts=checkouts, listings=listings
     )
+    trunks_by_common = configured_trunks(common_dirs, trunks, listings)
     fetch_outcomes = (
-        fetch_repositories(common_dirs, fetch_record, announce_fetch)
+        fetch_repositories(common_dirs, fetch_record, announce_fetch, trunks_by_common)
         if fetch and common_dirs
         else {}
     )
@@ -620,6 +739,7 @@ def inventory(
             fetch_record,
             listings=listings if not fetch_outcomes else None,
             history=run_facts,
+            trunks_by_common=trunks_by_common,
         ),
         check_prs=check_prs,
         gh_binary=gh_binary,

@@ -11,7 +11,15 @@ from pathlib import Path
 import pytest
 from herdrmap_fakes import FakeAttentionSource, FakeBranchReader, FakeTerminalHost, make_terminal
 from typer.testing import CliRunner
-from worktree_repos import add_worktree, commit, git, make_repository, squash_merge
+from worktree_repos import (
+    add_origin,
+    add_worktree,
+    commit,
+    git,
+    make_repository,
+    push_branch,
+    squash_merge,
+)
 
 from herdrmap.core.models import Settings, Terminal
 from herdrmap.frontend.app import create_app
@@ -141,27 +149,34 @@ def test_cold_warm_and_cache_free_runs_give_the_same_worktrees(tmp_path: Path) -
     assert json.loads((tmp_path / "cache" / "commit_facts.json").read_text())["version"] == 1
 
 
-def _shop_with_merged_worktrees(parent: Path, count: int) -> list[Path]:
+def _shop_with_merged_worktrees(parent: Path, count: int, *, with_trunk: bool) -> list[Path]:
     # The main checkout and `count` worktrees, each with its own commit fast-forwarded into
-    # main, so every one is merged and none needs a squash check.
+    # main, so every one is merged and none needs a squash check. `with_trunk`: each stream
+    # branch tracks origin/release-2, which is then the trunk.
     shop = make_repository(parent)
+    if with_trunk:
+        add_origin(shop, parent)
+        push_branch(shop, "release-2", 1)
     paths = [shop]
     for index in range(count):
         worktree = add_worktree(shop, f"acme-shop-stream-{index}", f"stream-{index}")
         commit(worktree, f"stream-{index}.txt", f"stream {index}")
         git(shop, "merge", "-q", "--ff-only", f"stream-{index}")
+        if with_trunk:
+            git(shop, "branch", "-q", "--set-upstream-to=origin/release-2", f"stream-{index}")
         paths.append(worktree)
     return paths
 
 
+@pytest.mark.parametrize("with_trunk", [False, True], ids=["default-trunk", "tracked-trunk"])
 @pytest.mark.parametrize("cache_state", ["cold", "warm"])
 def test_git_calls_grow_per_repository_not_per_worktree(
-    tmp_path: Path, git_calls: GitCalls, cache_state: str
+    tmp_path: Path, git_calls: GitCalls, cache_state: str, with_trunk: bool
 ) -> None:
     counts: dict[int, tuple[int, int]] = {}
     for count in (2, 6):
         folder = tmp_path / f"with-{count}"
-        paths = _shop_with_merged_worktrees(folder, count)
+        paths = _shop_with_merged_worktrees(folder, count, with_trunk=with_trunk)
         terminals = [make_terminal(f"t{index}", cwd=path) for index, path in enumerate(paths)]
         plugin = _plugin(folder)
         git_calls()
@@ -172,6 +187,10 @@ def test_git_calls_grow_per_repository_not_per_worktree(
         lines = git_calls()
         assert len(contribution.extras) == count + 1
         counts[count] = (_status_calls(lines), len(lines) - _status_calls(lines))
+        listed = inventory(terminals, [], commit_facts=CommitFactCache())
+        assert {worktree.trunk_source for worktree in listed} == {
+            "tracked" if with_trunk else "default"
+        }
 
     # One status read per worktree (it is never cached), and the same number of other calls
     # whatever the number of worktrees.

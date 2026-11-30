@@ -8,8 +8,9 @@ from pydantic import BaseModel, Field
 
 # The version of `herdrmap worktree ls --json`; its own, since its shape did not change when
 # herdrmap's map JSON went to version 2. Still 1: compared_to, merged_into, last_fetched,
-# has_remote, fetched, fetch_error, fetch_skipped and the merged_by values "squash", "rebase"
-# and "no_changes" were added without changing an existing key.
+# has_remote, fetched, fetch_error, fetch_skipped, trunk, trunk_source, trunk_compared_to,
+# ahead_of_trunk and the merged_by values "squash", "rebase" and "no_changes" were added
+# without changing an existing key.
 WORKTREE_JSON_VERSION = 1
 
 
@@ -40,6 +41,24 @@ class DefaultBranch(BaseModel, frozen=True):
     # The remotes whose remote-tracking branch of it is a candidate that shares history with
     # origin's (the upstream remote's and origin's): the ones `worktree ls` fetches.
     tracking_remotes: list[str] = Field(default_factory=list)
+
+
+class TrunkSource(StrEnum):
+    # Where a repository's trunk came from. SETTING: worktree_trunks in the config. TRACKED:
+    # the remote-tracking branch most local branches track (under another name than their
+    # own). DEFAULT: neither, so the trunk is the default branch.
+    SETTING = "setting"
+    TRACKED = "tracked"
+    DEFAULT = "default"
+
+
+class Trunk(BaseModel, frozen=True):
+    # The branch a repository's work is based on, compared like the default branch (`branch`
+    # is the default branch itself when the trunk is it). `shown_as` names it in the text
+    # line: the tracked remote-tracking branch ("origin/release-2") or the configured name.
+    branch: DefaultBranch
+    source: TrunkSource
+    shown_as: str
 
 
 class FetchSkip(StrEnum):
@@ -115,6 +134,15 @@ class Worktree(BaseModel, frozen=True):
     fetch_error: str | None = None
     # Set (with `fetched` None) when it could have been fetched but was not: "recent".
     fetch_skipped: FetchSkip | None = None
+    # The repository's trunk (a branch name, like default_branch), where it came from, the
+    # short name of the ref compared with and how many commits are on none of its refs; the
+    # same as default_branch, compared_to and ahead when the trunk is the default branch.
+    trunk: str | None = None
+    trunk_source: TrunkSource | None = None
+    trunk_compared_to: str | None = None
+    ahead_of_trunk: int | None = None
+    # How the text line names the trunk ("origin/release-2"). Text only, never in the JSON.
+    trunk_shown_as: str | None = Field(default=None, exclude=True)
     # Whether `last_fetched` is herdrmap's own recorded fetch (not FETCH_HEAD): the freshness
     # line then names the ref it refreshed. Text only, never in the JSON.
     last_fetch_recorded: bool = Field(default=False, exclude=True)

@@ -14,7 +14,15 @@ import pytest
 import typer
 from herdrmap_fakes import FakeAttentionSource, FakeBranchReader, FakeTerminalHost, make_terminal
 from typer.testing import CliRunner, Result
-from worktree_repos import add_origin, add_worktree, commit, git, make_repository
+from worktree_repos import (
+    add_origin,
+    add_worktree,
+    commit,
+    git,
+    make_repository,
+    push_branch,
+    track,
+)
 
 from herdrmap.core.exit_codes import ExitCode
 from herdrmap.core.models import Settings, Terminal
@@ -927,6 +935,104 @@ def test_rm_fetches_the_default_branch_and_the_upstream_narrowly_even_when_recen
         environment = environment_file.read_text().splitlines()
         assert "GIT_TERMINAL_PROMPT=0" in environment
         assert f"GIT_SSH_COMMAND={fetch.DEFAULT_SSH_COMMAND}" in environment
+
+
+@pytest.mark.parametrize("command", ["ls", "rm"])
+@pytest.mark.parametrize(
+    "trackers, refspecs",
+    [
+        (
+            2,
+            [
+                "+refs/heads/main:refs/remotes/origin/main",
+                "+refs/heads/release-2:refs/remotes/origin/release-2",
+            ],
+        ),
+        (1, ["+refs/heads/main:refs/remotes/origin/main"]),
+    ],
+    ids=["trunk-differs", "trunk-is-the-default-branch"],
+)
+def test_the_fetch_adds_the_trunk_only_when_it_is_not_the_default_branch(
+    tmp_path: Path,
+    shop: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    command: str,
+    trackers: int,
+    refspecs: list[str],
+) -> None:
+    add_origin(shop, tmp_path)
+    push_branch(shop, "release-2", 2)
+    feature = add_worktree(shop, "acme-shop-checkout", "checkout")
+    for number in range(trackers):
+        track(shop, f"stream-{number}", "origin/release-2")
+    captures = _stand_in_git(tmp_path, monkeypatch, "exit 0")
+    arguments = (
+        ["worktree", "ls", "--json", "--fetch"]
+        if command == "ls"
+        else ["worktree", "rm", str(feature)]
+    )
+
+    result = _run(tmp_path, [make_terminal("t1", cwd=shop)], arguments, answer="n\n")
+
+    assert result.exception is None or isinstance(result.exception, SystemExit), result.output
+    commands = [path.read_text().splitlines() for path in _captured(captures, "arguments")]
+    # The trunk has its own fetch, after the default branch's.
+    assert sorted(commands) == sorted(
+        ["--git-dir", str(shop / ".git"), *_NARROW_FETCH_OPTIONS, refspec] for refspec in refspecs
+    )
+
+
+@pytest.mark.parametrize("command", ["ls", "rm"])
+def test_a_trunk_deleted_on_the_remote_does_not_fail_the_fetch(
+    tmp_path: Path, shop: Path, command: str
+) -> None:
+    origin = add_origin(shop, tmp_path)
+    push_branch(shop, "release-2", 2)
+    feature = add_worktree(shop, "acme-shop-checkout", "checkout")
+    track(shop, "stream-0", "origin/release-2")
+    track(shop, "stream-1", "origin/release-2")
+    git(origin, "branch", "-q", "-D", "release-2")
+    arguments = (
+        ["worktree", "ls", "--json", "--fetch"]
+        if command == "ls"
+        else ["worktree", "rm", str(feature), "--yes"]
+    )
+
+    result = _run(tmp_path, [make_terminal("t1", cwd=shop)], arguments)
+
+    assert result.exit_code == 0, result.output
+    if command == "ls":
+        listed = _listed(result)[shop]
+        assert (listed["fetched"], listed["fetch_error"], listed["trunk"]) == (
+            True,
+            None,
+            "release-2",
+        )
+    else:
+        assert not feature.exists()
+    assert result.stderr == ""
+    assert _recorded(tmp_path) == {str(shop / ".git")}
+
+
+def test_a_configured_remote_trunk_is_fetched_before_it_exists_here(
+    tmp_path: Path, shop: Path
+) -> None:
+    add_origin(shop, tmp_path)
+    git(shop, "push", "-q", "origin", "main:release-4")
+    git(shop, "update-ref", "-d", "refs/remotes/origin/release-4")
+    settings = Settings(worktree_trunks={shop: "origin/release-4"})
+
+    result = _run(
+        tmp_path, [make_terminal("t1", cwd=shop)], ["worktree", "ls", "--json", "--fetch"], settings
+    )
+
+    listed = _listed(result)[shop]
+    assert (listed["trunk"], listed["trunk_source"], listed["trunk_compared_to"]) == (
+        "release-4",
+        "setting",
+        "origin/release-4",
+    )
+    assert result.stderr == ""
 
 
 def _unreachable_for_rm(tmp_path: Path, shop: Path, monkeypatch: pytest.MonkeyPatch) -> str:

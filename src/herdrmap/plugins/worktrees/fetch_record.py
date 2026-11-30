@@ -16,10 +16,11 @@ def default_fetch_record_path() -> Path:
 
 
 class FetchRecord:
-    # When `worktree ls` last fetched each repository successfully (epoch seconds, by common
-    # dir). herdrmap fetches with --no-write-fetch-head, so this is where its own fetches are
-    # remembered. With a path it is kept in that JSON file between runs (an unreadable file is
-    # ignored, a failed write only logs); without one, for this run only. Thread-safe.
+    # When `worktree ls --fetch` or `worktree rm` last fetched each repository successfully
+    # (epoch seconds, by common dir). herdrmap fetches with --no-write-fetch-head, so this is
+    # where its own fetches are remembered. With a path it is kept in that JSON file between
+    # runs (an unreadable file is ignored, a failed write only logs); without one, for this run
+    # only. Thread-safe.
     def __init__(self, path: Path | None = None) -> None:
         self._path = path
         self._lock = threading.Lock()
@@ -79,3 +80,13 @@ def last_fetched(common: Path, record: FetchRecord | None) -> datetime | None:
         if fetched_at is not None
     ]
     return datetime.fromtimestamp(max(times), tz=UTC) if times else None
+
+
+def last_fetch_is_recorded(common: Path, record: FetchRecord | None) -> bool:
+    # Whether last_fetched's time is herdrmap's own recorded fetch (at least as new as every
+    # non-empty FETCH_HEAD), so it is known which refs it refreshed.
+    recorded = record.recorded(common) if record is not None else None
+    if recorded is None:
+        return False
+    fetch_head = git.last_fetched(common)
+    return fetch_head is None or recorded >= fetch_head

@@ -716,6 +716,20 @@ def fetch_targets(common: Path) -> list[tuple[str, str]]:
     return [(remote, default.name) for remote in default.tracking_remotes]
 
 
+def branch_upstream(common: Path, branch: str) -> tuple[str, str] | None:
+    # (remote, branch on that remote) the local branch pulls from, when it is one of the
+    # repository's remotes and a branch there; None otherwise (no upstream, a local one).
+    known_remotes = remotes(common) or []
+    remote = _upstream_remote(common, branch, known_remotes)
+    if remote is None:
+        return None
+    output = _output([*_read_repository(common), "config", "--get", f"branch.{branch}.merge"])
+    merge_ref = output.strip() if output else ""
+    if not merge_ref.startswith(_LOCAL_BRANCH_PREFIX):
+        return None
+    return remote, merge_ref.removeprefix(_LOCAL_BRANCH_PREFIX)
+
+
 def fetch_command(common: Path, remote: str, branch: str) -> list[str]:
     # Fetches only the default branch into its remote-tracking ref: no tags, no submodules, no
     # prune, no auto maintenance or commit-graph write, and no opportunistic updates through

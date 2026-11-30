@@ -72,3 +72,36 @@ to the repository (a remote-tracking ref and FETCH_HEAD).
   (`~/.herdrmap/cache/commit_facts.json`: merge bases, ancestry, ahead counts and squash
   verdicts, by commit): a moved ref is a new key, never a stale entry. `worktree rm` does not
   use it.
+
+## Amended 2026-11-30
+
+The owner changed the default: `worktree ls` no longer fetches unless asked.
+
+- Why: fetching by default made every listing wait on the network (up to 60 seconds) and
+  write to the repositories, even when the person only wanted to look. Stale data only
+  matters at `worktree rm`, where a branch merged on the remote would otherwise be refused
+  as unmerged, and `rm` now refreshes its own repository before it decides.
+- `worktree ls` fetches on request: `--fetch`, or `"worktree_fetch": true` in the config
+  (the setting keeps working; its default is now false, and the flag still wins). Without a
+  fetch it reads offline and prints, per repository with a remote last fetched more than an
+  hour ago (`STALE_CHECK_SECONDS`) or never, one line such as
+  `acme-shop: checked against origin/main 3h ago (run herdrmap worktree ls --fetch)`. The age
+  is the newer of herdrmap's fetch record and the repository's non-empty `FETCH_HEAD` files
+  (read only); the ref is named only when the time is herdrmap's own fetch (else "last
+  fetched 3h ago"), and the advice is a plain `git fetch` when the default branch is not
+  compared with a remote-tracking ref, so following it always clears the line. The JSON is
+  unchanged.
+- `worktree rm` refreshes first: it plans from local data, and when the plan is refused
+  whatever the remote says (main worktree, live session, folder gone, not a worktree) it stops
+  without fetching. Otherwise it fetches that one repository only (a progress line on stderr
+  when it is a terminal), with the same narrow command and non-interactive environment: the default
+  branch from the remotes `ls` would fetch, then the worktree branch's own upstream when it
+  has one (an upstream branch gone from the remote is not a failure). It has the same 20
+  second limit, ignores the 15-minute skip, and records a successful fetch in the fetch record.
+  If it fails or times out, one line goes to stderr
+  (`could not refresh acme-shop from origin: <reason>; deciding on local data`) and the
+  removal goes on as before. `rm --no-fetch` skips the refresh for offline use. The plan is
+  then read again, live, from the refreshed refs.
+- The plugin still writes to repositories in two places only: `worktree rm` (its refresh,
+  `git worktree remove`, `git branch -d`) and `worktree ls` with `--fetch` or the setting.
+  Every fetch runs from `fetch.py`.

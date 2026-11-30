@@ -104,7 +104,7 @@ class WorktreePlugin:
     def contribute(self, terminals: list[Terminal]) -> PluginContribution:
         # Only the repositories holding the terminals' own folders are read here, and only the
         # worktrees that hold a terminal are read in full (reused for a few seconds). Never
-        # fetches: only `worktree ls` does.
+        # fetches: only `worktree ls --fetch` and `worktree rm` do.
         worktrees = self._owned_worktrees(terminals)
         extras: dict[str, object] = {}
         badges: dict[str, list[Badge]] = {}

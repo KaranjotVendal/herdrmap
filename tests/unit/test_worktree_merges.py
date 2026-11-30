@@ -340,37 +340,45 @@ def _hint_lines(result: Result) -> list[str]:
     return [line for line in hints.splitlines() if line]
 
 
+_FRESHNESS_SUGGESTION = "(run herdrmap worktree ls --fetch)"
+
+
 @pytest.mark.parametrize(
-    "with_remote, fetched_days_ago, expected",
+    "with_remote, fetched_seconds_ago, expected",
     [
-        (True, 10, "acme-shop: last fetched 10 days ago; run: git -C {path} fetch"),
-        (True, 1, None),
-        (True, None, "acme-shop: never fetched; run: git -C {path} fetch"),
+        (
+            True,
+            10 * _DAY_SECONDS,
+            f"acme-shop: last fetched 10d ago {_FRESHNESS_SUGGESTION}",
+        ),
+        (True, 3 * 3600, f"acme-shop: last fetched 3h ago {_FRESHNESS_SUGGESTION}"),
+        (True, 10 * 60, None),
+        (True, None, f"acme-shop: never checked against origin/main here {_FRESHNESS_SUGGESTION}"),
         (False, None, None),
     ],
-    ids=["stale", "fresh", "never-fetched", "no-remote"],
+    ids=["days", "hours", "fresh", "never-checked", "no-remote"],
 )
-def test_a_repository_not_fetched_for_a_week_gets_a_fetch_hint(
+def test_a_repository_not_checked_for_an_hour_gets_a_freshness_line(
     tmp_path: Path,
     shop: Path,
     with_remote: bool,
-    fetched_days_ago: int | None,
+    fetched_seconds_ago: int | None,
     expected: str | None,
 ) -> None:
     if with_remote:
         add_origin(shop, tmp_path)
     fetch_head = shop / ".git" / "FETCH_HEAD"
-    if fetched_days_ago is not None:
+    if fetched_seconds_ago is not None:
         fetch_head.write_text(_FETCH_HEAD_LINE)
-        fetched_at = time.time() - fetched_days_ago * _DAY_SECONDS - 60
+        fetched_at = time.time() - fetched_seconds_ago - 60
         os.utime(fetch_head, (fetched_at, fetched_at))
     terminals = [make_terminal("t1", cwd=shop)]
 
     hints = _hint_lines(_ls(tmp_path, terminals, "--no-fetch"))
     [listed] = _listed(_ls(tmp_path, terminals, "--json", "--no-fetch")).values()
 
-    assert hints == ([expected.format(path=shop)] if expected else [])
-    if fetched_days_ago is None:
+    assert hints == ([expected] if expected else [])
+    if fetched_seconds_ago is None:
         assert listed["last_fetched"] is None
     else:
         assert isinstance(listed["last_fetched"], str)
@@ -545,14 +553,14 @@ def test_the_newest_fetch_of_any_worktree_is_the_last_fetch(tmp_path: Path, shop
     [worktree_fetch] = list((common / "worktrees").glob("*/FETCH_HEAD"))
     now = time.time()
     os.utime(main_fetch, (now - 30 * _DAY_SECONDS, now - 30 * _DAY_SECONDS))
-    os.utime(worktree_fetch, (now - 2 * _DAY_SECONDS, now - 2 * _DAY_SECONDS))
+    os.utime(worktree_fetch, (now - 600, now - 600))
 
     listed = _listed(_ls(tmp_path, [make_terminal("t1", cwd=shop)], "--json", "--no-fetch"))
     hints = _hint_lines(_ls(tmp_path, [make_terminal("t1", cwd=shop)], "--no-fetch"))
 
     fetched = listed[shop]["last_fetched"]
     assert isinstance(fetched, str)
-    assert datetime.fromisoformat(fetched).timestamp() == pytest.approx(now - 2 * _DAY_SECONDS)
+    assert datetime.fromisoformat(fetched).timestamp() == pytest.approx(now - 600)
     assert hints == []
 
 

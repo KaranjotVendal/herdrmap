@@ -1,9 +1,12 @@
 from __future__ import annotations
 
+from collections.abc import Callable
 from pathlib import Path
 
 from herdrmap.core.models import Terminal, TerminalState
 from herdrmap.plugins.worktrees import git
+from herdrmap.plugins.worktrees.fetch import RefreshFailure, refresh_repository
+from herdrmap.plugins.worktrees.fetch_record import FetchRecord
 from herdrmap.plugins.worktrees.inventory import (
     comparison_for,
     discover_repositories,
@@ -24,6 +27,17 @@ from herdrmap.plugins.worktrees.squash import PatchIdCache
 from herdrmap.utils.logging import initialise_logger
 
 logger = initialise_logger(__name__)
+
+
+def refresh_before_removal(
+    worktree: Worktree,
+    record: FetchRecord | None = None,
+    announce: Callable[[list[str]], None] | None = None,
+) -> RefreshFailure | None:
+    """Refresh the worktree's repository from its remote (fetch.refresh_repository: the
+    default branch, then the branch's upstream) so its plan can be decided on fresh refs.
+    Why it failed; None when it succeeded or there was nothing to fetch."""
+    return refresh_repository(worktree.common_dir, worktree.branch, record, announce)
 
 
 def _live_terminals_inside(path: Path, terminals: list[Terminal]) -> list[Owner]:

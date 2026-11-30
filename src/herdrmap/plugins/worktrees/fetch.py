@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import math
 import os
 import shlex
 import signal
@@ -44,6 +45,8 @@ _REAP_SECONDS = 2.0
 _SHORT_MESSAGE_LENGTH = 300
 _AUTHENTICATION = "authentication"
 _NETWORK = "network"
+# How git's reason starts when the branch asked for is gone from the remote.
+_GONE_REMOTE_BRANCH = "couldn't find remote ref"
 _REF_LOCKED = "ref locked (another git process is using it)"
 _REF_LOCK_SIGNS = ("cannot lock ref",)
 # Phrases a remote (or its transport) gives when it refused the credentials; a local
@@ -197,9 +200,14 @@ def _wait_for(
 
 
 def _run_fetch(
-    command: list[str], environment: dict[str, str], deadline: float, run: _FetchRun
+    command: list[str],
+    environment: dict[str, str],
+    deadline: float,
+    run: _FetchRun,
+    limit_seconds: float | None = None,
 ) -> str | None:
-    # One git fetch; None when it succeeded, else why it did not.
+    # One git fetch; None when it succeeded, else why it did not. A timeout reports
+    # `limit_seconds` when given, else the time this fetch had.
     if run.past_deadline():
         return _not_started_message()
     started = time.monotonic()
@@ -225,7 +233,8 @@ def _run_fetch(
         _reap(process)
         if run.past_deadline():
             return _stopped_message()
-        return f"timed out after {round(deadline - started)}s"
+        allowed = limit_seconds if limit_seconds is not None else deadline - started
+        return f"timed out after {round(allowed)}s"
     if process.returncode == 0:
         return None
     return describe_fetch_error(errors.decode("utf-8", errors="replace"))
@@ -337,3 +346,70 @@ def fetch_repositories(
         outcomes[plan.common] = result if result is not None else _not_started()
     fetch_record.save()
     return outcomes
+
+
+@dataclass(frozen=True)
+class RefreshFailure:
+    # Why `worktree rm` could not refresh its repository: the remote it was fetching from and
+    # the short reason.
+    remote: str
+    reason: str
+
+
+def refresh_repository(
+    common: Path,
+    branch: str | None,
+    record: FetchRecord | None = None,
+    announce: Callable[[list[str]], None] | None = None,
+) -> RefreshFailure | None:
+    """Fetch one repository for `worktree rm`: the default branch from the remotes
+    `worktree ls --fetch` uses, then the worktree branch's own upstream (when it has one),
+    with the same narrow command and non-interactive environment, all within
+    FETCH_TIMEOUT_SECONDS. A recent fetch is not skipped. An upstream branch gone from the
+    remote is not a failure. A successful fetch of the default branch is kept in `record`,
+    which is saved. `announce` is told the remotes before anything is fetched. None when it
+    succeeded or there was nothing to fetch."""
+    targets = git.fetch_targets(common)
+    if not targets:
+        return None
+    fetch_record = record if record is not None else FetchRecord()
+    upstream = git.branch_upstream(common, branch) if branch is not None else None
+    if announce is not None:
+        remotes = [remote for remote, _branch in targets]
+        if upstream is not None:
+            remotes.append(upstream[0])
+        announce(list(dict.fromkeys(remotes)))
+    environment = fetch_environment(os.environ, git.configured_ssh_command(common))
+    # No phase deadline: only this repository's own limit applies.
+    run = _FetchRun(math.inf)
+    repository_deadline = time.monotonic() + FETCH_TIMEOUT_SECONDS
+    for remote, remote_branch in targets:
+        error = _run_fetch(
+            git.fetch_command(common, remote, remote_branch),
+            environment,
+            repository_deadline,
+            run,
+            FETCH_TIMEOUT_SECONDS,
+        )
+        if error is not None:
+            logger.info(f"refresh of {remote}/{remote_branch} into {common} failed: {error}")
+            return RefreshFailure(remote=remote, reason=error)
+    fetch_record.record(common, time.time())
+    fetch_record.save()
+    if upstream is None or upstream in targets:
+        return None
+    remote, remote_branch = upstream
+    error = _run_fetch(
+        git.fetch_command(common, remote, remote_branch),
+        environment,
+        repository_deadline,
+        run,
+        FETCH_TIMEOUT_SECONDS,
+    )
+    if error is None:
+        return None
+    if error.startswith(_GONE_REMOTE_BRANCH):
+        logger.info(f"upstream {remote}/{remote_branch} of {common} is gone from the remote")
+        return None
+    logger.info(f"refresh of {remote}/{remote_branch} into {common} failed: {error}")
+    return RefreshFailure(remote=remote, reason=error)

@@ -24,10 +24,10 @@ _FALLBACK_DEFAULT_BRANCHES = ("main", "master")
 # to be worked out as the repository's trunk.
 TRUNK_MIN_TRACKING_BRANCHES = 2
 # repository_refs separates its fields with NUL, which no ref, remote name or path holds;
-# a line has the commit, ref and symbolic target, then the upstream's ref, remote and ref on
-# that remote.
+# a line has the commit, ref, symbolic target and committer date ("<seconds> <zone>"), then
+# the upstream's ref, remote and ref on that remote.
 _REF_FIELD_SEPARATOR = "\0"
-_REF_FIELDS = 3
+_REF_FIELDS = 4
 _UPSTREAM_FIELDS = 3
 # Reading a whole branch diff or a base's patches can take longer than a plain read.
 _PATCH_TIMEOUT_SECONDS = 60.0
@@ -333,6 +333,29 @@ def uncommitted_count(path: Path) -> int | None:
     return len(entries) if entries is not None else None
 
 
+def ignored_paths(path: Path) -> list[str] | None:
+    # The ignored paths in the worktree, relative to it, a fully ignored folder once with a
+    # trailing "/" ("node_modules/"); git does not look inside such a folder, so a large one
+    # costs no more than a plain status. None when git cannot tell.
+    output = _output(
+        [
+            "--no-optional-locks",
+            "-C",
+            str(path),
+            "ls-files",
+            "--others",
+            "--ignored",
+            "--exclude-standard",
+            "--directory",
+            "--no-empty-directory",
+            "-z",
+        ]
+    )
+    if output is None:
+        return None
+    return [entry for entry in output.split("\0") if entry]
+
+
 def _porcelain_entries(output: str) -> list[str]:
     fields = output.split("\0")
     entries: list[str] = []
@@ -380,11 +403,13 @@ class Upstream:
 @dataclass(frozen=True)
 class RepositoryRefs:
     # One read of every local branch and remote-tracking ref: its commit, the target of each
-    # symbolic one ("" for a ref that is not symbolic) and each local branch's upstream (only
-    # those that have one).
+    # symbolic one ("" for a ref that is not symbolic), each local branch's upstream (only
+    # those that have one; its `ref` is missing from `tips` when git marks it gone) and each
+    # ref's committer date in seconds since the epoch (when git gave one).
     tips: dict[str, str] = field(default_factory=dict)
     symbolic: dict[str, str] = field(default_factory=dict)
     upstreams: dict[str, Upstream] = field(default_factory=dict)
+    committed_at: dict[str, int] = field(default_factory=dict)
 
     def tips_of(self, refs: list[str]) -> dict[str, str]:
         return {ref: self.tips[ref] for ref in refs if ref in self.tips}
@@ -392,17 +417,28 @@ class RepositoryRefs:
     def branch_tip(self, branch: str) -> str | None:
         return self.tips.get(branch_ref(branch))
 
+    def remote_tracking_tips(self) -> list[str]:
+        # The commits of every remote-tracking branch (symbolic ones like origin/HEAD left
+        # out), each once, sorted.
+        return sorted(
+            {
+                commit
+                for ref, commit in self.tips.items()
+                if ref.startswith(_REMOTES_PREFIX) and not self.symbolic.get(ref)
+            }
+        )
+
 
 def repository_refs(common: Path) -> RepositoryRefs | None:
     # All of refs/heads and refs/remotes in one for-each-ref, with each local branch's
-    # upstream; None when git cannot tell. The commit, ref and symbolic target are always
-    # read; the upstream fields only when all three are there (a remote named by a path with
-    # spaces or odd characters never costs a ref).
+    # upstream and each ref's committer date; None when git cannot tell. The commit, ref,
+    # symbolic target and date are always read; the upstream fields only when all three are
+    # there (a remote named by a path with spaces or odd characters never costs a ref).
     output = _output(
         [
             *_read_repository(common),
             "for-each-ref",
-            "--format=%(objectname)%00%(refname)%00%(symref)%00%(upstream)"
+            "--format=%(objectname)%00%(refname)%00%(symref)%00%(committerdate:raw)%00%(upstream)"
             "%00%(upstream:remotename)%00%(upstream:remoteref)",
             _LOCAL_BRANCH_PREFIX,
             _REMOTES_PREFIX,
@@ -413,18 +449,24 @@ def repository_refs(common: Path) -> RepositoryRefs | None:
     tips: dict[str, str] = {}
     symbolic: dict[str, str] = {}
     upstreams: dict[str, Upstream] = {}
+    committed_at: dict[str, int] = {}
     for line in output.splitlines():
         fields = line.split(_REF_FIELD_SEPARATOR)
-        commit, ref, target = [*fields, "", ""][:_REF_FIELDS]
+        commit, ref, target, date = [*fields, *[""] * _REF_FIELDS][:_REF_FIELDS]
         if not commit or not ref:
             continue
         tips[ref] = commit
         symbolic[ref] = target
+        seconds = date.split(" ")[0]
+        if seconds.isdigit():
+            committed_at[ref] = int(seconds)
         upstream_fields = fields[_REF_FIELDS:]
         if len(upstream_fields) == _UPSTREAM_FIELDS and all(upstream_fields):
             upstream_ref, upstream_remote, merge_ref = upstream_fields
             upstreams[ref] = Upstream(ref=upstream_ref, remote=upstream_remote, merge_ref=merge_ref)
-    return RepositoryRefs(tips=tips, symbolic=symbolic, upstreams=upstreams)
+    return RepositoryRefs(
+        tips=tips, symbolic=symbolic, upstreams=upstreams, committed_at=committed_at
+    )
 
 
 def _remote_head(common: Path, refs: RepositoryRefs | None) -> str | None:
@@ -745,10 +787,13 @@ def is_ancestor(common: Path, tip: str, ref: str) -> bool:
     return ancestry(common, tip, ref) is True
 
 
-def ahead_counts(common: Path, branches: list[str], base: str) -> dict[str, tuple[str, int]] | None:
+def ahead_counts(
+    common: Path, branches: list[str], base: str
+) -> dict[str, tuple[str, int, int]] | None:
     # For each of the local `branches` that exists: (its commit, how many of its commits are
-    # not on `base`), all in one for-each-ref (%(ahead-behind:), git 2.41 or later). None when
-    # git cannot tell; the caller then counts each branch on its own.
+    # not on `base`, how many of `base`'s are not on it), all in one for-each-ref
+    # (%(ahead-behind:), git 2.41 or later). None when git cannot tell; the caller then counts
+    # each branch on its own.
     if not branches:
         return {}
     output = _output(
@@ -761,14 +806,92 @@ def ahead_counts(common: Path, branches: list[str], base: str) -> dict[str, tupl
     )
     if output is None:
         return None
-    counts: dict[str, tuple[str, int]] = {}
+    counts: dict[str, tuple[str, int, int]] = {}
     wanted = {branch_ref(branch): branch for branch in branches}
     for line in output.splitlines():
         parts = line.split(" ")
-        if len(parts) != 4 or parts[1] not in wanted or not parts[2].isdigit():
+        if (
+            len(parts) != 4
+            or parts[1] not in wanted
+            or not parts[2].isdigit()
+            or not parts[3].isdigit()
+        ):
             continue
-        counts[wanted[parts[1]]] = (parts[0], int(parts[2]))
+        counts[wanted[parts[1]]] = (parts[0], int(parts[2]), int(parts[3]))
     return counts
+
+
+def commits_behind(common: Path, tip: str, base_refs: list[str]) -> int | None:
+    # How many commits of `base_refs` are not on `tip`; None when git cannot tell.
+    output = _output(
+        [*_read_repository(common), "rev-list", "--count", *base_refs, "--not", tip, "--"]
+    )
+    return int(output.strip()) if output is not None and output.strip().isdigit() else None
+
+
+def unpushed_counts(common: Path, tips: list[str], excluded: list[str]) -> dict[str, int] | None:
+    # For each of the commits `tips`: how many commits reachable from it are reachable from
+    # none of the `excluded` commits, all from one rev-list (the commits and their parents,
+    # walked here). None when git cannot tell.
+    if not tips:
+        return {}
+    revisions = [*tips, *(f"^{commit}" for commit in excluded)]
+    output = _run_bytes(
+        [*_read_repository(common), "rev-list", "--parents", "--stdin"],
+        "".join(f"{revision}\n" for revision in revisions).encode("ascii"),
+        timeout=_READ_TIMEOUT_SECONDS,
+    )
+    if output is None:
+        return None
+    parents: dict[str, list[str]] = {}
+    for line in output.decode("ascii", errors="replace").splitlines():
+        commit, *commit_parents = line.split()
+        parents[commit] = commit_parents
+    counts: dict[str, int] = {}
+    for tip in tips:
+        seen: set[str] = set()
+        pending = [tip] if tip in parents else []
+        while pending:
+            commit = pending.pop()
+            if commit in seen:
+                continue
+            seen.add(commit)
+            pending.extend(parent for parent in parents[commit] if parent in parents)
+        counts[tip] = len(seen)
+    return counts
+
+
+def commit_times(common: Path, commits: list[str]) -> dict[str, int] | None:
+    # Each commit's committer date in seconds since the epoch, in one read; None when git
+    # cannot tell.
+    if not commits:
+        return {}
+    output = _output(
+        [*_read_repository(common), "log", "--no-walk=unsorted", "--format=%H %ct", *commits, "--"]
+    )
+    if output is None:
+        return None
+    times: dict[str, int] = {}
+    for line in output.splitlines():
+        commit, _separator, seconds = line.partition(" ")
+        if seconds.isdigit():
+            times[commit] = int(seconds)
+    return times
+
+
+def on_a_local_branch(common: Path, commit: str) -> bool | None:
+    # Whether some local branch holds the commit; None when git cannot tell.
+    output = _output(
+        [
+            *_read_repository(common),
+            "for-each-ref",
+            "--count=1",
+            f"--contains={commit}",
+            "--format=%(refname)",
+            _LOCAL_BRANCH_PREFIX,
+        ]
+    )
+    return bool(output.strip()) if output is not None else None
 
 
 def merge_base(common: Path, tip: str, base: str) -> str | None:

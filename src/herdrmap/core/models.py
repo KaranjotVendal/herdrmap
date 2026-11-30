@@ -15,6 +15,9 @@ from pydantic import BaseModel, Field, JsonValue
 # contract: within a version, changes are additive only (the badge's `short` and `detail` were
 # added within 3).
 JSON_SCHEMA_VERSION = 3
+# How many days without a commit make a pushed, unfinished worktree branch stale, unless the
+# config sets worktree_stale_days.
+WORKTREE_STALE_DAYS_DEFAULT = 30
 
 
 class AgentStatus(StrEnum):
@@ -277,12 +280,17 @@ class Settings(BaseModel, frozen=True):
     # `worktree_fetch` True makes `worktree ls` fetch by default (--no-fetch still skips it).
     # `worktree_trunks` names a repository's trunk (a branch, "origin/release-2" or
     # "release-2") by its main worktree's path, overriding the worked-out one.
+    # `worktree_stale_days`: a pushed, unfinished branch with no commit for this many days is
+    # stale (at least 1). `worktree_rebuildable`: names or simple fnmatch patterns of ignored
+    # files that can be rebuilt, added to the plugin's own list.
     plugins: list[str] | None = None
     worktree_roots: list[Path] = Field(default_factory=list)
     scan_app_worktree_folder: bool = True
     app_worktree_folder: Path | None = None
     worktree_fetch: bool = False
     worktree_trunks: dict[Path, str] = Field(default_factory=dict)
+    worktree_stale_days: int = Field(default=WORKTREE_STALE_DAYS_DEFAULT, ge=1)
+    worktree_rebuildable: list[str] = Field(default_factory=list)
 
 
 class CardKind(StrEnum):

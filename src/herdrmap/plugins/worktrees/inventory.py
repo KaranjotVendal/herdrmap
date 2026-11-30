@@ -3,11 +3,11 @@ from __future__ import annotations
 import threading
 from collections.abc import Callable, Iterable, Mapping
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import dataclass
-from datetime import datetime
+from dataclasses import dataclass, field, replace
+from datetime import UTC, datetime
 from pathlib import Path
 
-from herdrmap.core.models import Terminal, TerminalState
+from herdrmap.core.models import WORKTREE_STALE_DAYS_DEFAULT, Terminal, TerminalState
 from herdrmap.plugins.worktrees import git
 from herdrmap.plugins.worktrees.commit_facts import CommitFactCache
 from herdrmap.plugins.worktrees.fetch import fetch_repositories
@@ -16,7 +16,9 @@ from herdrmap.plugins.worktrees.fetch_record import (
     last_fetch_is_recorded,
     last_fetched,
 )
+from herdrmap.plugins.worktrees.ignored import precious_paths
 from herdrmap.plugins.worktrees.models import (
+    BranchVerdict,
     DefaultBranch,
     FetchOutcome,
     FetchSkip,
@@ -29,11 +31,21 @@ from herdrmap.plugins.worktrees.models import (
 from herdrmap.plugins.worktrees.prs import merged_pull_request_heads
 from herdrmap.plugins.worktrees.sizes import SizeCache
 from herdrmap.plugins.worktrees.squash import PatchIdCache
+from herdrmap.plugins.worktrees.verdicts import (
+    BranchFacts,
+    FolderFacts,
+    branch_verdict,
+    folder_verdict,
+    needs_ignored_files,
+)
 from herdrmap.utils.logging import initialise_logger
 
 logger = initialise_logger(__name__)
 
 _GIT_FOLDER = ".git"
+_REMOTES_PREFIX = "refs/remotes/"
+_LOCAL_BRANCH_PREFIX = "refs/heads/"
+_ORIGIN = "origin"
 # git calls run in parallel threads; each is its own process.
 _GIT_WORKERS = 8
 # How deep under <app folder>/<repo> a worktree folder may sit: a branch name with slashes
@@ -360,27 +372,120 @@ def _tip_commit(repository: RepositoryScan, entry: GitWorktree) -> str | None:
     return repository.refs.branch_tip(entry.branch) if repository.refs is not None else None
 
 
+def _behind(
+    common: Path,
+    tip: str,
+    tip_commit: str | None,
+    base: DefaultBranch,
+    facts: CommitFactCache,
+) -> int | None:
+    # How many commits of the base's refs the tip lacks.
+    bases = _by_commit(tip_commit, base)
+    if tip_commit is not None and bases is not None:
+        return facts.behind(common, tip_commit, bases)
+    return git.commits_behind(common, tip, base.refs)
+
+
+@dataclass(frozen=True)
+class Reads:
+    # Which reads a caller needs beyond the default-branch facts. `behind`: behind_trunk.
+    # `verdicts`: what only the verdicts use (unpushed commits, whether a local branch holds a
+    # detached HEAD's commit, ignored files and the merge state against a trunk that is not the
+    # default branch). `unpushed_in_use`: unpushed commits also for a worktree in use (whose
+    # folder is in use whatever they are).
+    behind: bool = True
+    verdicts: bool = True
+    unpushed_in_use: bool = True
+
+
+# worktree ls reads everything; map, show and page only what their extras need; worktree rm
+# does not use the verdicts yet.
+LIST_READS = Reads()
+MAP_READS = Reads(behind=False, unpushed_in_use=False)
+REMOVAL_READS = Reads(behind=False, verdicts=False, unpushed_in_use=False)
+
+
+@dataclass(frozen=True)
+class TrunkState:
+    # One worktree against its repository's trunk: the short name of the ref compared with,
+    # the commits ahead and behind, and whether (and how) it is merged into it.
+    compared_to: str | None = None
+    ahead: int | None = None
+    behind: int | None = None
+    merged: bool | None = None
+    merged_by: MergedBy | None = None
+
+
 def _trunk_state(
     repository: RepositoryScan,
     entry: GitWorktree,
     default_comparison: DefaultBranch | None,
-    ahead: int | None,
+    default_state: tuple[int | None, bool | None, MergedBy | None, str | None],
+    *,
+    patch_ids: PatchIdCache,
     facts: CommitFactCache,
-) -> tuple[str | None, int | None]:
-    # (trunk_compared_to, ahead_of_trunk): compared the way the default branch is. When the
-    # trunk is the default branch, its values are copied (no git call).
+    reads: Reads,
+) -> TrunkState:
+    # Compared the way the default branch is. When the trunk is the default branch, its
+    # values are copied (only the behind count is read, with `reads.behind`). Its merge state
+    # is read only with `reads.verdicts` and when the worktree is not merged into the default
+    # branch (merged there already counts as done); none of its commits ahead means merged by
+    # ancestry, so no patch-ids are compared; it never asks for pull requests (the default
+    # branch's check already did).
     trunk = repository.trunk
+    tip = tip_of(entry)
     if trunk is None:
-        return None, None
+        return TrunkState()
+    tip_commit = _tip_commit(repository, entry)
+    ahead, merged, merged_by, _merged_into = default_state
     if trunk.branch is repository.default:
-        return (default_comparison.compared_to if default_comparison is not None else None), ahead
+        default_compared_to = (
+            default_comparison.compared_to if default_comparison is not None else None
+        )
+        if default_comparison is None or tip is None:
+            return TrunkState(compared_to=default_compared_to, merged=merged, merged_by=merged_by)
+        return TrunkState(
+            compared_to=default_compared_to,
+            ahead=ahead,
+            behind=_behind(repository.common, tip, tip_commit, default_comparison, facts)
+            if reads.behind
+            else None,
+            merged=merged,
+            merged_by=merged_by,
+        )
     comparison = comparison_for(repository.common, entry.head, trunk.branch, facts)
     compared_to = comparison.compared_to if comparison is not None else None
-    tip = tip_of(entry)
     if comparison is None or tip is None:
-        return compared_to, None
-    return compared_to, _ahead_of(
-        repository.common, tip, _tip_commit(repository, entry), comparison, facts
+        return TrunkState(compared_to=compared_to)
+    trunk_ahead = _ahead_of(repository.common, tip, tip_commit, comparison, facts)
+    behind = (
+        _behind(repository.common, tip, tip_commit, comparison, facts) if reads.behind else None
+    )
+    if merged is True or not reads.verdicts:
+        return TrunkState(compared_to=compared_to, ahead=trunk_ahead, behind=behind)
+    if trunk_ahead == 0:
+        return TrunkState(
+            compared_to=compared_to,
+            ahead=trunk_ahead,
+            behind=behind,
+            merged=True,
+            merged_by=MergedBy.GIT,
+        )
+    _ahead, trunk_merged, trunk_merged_by, _into = _merge_state(
+        repository,
+        entry,
+        comparison,
+        check_prs=False,
+        gh_binary="",
+        patch_ids=patch_ids,
+        facts=facts,
+    )
+    return TrunkState(
+        compared_to=compared_to,
+        ahead=trunk_ahead,
+        behind=behind,
+        merged=trunk_merged,
+        merged_by=trunk_merged_by,
     )
 
 
@@ -403,6 +508,7 @@ class RepositoryScan:
     # The branch the repository's work is based on (worktree_trunks, else the one most
     # branches track, else the default branch); None without either.
     trunk: Trunk | None = None
+    remote_names: list[str] = field(default_factory=list)
 
 
 def _scan(
@@ -433,6 +539,7 @@ def _scan(
         fetch_error=fetch_outcome.error if fetch_outcome is not None else None,
         fetch_skipped=fetch_outcome.skipped if fetch_outcome is not None else None,
         refs=refs,
+        remote_names=remote_names,
         trunk=git.trunk(
             common,
             default,
@@ -445,6 +552,105 @@ def _scan(
     )
 
 
+@dataclass(frozen=True)
+class VerdictSettings:
+    # What the verdicts are judged by: the time now, worktree_stale_days and
+    # worktree_rebuildable.
+    now: datetime
+    stale_days: int = WORKTREE_STALE_DAYS_DEFAULT
+    rebuildable: tuple[str, ...] = ()
+
+
+def _unpushed_excluded(repository: RepositoryScan) -> list[str] | None:
+    # The commits whose history is not unpushed: every remote-tracking branch's and the
+    # trunk's refs', sorted; None when the refs are unknown.
+    if repository.refs is None:
+        return None
+    trunk_tips = list(repository.trunk.branch.tips.values()) if repository.trunk else []
+    return sorted({*repository.refs.remote_tracking_tips(), *trunk_tips})
+
+
+def _head_commit(repository: RepositoryScan, entry: GitWorktree) -> str | None:
+    return _tip_commit(repository, entry) or entry.head
+
+
+def _utc(seconds: int | None) -> datetime | None:
+    return datetime.fromtimestamp(seconds, tz=UTC) if seconds is not None else None
+
+
+def _unpushed(
+    repository: RepositoryScan, entry: GitWorktree, facts: CommitFactCache
+) -> tuple[int | None, bool | None]:
+    # (unpushed commits, for a detached HEAD with some: whether a local branch holds its
+    # commit).
+    head = _head_commit(repository, entry)
+    excluded = _unpushed_excluded(repository)
+    if head is None or excluded is None:
+        return None, None
+    unpushed = facts.unpushed(repository.common, head, excluded)
+    if entry.branch is not None or not unpushed:
+        return unpushed, None
+    return unpushed, git.on_a_local_branch(repository.common, head)
+
+
+@dataclass(frozen=True)
+class UpstreamState:
+    # A branch's configured upstream ("origin/feature-x") and whether git marks it gone (None
+    # without one, or when the refs are unknown); and its own remote branch, when one exists,
+    # with its newest commit's time.
+    name: str | None = None
+    gone: bool | None = None
+    own_remote_ref: str | None = None
+    own_remote_time: int | None = None
+
+
+def _own_remote_ref(repository: RepositoryScan, branch: str) -> str | None:
+    # The branch's own remote branch: its upstream when that is a remote-tracking branch that
+    # exists and is not the trunk or the default branch (a branch made with
+    # `git worktree add -b feature-x <path> origin/main` tracks origin/main, which is its base,
+    # not its own); else a remote-tracking branch of the same name (origin's first).
+    refs = repository.refs
+    if refs is None:
+        return None
+    upstream = refs.upstreams.get(git.branch_ref(branch))
+    if upstream is not None and upstream.ref.startswith(_REMOTES_PREFIX):
+        upstream_branch = upstream.merge_ref.removeprefix(_LOCAL_BRANCH_PREFIX)
+        base_names = {
+            base.name
+            for base in (
+                repository.default,
+                repository.trunk.branch if repository.trunk is not None else None,
+            )
+            if base is not None
+        }
+        if upstream.ref in refs.tips and (
+            upstream_branch == branch or upstream_branch not in base_names
+        ):
+            return upstream.ref
+    remotes = sorted(repository.remote_names, key=lambda remote: remote != _ORIGIN)
+    return next(
+        (ref for remote in remotes if (ref := f"{_REMOTES_PREFIX}{remote}/{branch}") in refs.tips),
+        None,
+    )
+
+
+def _upstream_state(repository: RepositoryScan, branch: str | None) -> UpstreamState:
+    refs = repository.refs
+    if refs is None or branch is None:
+        return UpstreamState()
+    own = _own_remote_ref(repository, branch)
+    own_time = refs.committed_at.get(own) if own is not None else None
+    upstream = refs.upstreams.get(git.branch_ref(branch))
+    if upstream is None:
+        return UpstreamState(own_remote_ref=own, own_remote_time=own_time)
+    return UpstreamState(
+        name=git.short_ref(upstream.ref),
+        gone=upstream.ref not in refs.tips,
+        own_remote_ref=own,
+        own_remote_time=own_time,
+    )
+
+
 def _describe(
     repository: RepositoryScan,
     entry: GitWorktree,
@@ -453,11 +659,18 @@ def _describe(
     gh_binary: str,
     patch_ids: PatchIdCache,
     facts: CommitFactCache,
+    verdict_settings: VerdictSettings,
+    commit_times: Mapping[str, int],
+    reads: Reads,
 ) -> Worktree:
     # The working-tree status is read live every time; only commit facts come from the cache.
+    # What `reads` leaves out stays None. Ignored files are read live too, but only for a
+    # folder that is otherwise safe (verdicts.needs_ignored_files); `precious_ignored` is None
+    # for the others. A done branch's commits are on trunk (or the default branch) in some
+    # form, so its folder counts nothing as unpushed.
     uncommitted = None if entry.missing else git.uncommitted_count(entry.path)
     comparison = comparison_for(repository.common, entry.head, repository.default, facts)
-    ahead, merged, merged_by, merged_into = _merge_state(
+    default_state = _merge_state(
         repository,
         entry,
         comparison,
@@ -466,10 +679,61 @@ def _describe(
         patch_ids=patch_ids,
         facts=facts,
     )
-    trunk_compared_to, ahead_of_trunk = _trunk_state(repository, entry, comparison, ahead, facts)
+    ahead, merged, merged_by, merged_into = default_state
+    trunk_state = _trunk_state(
+        repository,
+        entry,
+        comparison,
+        default_state,
+        patch_ids=patch_ids,
+        facts=facts,
+        reads=reads,
+    )
     trunk = repository.trunk
     entry_owners = repository.owners[entry.path]
+    in_use = any(owner.live for owner in entry_owners)
     on_default_branch = repository.default is not None and entry.branch == repository.default.name
+    head = _head_commit(repository, entry)
+    head_time = commit_times.get(head) if head is not None else None
+    upstream = _upstream_state(repository, entry.branch)
+    times = [time for time in (head_time, upstream.own_remote_time) if time is not None]
+    branch_state, branch_done_by = branch_verdict(
+        BranchFacts(
+            branch=entry.branch,
+            is_base_branch=on_default_branch
+            or (trunk is not None and entry.branch == trunk.branch.name),
+            merged_into_trunk=trunk_state.merged,
+            trunk_merged_by=trunk_state.merged_by,
+            merged_into_default=merged if repository.default is not None else False,
+            default_merged_by=merged_by,
+            remote_branch_exists=upstream.own_remote_time is not None,
+            newest_commit_at=_utc(max(times)) if times else None,
+        ),
+        now=verdict_settings.now,
+        stale_days=verdict_settings.stale_days,
+    )
+    reads_unpushed = reads.verdicts and (reads.unpushed_in_use or not in_use)
+    unpushed, detached_on_a_branch = (
+        _unpushed(repository, entry, facts) if reads_unpushed else (None, None)
+    )
+    folder_facts = FolderFacts(
+        in_use=in_use,
+        is_main=entry.is_main,
+        missing=entry.missing,
+        uncommitted=uncommitted,
+        unpushed=0 if branch_state is BranchVerdict.DONE else unpushed,
+        precious_ignored=[],
+        detached=entry.branch is None,
+        detached_commit_on_a_branch=detached_on_a_branch,
+    )
+    precious: list[str] | None = None
+    if reads.verdicts and needs_ignored_files(folder_facts):
+        ignored = git.ignored_paths(entry.path)
+        precious = (
+            precious_paths(ignored, verdict_settings.rebuildable) if ignored is not None else None
+        )
+        folder_facts = replace(folder_facts, precious_ignored=precious)
+    folder, folder_reason = folder_verdict(folder_facts)
     return Worktree(
         repo=repository.name,
         common_dir=repository.common,
@@ -504,9 +768,19 @@ def _describe(
         last_fetch_recorded=repository.last_fetch_recorded,
         trunk=trunk.branch.name if trunk is not None else None,
         trunk_source=trunk.source if trunk is not None else None,
-        trunk_compared_to=trunk_compared_to,
-        ahead_of_trunk=ahead_of_trunk,
+        trunk_compared_to=trunk_state.compared_to,
+        ahead_of_trunk=trunk_state.ahead,
         trunk_shown_as=trunk.shown_as if trunk is not None else None,
+        unpushed=unpushed,
+        behind_trunk=trunk_state.behind,
+        last_commit_at=_utc(head_time),
+        upstream=upstream.name,
+        upstream_gone=upstream.gone,
+        precious_ignored=precious,
+        folder_verdict=folder,
+        folder_reason=folder_reason,
+        branch_verdict=branch_state,
+        branch_done_by=branch_done_by,
     )
 
 
@@ -578,8 +852,9 @@ def _count_ahead_together(
     facts: CommitFactCache,
     default: DefaultBranch | None,
 ) -> None:
-    # The ahead counts of the repository's branch worktrees against the one ref of `default`
-    # (the default branch, or the trunk), in a single git call, kept in `facts` for _describe.
+    # The ahead and behind counts of the repository's branch worktrees against the one ref of
+    # `default` (the default branch, or the trunk), in a single git call, kept in `facts` for
+    # _describe; a branch is counted when either is not kept yet.
     # Skipped when the comparison can differ per worktree (unrelated candidates, diverged
     # refs), when `facts` keeps nothing for the repository (shallow, grafts, replace refs) or
     # nothing is missing; when git cannot do it, each worktree counts its own.
@@ -598,14 +873,67 @@ def _count_ahead_together(
         for entry in entries
         if entry.branch is not None
         and (tip := repository.refs.branch_tip(entry.branch)) is not None
-        and facts.known_ahead(repository.common, tip, [base]) is None
+        and (
+            facts.known_ahead(repository.common, tip, [base]) is None
+            or facts.known_behind(repository.common, tip, [base]) is None
+        )
     }
     if len(branch_tips) < 2:
         return
     counts = git.ahead_counts(repository.common, list(branch_tips), base)
-    for branch, (tip, count) in (counts or {}).items():
+    for branch, (tip, ahead, behind) in (counts or {}).items():
         if branch_tips.get(branch) == tip:
-            facts.record_ahead(repository.common, tip, [base], count)
+            facts.record_ahead(repository.common, tip, [base], ahead)
+            facts.record_behind(repository.common, tip, [base], behind)
+
+
+def _count_unpushed_together(
+    repository: RepositoryScan, entries: list[GitWorktree], facts: CommitFactCache
+) -> None:
+    # The unpushed counts of the repository's worktrees, in a single git call, kept in
+    # `facts` for _describe. Skipped when `facts` keeps nothing for the repository or fewer
+    # than two are missing (each worktree then counts its own).
+    excluded = _unpushed_excluded(repository)
+    if excluded is None or not facts.keeps(repository.common):
+        return
+    heads = list(
+        dict.fromkeys(
+            head
+            for entry in entries
+            if (head := _head_commit(repository, entry)) is not None
+            and facts.known_unpushed(repository.common, head, excluded) is None
+        )
+    )
+    if len(heads) < 2:
+        return
+    for head, count in (git.unpushed_counts(repository.common, heads, excluded) or {}).items():
+        facts.record_unpushed(repository.common, head, excluded, count)
+
+
+def _commit_times(repository: RepositoryScan, entries: list[GitWorktree]) -> dict[str, int]:
+    # Each worktree HEAD's committer date: from the refs read once, and for a detached HEAD no
+    # ref points at, from one git call for all of them.
+    refs = repository.refs
+    by_commit = (
+        {
+            commit: refs.committed_at[ref]
+            for ref, commit in refs.tips.items()
+            if ref in refs.committed_at
+        }
+        if refs is not None
+        else {}
+    )
+    heads = {head for entry in entries if (head := _head_commit(repository, entry)) is not None}
+    times = {head: by_commit[head] for head in heads if head in by_commit}
+    unknown = sorted(heads - set(times))
+    found = git.commit_times(repository.common, unknown)
+    if found is None:
+        # One commit git cannot read fails the whole read: ask for each on its own.
+        found = {}
+        for commit in unknown:
+            found.update(git.commit_times(repository.common, [commit]) or {})
+    times.update(found)
+    return times
 
 
 def _compared_branches(repository: RepositoryScan) -> list[DefaultBranch | None]:
@@ -625,12 +953,18 @@ def describe_scans(
     patch_ids: PatchIdCache | None = None,
     commit_facts: CommitFactCache | None = None,
     only: Path | None = None,
+    verdict_settings: VerdictSettings | None = None,
+    reads: Reads | None = None,
 ) -> list[Worktree]:
     # Without a patch-id or commit fact cache, one is kept for this call only. With `only`,
     # just the worktree at that path is read in full (its owners still come from all of its
-    # repository's worktrees).
+    # repository's worktrees). `reads` defaults to MAP_READS with `owned_only` (map, show,
+    # page), else LIST_READS. Verdicts are judged at the time now with the default settings
+    # unless `verdict_settings` says otherwise.
+    run_reads = reads or (MAP_READS if owned_only else LIST_READS)
     run_patch_ids = patch_ids if patch_ids is not None else PatchIdCache()
     run_facts = commit_facts if commit_facts is not None else CommitFactCache()
+    run_verdict_settings = verdict_settings or VerdictSettings(now=datetime.now(tz=UTC))
     jobs = [
         (repository, entry)
         for repository in repositories
@@ -652,6 +986,40 @@ def describe_scans(
         ),
         comparisons,
     )
+
+    def entries_of(repository: RepositoryScan, *, unpushed_only: bool = False) -> list[GitWorktree]:
+        return [
+            entry
+            for job_repository, entry in jobs
+            if job_repository is repository
+            and not (
+                unpushed_only
+                and (
+                    not run_reads.verdicts
+                    or (
+                        not run_reads.unpushed_in_use
+                        and any(owner.live for owner in repository.owners[entry.path])
+                    )
+                )
+            )
+        ]
+
+    _in_parallel(
+        lambda repository: _count_unpushed_together(
+            repository, entries_of(repository, unpushed_only=True), run_facts
+        ),
+        repositories,
+    )
+    times = dict(
+        zip(
+            [repository.common for repository in repositories],
+            _in_parallel(
+                lambda repository: _commit_times(repository, entries_of(repository)),
+                repositories,
+            ),
+            strict=True,
+        )
+    )
     return _in_parallel(
         lambda job: _describe(
             job[0],
@@ -660,6 +1028,9 @@ def describe_scans(
             gh_binary=gh_binary,
             patch_ids=run_patch_ids,
             facts=run_facts,
+            verdict_settings=run_verdict_settings,
+            commit_times=times[job[0].common],
+            reads=run_reads,
         ),
         jobs,
     )
@@ -674,9 +1045,11 @@ def worktrees_of(
     patch_ids: PatchIdCache | None = None,
     only: Path | None = None,
     trunks: Mapping[Path, str] | None = None,
+    verdict_settings: VerdictSettings | None = None,
 ) -> list[Worktree]:
     # Read live: no commit fact cache from earlier runs. `trunks` is the worktree_trunks
-    # setting (by main worktree path).
+    # setting (by main worktree path). For worktree rm, which does not use the verdicts yet:
+    # their reads (REMOVAL_READS) are left out.
     listings = WorktreeListings()
     return describe_scans(
         scan_repositories(
@@ -689,6 +1062,8 @@ def worktrees_of(
         gh_binary=gh_binary,
         patch_ids=patch_ids,
         only=only,
+        verdict_settings=verdict_settings,
+        reads=REMOVAL_READS,
     )
 
 
@@ -706,6 +1081,7 @@ def inventory(
     fetch_record: FetchRecord | None = None,
     commit_facts: CommitFactCache | None = None,
     trunks: Mapping[Path, str] | None = None,
+    verdict_settings: VerdictSettings | None = None,
 ) -> list[Worktree]:
     """Every worktree of the repositories holding live terminals, of those under `roots` and
     of the `checkouts`. With `fetch`, each repository's default branch (and its trunk, when
@@ -716,7 +1092,9 @@ def inventory(
     `announce_fetch` is told how many repositories are about to be fetched (not when none);
     `fetch_record` keeps herdrmap's own fetch times, which count as fetches like FETCH_HEAD.
     `commit_facts` (merge bases, ancestry, ahead counts, squash verdicts, all by commit) is
-    saved at the end like the patch-ids; working-tree status is always read live."""
+    saved at the end like the patch-ids; working-tree status is always read live.
+    `verdict_settings` (the time now, worktree_stale_days, worktree_rebuildable) judge the
+    folder and branch verdicts."""
     run_patch_ids = patch_ids if patch_ids is not None else PatchIdCache()
     run_facts = commit_facts if commit_facts is not None else CommitFactCache()
     listings = WorktreeListings()
@@ -745,6 +1123,7 @@ def inventory(
         gh_binary=gh_binary,
         patch_ids=run_patch_ids,
         commit_facts=run_facts,
+        verdict_settings=verdict_settings,
     )
     run_patch_ids.save()
     run_facts.save()

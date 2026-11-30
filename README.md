@@ -341,7 +341,8 @@ still 1.
 The JSON shape is a public contract: changes are additive within a version; a version bump is announced in the CHANGELOG.
 
 Added within version 3: a badge may carry `short` and `detail` (both optional, null when
-absent) beside its unchanged `label`; see the card above.
+absent) beside its unchanged `label`; see the card above. The `worktree` extras gain
+`folder_verdict`, `branch_verdict`, `trunk` and `last_commit_at` (see Worktrees).
 
 Changes from version 2:
 
@@ -406,7 +407,9 @@ A session:
   "folder_problem": null,
   "extras": {
     "worktree": {"path": "/home/dev/acme-shop-checkout", "repo": "acme-shop", "branch": "checkout-flow",
-                 "is_main": false, "uncommitted": 2, "ahead": 3, "merged": false}
+                 "is_main": false, "uncommitted": 2, "ahead": 3, "merged": false,
+                 "folder_verdict": "in_use", "branch_verdict": "open", "trunk": "main",
+                 "last_commit_at": "2026-11-30T09:12:00Z"}
   }
 }
 ```
@@ -518,7 +521,9 @@ elsewhere):
   "scan_app_worktree_folder": true,
   "app_worktree_folder": null,
   "worktree_fetch": false,
-  "worktree_trunks": {"~/code/acme-shop": "origin/release-2"}
+  "worktree_trunks": {"~/code/acme-shop": "origin/release-2"},
+  "worktree_stale_days": 30,
+  "worktree_rebuildable": ["*.sqlite", "fixtures"]
 }
 ```
 
@@ -531,6 +536,11 @@ that off and `app_worktree_folder` names a folder to use instead of the app's.
 worktree folder, which must be absolute or start with `~` (other keys are ignored with one
 warning), the value a branch, as `origin/release-2` or `release-2` (`origin/release-2`
 falls back to the local `release-2` until origin's is fetched).
+`worktree_stale_days` (default 30, a whole number of at least 1) is how many days without a
+commit make a pushed, unfinished branch `stale`. `worktree_rebuildable` adds names or simple
+fnmatch patterns to the list of ignored files that can be rebuilt (see Worktrees). A value of
+either that is not valid is warned about once and its default used; the rest of the config
+still counts.
 herdrmap never writes this file.
 
 ### Writing a plugin
@@ -667,7 +677,56 @@ acme-shop: checked against origin/main 3h ago (run herdrmap worktree ls --fetch)
   the trunk is the default branch). `default_branch`, `compared_to`, `ahead`, `merged` and
   the other keys keep comparing with the default branch. Counts are null when they could not be read. The
   hints are text only. The version stays 1: the new keys and `merged_by` values are additive,
-  and no key changed meaning or went away.
+  and no key changed meaning or went away. Also, for the verdicts below:
+  - `unpushed`: commits reachable from HEAD that are on no remote-tracking branch and not on
+    the trunk (null when unknown).
+  - `behind_trunk`: trunk commits HEAD does not have (null when unknown).
+  - `last_commit_at`: HEAD's committer date, as an ISO time in UTC.
+  - `upstream`: the branch's configured upstream (`origin/feature-x`), or null.
+  - `upstream_gone`: true when git marks that upstream gone, false when it exists, null
+    without one.
+  - `precious_ignored`: the ignored paths that are not rebuildable, relative to the worktree
+    (a fully ignored folder once, as `data/`); null when the folder is not otherwise safe
+    (they are not read then) or git could not read them.
+  - `folder_verdict`: `safe`, `ask`, `keep` or `in_use`.
+  - `folder_reason`: why it is `keep` (`main_folder`, `gone`, `unknown`, `uncommitted`,
+    `unpushed`), else null.
+  - `branch_verdict`: `done`, `open`, `stale` or `unknown`; null for a detached HEAD.
+  - `branch_done_by`: how a `done` branch was merged (the `merged_by` values), else null.
+- **Verdicts** (JSON only for now; the table is unchanged). The folder verdict is the first
+  that applies: `in_use` (a live session's folder is inside it), `keep` for the main folder,
+  a gone folder, anything git could not read (status, unpushed commits or ignored files),
+  uncommitted files, then unpushed commits; `ask` when it is otherwise clean but holds
+  precious ignored files; else `safe`. A detached HEAD's commits count as unpushed unless a
+  local branch, a remote-tracking branch or the trunk holds them. The branch verdict is
+  `done` when it is merged into the trunk by any route MERGED knows (also a merged pull
+  request with `--check-prs`), or into the default branch where that differs; `unknown`
+  when git could not tell (never done or stale); `stale` when it is not done, its own remote
+  branch exists and its newest commit (its own or that remote branch's) is older than
+  `worktree_stale_days` (30); else `open`. Its own remote branch is its upstream when that
+  is a remote-tracking branch that is not the trunk or the default branch (a branch made from
+  `origin/main` tracks its base, not its own), else `<remote>/<branch>` of the same name
+  (origin's first). The trunk's and the default branch's own branches are always `open`.
+  A `done` branch's commits are on the trunk or the default branch in some form (also a
+  squash or rebase), so its folder counts nothing as unpushed (JSON `unpushed` still shows
+  the count): a branch whose upstream is gone is `done` with a `safe` folder when its
+  changes are on the trunk, and otherwise its folder is `keep` (unpushed).
+- **Ignored files** are read only for a worktree that is otherwise `safe` (not in use, not
+  gone, nothing unknown, uncommitted or unpushed), with
+  `git ls-files --others --ignored --exclude-standard --directory --no-empty-directory`, so a
+  fully ignored folder is one entry and git does not look inside it; DIRTY's `git status` is
+  unchanged and never counts them. A path with a part named `.venv`, `venv`, `node_modules`,
+  `__pycache__`, `.pytest_cache`, `.mypy_cache`, `.ruff_cache`, `.tox`, `.nox`, `dist`,
+  `build`, `target`, `out`, `tmp`, `temp`, `.next`, `.nuxt`, `.svelte-kit`, `.astro`,
+  `.angular`, `.turbo`, `.parcel-cache`, `.gradle`, `.cache`, `.terraform`, `coverage`,
+  `htmlcov`, `.coverage`, `test-results`, `playwright-report`, `*.egg-info`, `*.pyc` or
+  `.DS_Store` (or matching a `worktree_rebuildable` pattern) can be rebuilt; every other
+  ignored path (`.env`, local databases, data folders, `terraform.tfstate`,
+  `terraform.tfvars`) is precious. `map`, `show` and `page` never read them for a worktree in
+  use.
+- `unpushed` and `behind_trunk` are counted once per repository where git allows and kept
+  in the commit fact cache; `last_commit_at` and the upstream come from the refs read
+  herdrmap already makes.
 
 #### Fetching
 

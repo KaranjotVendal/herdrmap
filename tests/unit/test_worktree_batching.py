@@ -60,6 +60,10 @@ def _status_calls(lines: list[str]) -> int:
     return sum(" status " in f" {line} " for line in lines)
 
 
+def _ignored_scans(lines: list[str]) -> int:
+    return sum(" ls-files " in f" {line} " for line in lines)
+
+
 def _plugin(tmp_path: Path) -> WorktreePlugin:
     return WorktreePlugin(
         Settings(),
@@ -174,6 +178,7 @@ def test_git_calls_grow_per_repository_not_per_worktree(
     tmp_path: Path, git_calls: GitCalls, cache_state: str, with_trunk: bool
 ) -> None:
     counts: dict[int, tuple[int, int]] = {}
+    listing_counts: dict[int, tuple[int, int, int]] = {}
     for count in (2, 6):
         folder = tmp_path / f"with-{count}"
         paths = _shop_with_merged_worktrees(folder, count, with_trunk=with_trunk)
@@ -186,17 +191,56 @@ def test_git_calls_grow_per_repository_not_per_worktree(
         contribution = plugin.contribute(terminals)
         lines = git_calls()
         assert len(contribution.extras) == count + 1
+        # Every worktree is in use: map never reads ignored files, unpushed commits or behind
+        # counts (none of its extras needs them).
+        assert _ignored_scans(lines) == 0
+        assert not any(" rev-list " in f" {line} " for line in lines)
         counts[count] = (_status_calls(lines), len(lines) - _status_calls(lines))
-        listed = inventory(terminals, [], commit_facts=CommitFactCache())
+        # worktree ls over the repository as a root, with no session inside.
+        listing_facts = CommitFactCache(folder / "cache" / "listing_facts.json")
+        if cache_state == "warm":
+            inventory([], [paths[0]], commit_facts=listing_facts)
+        git_calls()
+        listed = inventory([], [paths[0]], commit_facts=listing_facts)
+        listing_lines = git_calls()
+        scans = _ignored_scans(listing_lines)
+        listing_counts[count] = (
+            _status_calls(listing_lines),
+            scans,
+            len(listing_lines) - _status_calls(listing_lines) - scans,
+        )
+        # Ignored files are read once per otherwise-safe worktree, and for no other (not the
+        # main folder): every stream is merged into main, so done, and nothing counts as
+        # unpushed, also with release-2 as trunk.
+        otherwise_safe = [
+            worktree for worktree in listed if worktree.folder_verdict in {"safe", "ask"}
+        ]
+        assert scans == len(otherwise_safe) == count
+        assert all(
+            (worktree.precious_ignored is not None) == (worktree in otherwise_safe)
+            for worktree in listed
+        )
         assert {worktree.trunk_source for worktree in listed} == {
             "tracked" if with_trunk else "default"
         }
+        # The new facts are all read: unpushed, behind trunk and the last commit time.
+        assert all(
+            worktree.unpushed is not None
+            and worktree.behind_trunk is not None
+            and worktree.last_commit_at is not None
+            for worktree in listed
+        )
 
     # One status read per worktree (it is never cached), and the same number of other calls
     # whatever the number of worktrees.
     assert counts[2][0] == 3
     assert counts[6][0] == 7
     assert counts[6][1] == counts[2][1]
+    # worktree ls (unpushed and behind trunk for every worktree) grows the same way, plus one
+    # ignored-file scan per otherwise-safe worktree.
+    assert listing_counts[2][0] == 3
+    assert listing_counts[6][0] == 7
+    assert listing_counts[6][2] == listing_counts[2][2]
 
 
 def test_a_second_run_reuses_commit_facts_and_a_new_commit_is_read_afresh(

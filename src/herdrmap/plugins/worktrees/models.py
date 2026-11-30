@@ -9,8 +9,9 @@ from pydantic import BaseModel, Field
 # The version of `herdrmap worktree ls --json`; its own, since its shape did not change when
 # herdrmap's map JSON went to version 2. Still 1: compared_to, merged_into, last_fetched,
 # has_remote, fetched, fetch_error, fetch_skipped, trunk, trunk_source, trunk_compared_to,
-# ahead_of_trunk and the merged_by values "squash", "rebase" and "no_changes" were added
-# without changing an existing key.
+# ahead_of_trunk, the merged_by values "squash", "rebase" and "no_changes", unpushed,
+# behind_trunk, last_commit_at, upstream, upstream_gone, precious_ignored, folder_verdict,
+# folder_reason, branch_verdict and branch_done_by were added without changing an existing key.
 WORKTREE_JSON_VERSION = 1
 
 
@@ -89,6 +90,39 @@ class MergedBy(StrEnum):
     PULL_REQUEST = "pull_request"
 
 
+class FolderVerdict(StrEnum):
+    # Whether a worktree's folder can go without losing anything. IN_USE: a live session's
+    # folder is inside it. KEEP: something would be lost or cannot be read (FolderReason says
+    # which). ASK: otherwise clean, but precious ignored files are there. SAFE: none of these.
+    SAFE = "safe"
+    ASK = "ask"
+    KEEP = "keep"
+    IN_USE = "in_use"
+
+
+class FolderReason(StrEnum):
+    # Why a folder is kept. MAIN_FOLDER: the repository's main worktree. GONE: the folder is
+    # missing. UNKNOWN: git could not read its status, unpushed commits or ignored files.
+    # UNCOMMITTED: changed or untracked files. UNPUSHED: commits on no remote-tracking branch
+    # and not on trunk.
+    MAIN_FOLDER = "main_folder"
+    GONE = "gone"
+    UNKNOWN = "unknown"
+    UNCOMMITTED = "uncommitted"
+    UNPUSHED = "unpushed"
+
+
+class BranchVerdict(StrEnum):
+    # Whether a worktree's branch is finished. DONE: merged into trunk (or the default branch)
+    # by any route merged_by names. STALE: not done, its remote branch exists and its newest
+    # commit is older than the stale limit. UNKNOWN: git could not tell (never done, never
+    # stale). OPEN: everything else, and always the trunk's and the default branch's own.
+    DONE = "done"
+    OPEN = "open"
+    STALE = "stale"
+    UNKNOWN = "unknown"
+
+
 class Owner(BaseModel, frozen=True):
     # A terminal whose folder is inside the worktree (the deepest worktree that holds it).
     address: str
@@ -141,6 +175,25 @@ class Worktree(BaseModel, frozen=True):
     trunk_source: TrunkSource | None = None
     trunk_compared_to: str | None = None
     ahead_of_trunk: int | None = None
+    # How many commits reachable from HEAD are on no remote-tracking branch and not on trunk,
+    # and how many trunk commits HEAD lacks; None when unknown.
+    unpushed: int | None = None
+    behind_trunk: int | None = None
+    # HEAD's committer date, in UTC.
+    last_commit_at: datetime | None = None
+    # The branch's configured upstream ("origin/feature-x") and whether git marks it gone
+    # (None without an upstream, or when unknown).
+    upstream: str | None = None
+    upstream_gone: bool | None = None
+    # Ignored paths (relative to the worktree, a fully ignored folder once, as "data/") that
+    # are not rebuildable. Read only for a folder that is otherwise safe; None for any other,
+    # and when git could not read them.
+    precious_ignored: list[str] | None = None
+    folder_verdict: FolderVerdict = FolderVerdict.KEEP
+    folder_reason: FolderReason | None = None
+    # None for a detached HEAD; branch_done_by says how a DONE branch was merged.
+    branch_verdict: BranchVerdict | None = None
+    branch_done_by: MergedBy | None = None
     # How the text line names the trunk ("origin/release-2"). Text only, never in the JSON.
     trunk_shown_as: str | None = Field(default=None, exclude=True)
     # Whether `last_fetched` is herdrmap's own recorded fetch (not FETCH_HEAD): the freshness
@@ -162,6 +215,10 @@ class SessionWorktree(BaseModel, frozen=True):
     uncommitted: int | None
     ahead: int | None
     merged: bool | None
+    folder_verdict: FolderVerdict
+    branch_verdict: BranchVerdict | None
+    trunk: str | None
+    last_commit_at: datetime | None
 
 
 class RemovalRefusal(StrEnum):

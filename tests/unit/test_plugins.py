@@ -162,10 +162,22 @@ def test_a_broken_plugin_is_skipped_with_a_warning(target: object) -> None:
                 }
             ),
         ),
+        (
+            '{"worktree_stale_days": 7, "worktree_rebuildable": ["*.sqlite", "fixtures"]}',
+            Settings(worktree_stale_days=7, worktree_rebuildable=["*.sqlite", "fixtures"]),
+        ),
         ("not json", Settings()),
         ('{"plugins": "worktree"}', Settings()),
     ],
-    ids=["missing", "valid", "fetch-turned-on", "trunks", "invalid-json", "wrong-shape"],
+    ids=[
+        "missing",
+        "valid",
+        "fetch-turned-on",
+        "trunks",
+        "stale-days-and-rebuildable",
+        "invalid-json",
+        "wrong-shape",
+    ],
 )
 def test_settings_come_from_the_config_file_named_by_the_environment(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, content: str | None, expected: Settings
@@ -209,6 +221,50 @@ def test_relative_worktree_trunk_keys_are_ignored_with_one_warning(
         f"config {config}: worktree_trunks keys must be absolute or start with ~, ignoring "
         "acme-shop, code/acme-cart"
     ]
+
+
+@pytest.mark.parametrize(
+    "key, value, warning",
+    [
+        ("worktree_stale_days", 0, "must be a whole number of at least 1, using 30"),
+        ("worktree_stale_days", -3, "must be a whole number of at least 1, using 30"),
+        ("worktree_stale_days", "30", "must be a whole number of at least 1, using 30"),
+        ("worktree_stale_days", True, "must be a whole number of at least 1, using 30"),
+        ("worktree_stale_days", 2.5, "must be a whole number of at least 1, using 30"),
+        ("worktree_rebuildable", "fixtures", "must be a list of names or patterns, ignoring it"),
+        (
+            "worktree_rebuildable",
+            ["fixtures", 3],
+            "must be a list of names or patterns, ignoring it",
+        ),
+    ],
+    ids=[
+        "stale-zero",
+        "stale-negative",
+        "stale-text",
+        "stale-boolean",
+        "stale-fraction",
+        "rebuildable-text",
+        "rebuildable-number-inside",
+    ],
+)
+def test_a_wrong_worktree_setting_is_warned_about_and_its_default_used(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, key: str, value: object, warning: str
+) -> None:
+    config = tmp_path / "herdrmap-config.json"
+    config.write_text(json.dumps({key: value, "worktree_fetch": True}))
+    monkeypatch.setenv(CONFIG_ENV, str(config))
+    handler = _recording("herdrmap.data.settings")
+    try:
+        settings = read_settings()
+    finally:
+        logging.getLogger("herdrmap.data.settings").removeHandler(handler)
+
+    assert settings == Settings(worktree_fetch=True)
+    warnings = [
+        record.getMessage() for record in handler.records if record.levelno == logging.WARNING
+    ]
+    assert warnings == [f"config {config}: {key} {warning}"]
 
 
 _TERMINALS = [

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import threading
@@ -22,6 +23,8 @@ _HEX_DIGITS = frozenset("0123456789abcdef")
 _MERGE_BASES = "merge_bases"
 _ANCESTRY = "ancestry"
 _AHEAD = "ahead"
+_BEHIND = "behind"
+_UNPUSHED = "unpushed"
 _SQUASH = "squash"
 # What can give a commit other parents than the ones it names: a shallow clone (deepening
 # it reveals more history), grafts and replace refs. A repository with any of them is read
@@ -97,8 +100,10 @@ def _section[Value](document: dict[str, object], name: str, kind: type) -> dict[
 
 class CommitFactCache:
     # Answers fixed by the commits they name, so an entry never goes stale: merge bases and
-    # ancestry (by the two commits), how many commits a tip has that none of the bases has (by
-    # the tip and the bases' commits) and squash verdicts (by the tip and the bases' refs and
+    # ancestry (by the two commits), how many commits a tip has that none of the bases has and
+    # how many of the bases' it lacks (by the tip and the bases' commits), how many it has
+    # that none of the excluded commits has (unpushed: by the tip and a digest of the
+    # excluded commits, which can be many) and squash verdicts (by the tip and the bases' refs and
     # commits; only "merged" and "not merged", never unknown). Working-tree state is never
     # kept. With a path they are kept in that JSON file between runs (an unreadable file or a
     # wrong-typed entry is ignored, a failed write only logs); without one, for this run only.
@@ -111,6 +116,8 @@ class CommitFactCache:
         self._merge_bases: dict[str, str] = {}
         self._ancestry: dict[str, bool] = {}
         self._ahead: dict[str, int] = {}
+        self._behind: dict[str, int] = {}
+        self._unpushed: dict[str, int] = {}
         self._squash: dict[str, SquashVerdict] = {}
         self._used: set[str] = set()
         self._changed = False
@@ -132,6 +139,8 @@ class CommitFactCache:
             (self._merge_bases, _section(document, _MERGE_BASES, str)),
             (self._ancestry, _section(document, _ANCESTRY, bool)),
             (self._ahead, _section(document, _AHEAD, int)),
+            (self._behind, _section(document, _BEHIND, int)),
+            (self._unpushed, _section(document, _UNPUSHED, int)),
         ):
             for key, value in read.items():
                 section.setdefault(key, value)
@@ -227,6 +236,58 @@ class CommitFactCache:
         self.record_ahead(common, tip, base_commits, len(commits))
         return len(commits)
 
+    def known_behind(self, common: Path, tip: str, base_commits: list[str]) -> int | None:
+        # How many commits of `base_commits` `tip` lacks, when it is kept.
+        key = self._ahead_key(common, tip, base_commits)
+        return self._recall(self._behind, key) if key is not None else None
+
+    def record_behind(self, common: Path, tip: str, base_commits: list[str], count: int) -> None:
+        key = self._ahead_key(common, tip, base_commits)
+        if key is not None:
+            self._remember(self._behind, key, count)
+
+    def behind(self, common: Path, tip: str, base_commits: list[str]) -> int | None:
+        # The count from the cache, else from git (git.commits_behind); None when git cannot
+        # tell.
+        known = self.known_behind(common, tip, base_commits)
+        if known is not None:
+            return known
+        count = git.commits_behind(common, tip, base_commits)
+        if count is not None:
+            self.record_behind(common, tip, base_commits, count)
+        return count
+
+    def _unpushed_key(self, common: Path, tip: str, excluded: list[str]) -> str | None:
+        # The tip and a digest of the sorted excluded commits (all remote-tracking branches
+        # and trunk: too many to name in a key).
+        commits = sorted(set(excluded))
+        if _key(tip, *commits) is None or not self.keeps(common):
+            return None
+        digest = hashlib.sha256(" ".join(commits).encode("ascii")).hexdigest()
+        return f"{tip} {digest}"
+
+    def known_unpushed(self, common: Path, tip: str, excluded: list[str]) -> int | None:
+        # How many commits reachable from `tip` none of `excluded` reaches, when it is kept.
+        key = self._unpushed_key(common, tip, excluded)
+        return self._recall(self._unpushed, key) if key is not None else None
+
+    def record_unpushed(self, common: Path, tip: str, excluded: list[str], count: int) -> None:
+        key = self._unpushed_key(common, tip, excluded)
+        if key is not None:
+            self._remember(self._unpushed, key, count)
+
+    def unpushed(self, common: Path, tip: str, excluded: list[str]) -> int | None:
+        # The count from the cache, else from git (git.unpushed_counts); None when git cannot
+        # tell.
+        known = self.known_unpushed(common, tip, excluded)
+        if known is not None:
+            return known
+        counts = git.unpushed_counts(common, [tip], excluded)
+        if counts is None or tip not in counts:
+            return None
+        self.record_unpushed(common, tip, excluded, counts[tip])
+        return counts[tip]
+
     def squash_state(
         self, common: Path, tip: str, bases: dict[str, str], patch_ids: PatchIdCache
     ) -> SquashVerdict:
@@ -251,6 +312,8 @@ class CommitFactCache:
             self._merge_bases,
             self._ancestry,
             self._ahead,
+            self._behind,
+            self._unpushed,
             self._squash,
         ]
         if sum(len(section) for section in sections) <= COMMIT_FACT_CACHE_LIMIT:
@@ -284,6 +347,8 @@ class CommitFactCache:
                 _MERGE_BASES: dict(self._merge_bases),
                 _ANCESTRY: dict(self._ancestry),
                 _AHEAD: dict(self._ahead),
+                _BEHIND: dict(self._behind),
+                _UNPUSHED: dict(self._unpushed),
                 _SQUASH: {
                     key: [merged, merged_by.value if merged_by is not None else None, matched]
                     for key, (merged, merged_by, matched) in self._squash.items()

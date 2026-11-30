@@ -15,7 +15,7 @@ from herdrmap.core.seams import CommandContext
 from herdrmap.plugins.worktrees.commit_facts import CommitFactCache
 from herdrmap.plugins.worktrees.fetch import FETCH_DEADLINE_SECONDS, FETCH_TIMEOUT_SECONDS
 from herdrmap.plugins.worktrees.fetch_record import FetchRecord
-from herdrmap.plugins.worktrees.inventory import inventory
+from herdrmap.plugins.worktrees.inventory import VerdictSettings, inventory
 from herdrmap.plugins.worktrees.models import (
     Owner,
     RemovalPlan,
@@ -151,9 +151,11 @@ def create_command_group(
     fetch_by_default: bool = False,
     commit_facts: Callable[[], CommitFactCache] = CommitFactCache,
     trunks: Mapping[Path, str] | None = None,
+    verdict_settings: Callable[[], VerdictSettings] | None = None,
 ) -> typer.Typer:
     """`herdrmap worktree ls` and `herdrmap worktree rm`. `trunks` is the worktree_trunks
-    setting (by main worktree path, resolved)."""
+    setting (by main worktree path, resolved); `verdict_settings` gives what `ls` judges the
+    verdicts by (the time now and the settings; the defaults without it)."""
     group = typer.Typer(no_args_is_help=True, help="List and safely remove git worktrees.")
 
     @group.command("ls")
@@ -188,6 +190,7 @@ def create_command_group(
             fetch_record=fetch_record(),
             commit_facts=commit_facts(),
             trunks=trunks,
+            verdict_settings=verdict_settings() if verdict_settings is not None else None,
         )
         worktrees = [worktree for worktree in everything if worktree.orphan or not orphans]
         if as_json:

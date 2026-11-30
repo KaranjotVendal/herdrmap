@@ -41,6 +41,18 @@ _EARLIER_KEYS = {
     "fetch_skipped",
 }
 _TRUNK_KEYS = {"trunk", "trunk_source", "trunk_compared_to", "ahead_of_trunk"}
+_VERDICT_KEYS = {
+    "unpushed",
+    "behind_trunk",
+    "last_commit_at",
+    "upstream",
+    "upstream_gone",
+    "precious_ignored",
+    "folder_verdict",
+    "folder_reason",
+    "branch_verdict",
+    "branch_done_by",
+}
 
 
 def _run(
@@ -159,7 +171,7 @@ def test_ahead_of_trunk_counts_only_the_branch_s_own_commits(tmp_path: Path) -> 
 
     listed = _listed(_run(tmp_path, shop, ["--json"]))
 
-    assert set(listed[stream]) == _EARLIER_KEYS | _TRUNK_KEYS
+    assert set(listed[stream]) == _EARLIER_KEYS | _TRUNK_KEYS | _VERDICT_KEYS
     earlier = {
         key: listed[stream][key]
         for key in ("default_branch", "compared_to", "ahead", "merged", "merged_by")

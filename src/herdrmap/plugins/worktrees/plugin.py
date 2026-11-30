@@ -3,6 +3,7 @@ from __future__ import annotations
 import threading
 import time
 from collections.abc import Callable
+from datetime import UTC, datetime
 from pathlib import Path
 
 import typer
@@ -16,6 +17,7 @@ from herdrmap.plugins.worktrees.commit_facts import (
 )
 from herdrmap.plugins.worktrees.fetch_record import FetchRecord, default_fetch_record_path
 from herdrmap.plugins.worktrees.inventory import (
+    VerdictSettings,
     WorktreeListings,
     app_worktree_checkouts,
     configured_trunks,
@@ -62,6 +64,10 @@ def _session_worktree(worktree: Worktree) -> SessionWorktree:
         uncommitted=worktree.uncommitted,
         ahead=worktree.ahead,
         merged=worktree.merged,
+        folder_verdict=worktree.folder_verdict,
+        branch_verdict=worktree.branch_verdict,
+        trunk=worktree.trunk,
+        last_commit_at=worktree.last_commit_at,
     )
 
 
@@ -79,6 +85,7 @@ class WorktreePlugin:
         gh_binary: str = "gh",
         contribution_ttl: float = CONTRIBUTION_TTL_SECONDS,
         clock: Callable[[], float] = time.monotonic,
+        wall_clock: Callable[[], datetime] = lambda: datetime.now(tz=UTC),
     ) -> None:
         self._roots = list(settings.worktree_roots)
         self._scan_app_folder = settings.scan_app_worktree_folder
@@ -88,6 +95,9 @@ class WorktreePlugin:
         self._trunks = {
             path.expanduser().resolve(): branch for path, branch in settings.worktree_trunks.items()
         }
+        self._stale_days = settings.worktree_stale_days
+        self._rebuildable = tuple(settings.worktree_rebuildable)
+        self._wall_clock = wall_clock
         self._size_cache_path = size_cache_path
         self._fetch_record_path = fetch_record_path
         self._patch_ids = PatchIdCache(patch_id_cache_path or default_patch_id_cache_path())
@@ -101,6 +111,11 @@ class WorktreePlugin:
         self._cached_paths: frozenset[Path] | None = None
         self._cached_at = 0.0
         self._cached_worktrees: list[Worktree] = []
+
+    def _verdict_settings(self) -> VerdictSettings:
+        return VerdictSettings(
+            now=self._wall_clock(), stale_days=self._stale_days, rebuildable=self._rebuildable
+        )
 
     @property
     def name(self) -> str:
@@ -144,7 +159,11 @@ class WorktreePlugin:
             trunks_by_common=configured_trunks(common_dirs, self._trunks, listings),
         )
         worktrees = describe_scans(
-            scans, owned_only=True, patch_ids=self._patch_ids, commit_facts=self._commit_facts
+            scans,
+            owned_only=True,
+            patch_ids=self._patch_ids,
+            commit_facts=self._commit_facts,
+            verdict_settings=self._verdict_settings(),
         )
         self._patch_ids.save()
         self._commit_facts.save()
@@ -171,6 +190,7 @@ class WorktreePlugin:
             gh_binary=self._gh_binary,
             fetch_by_default=self._fetch_by_default,
             trunks=self._trunks,
+            verdict_settings=self._verdict_settings,
         )
 
 

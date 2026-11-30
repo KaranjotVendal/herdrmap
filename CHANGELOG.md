@@ -6,6 +6,10 @@ All notable changes to this project are recorded here. The format follows
 
 ## [Unreleased]
 
+### Added
+
+- `worktree ls --json` gains, per worktree, `unpushed`, `behind_trunk`, `last_commit_at`, `upstream`, `upstream_gone`, `precious_ignored` and the two verdicts `folder_verdict` (with `folder_reason`) and `branch_verdict` (with `branch_done_by`), and map's `worktree` extras gain `folder_verdict`, `branch_verdict`, `trunk` and `last_commit_at`; config keys `worktree_stale_days` and `worktree_rebuildable` tune them. Additive: worktree JSON stays version 1, map JSON stays version 3, and the text table and `worktree rm` are unchanged. Ignored files are read (one `git ls-files --directory` per worktree) only for worktrees that are otherwise safe, so DIRTY's `git status` and its cost are unchanged.
+
 ### Fixed
 
 - Text output can no longer be steered by session text: `map`, `show`, `worktree ls`, the

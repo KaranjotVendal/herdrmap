@@ -517,7 +517,7 @@ elsewhere):
   "worktree_roots": ["~/code", "~/work"],
   "scan_app_worktree_folder": true,
   "app_worktree_folder": null,
-  "worktree_fetch": true
+  "worktree_fetch": false
 }
 ```
 
@@ -525,7 +525,7 @@ elsewhere):
 for none. `worktree_roots` are folders the worktree plugin also scans. The plugin also scans
 the Herdr app's worktree folder (see Worktrees); `"scan_app_worktree_folder": false` turns
 that off and `app_worktree_folder` names a folder to use instead of the app's.
-`"worktree_fetch": false` stops `worktree ls` fetching by default (see Fetching below).
+`"worktree_fetch": true` makes `worktree ls` fetch by default (see Fetching below).
 herdrmap never writes this file.
 
 ### Writing a plugin
@@ -562,7 +562,7 @@ or folder is fine; a malformed file logs one warning and the default folder is u
 A session owns the deepest worktree that holds its folder; an owner is live while its
 terminal runs, and gone when it has finished or no terminal is there.
 
-### herdrmap worktree ls [--orphans] [--size] [--check-prs] [--no-fetch] [--json]
+### herdrmap worktree ls [--orphans] [--size] [--check-prs] [--fetch | --no-fetch] [--json]
 
 ```
 REPO       BRANCH         OWNER     DIRTY  AHEAD  MERGED    SIZE  PATH
@@ -572,8 +572,8 @@ acme-shop  old-search     -         0      0      yes       -     /home/dev/acme
 acme-shop  new-filters    -         0      2      squashed  -     /home/dev/acme-shop-filters  (orphan)
 acme-shop  old-cart       -         -      -      no        -     /home/dev/acme-shop-cart  (missing)
 
-acme-shop: last fetched 12 days ago; run: git -C /home/dev/acme-shop fetch
 acme-shop: 1 worktree folder is gone; run: git -C /home/dev/acme-shop worktree prune
+acme-shop: checked against origin/main 3h ago (run herdrmap worktree ls --fetch)
 ```
 
 - REPO, BRANCH and OWNER are at most 40 terminal cells wide (cut with "…"), columns line up by
@@ -583,7 +583,7 @@ acme-shop: 1 worktree folder is gone; run: git -C /home/dev/acme-shop worktree p
 - A count git could not read (a failure or a timeout) shows as `?` (null in JSON): it is
   unknown, never zero, and such a worktree is never an orphan.
 - The default branch is origin/HEAD's branch, else `main`, else `master`. A worktree is
-  compared with the newest of its refs, after the fetch (see Fetching): the remote-tracking branch of the
+  compared with the newest of its refs (after the fetch, with `--fetch`; see Fetching): the remote-tracking branch of the
   remote the local default branch pulls from, origin's, and the local branch. A ref that shares
   no history with origin's (with the local branch when origin has none) is left out, so a
   remote holding an unrelated project is never compared with. When one contains another, only
@@ -612,13 +612,23 @@ acme-shop: 1 worktree folder is gone; run: git -C /home/dev/acme-shop worktree p
   re-used for new work stays unmerged. This asks
   `gh pr list --head <branch> --state merged --json number,headRefOid` (read only).
 - Under the table, one line per repository whose fetch this run failed
-  (`acme-shop: fetch failed (network); showing what git already knew`), one per repository
-  whose remote was last fetched more than 7 days ago (or never; the last fetch is the newest
-  of the repository's and its worktrees' non-empty `FETCH_HEAD` times and herdrmap's own
-  record of its fetches, as a failed fetch leaves `FETCH_HEAD` empty), since MERGED and AHEAD are only as fresh as the last fetch, and one per repository with
-  worktree folders that are gone (`(missing)`). A fetch this run that succeeded drops the
-  stale-fetch line. The last two name the git command to run; herdrmap never runs
-  `git worktree prune`.
+  (`acme-shop: fetch failed (network); showing what git already knew`) and one per
+  repository with worktree folders that are gone (`(missing)`), naming the git command to run
+  (herdrmap never runs `git worktree prune`). Then the freshness of the repositories with a
+  remote last fetched more than an hour ago, or never, since MERGED and AHEAD are only as fresh
+  as that: one such repository gets its own line (below); several share one summary line,
+  `19 repos last checked 2h+ ago (oldest acme-shop, 3d); run herdrmap worktree ls --fetch`
+  (the youngest age as the floor, the oldest repository and its age), followed by the own line
+  of each one that `--fetch` cannot refresh (the plain `git fetch` case below).
+  The last fetch is the newer of herdrmap's own record of its fetches and the repository's
+  and its worktrees' non-empty `FETCH_HEAD` times (a failed fetch leaves `FETCH_HEAD`
+  empty). The age is in minutes, hours or days. When the time is herdrmap's own fetch, the
+  line names the ref it refreshed (`acme-shop: checked against origin/main 3h ago`);
+  otherwise it says `acme-shop: last fetched 3h ago`, and never fetched is
+  `acme-shop: never checked against origin/main here`. The advice always clears the line:
+  `(run herdrmap worktree ls --fetch)` when the default branch is compared with a
+  remote-tracking ref, else `(run: git -C /home/dev/acme-shop fetch)` (and then
+  `acme-shop: never fetched` when it never was). A fetch this run that succeeded drops it.
 - `--size` measures each worktree with `du -sk` and keeps the result for an hour in
   `~/.herdrmap/cache/sizes.json`.
 - An **orphan** is not the main worktree, is not on the default branch, has no live owner, is
@@ -639,9 +649,12 @@ acme-shop: 1 worktree folder is gone; run: git -C /home/dev/acme-shop worktree p
 
 #### Fetching
 
-`worktree ls` fetches each repository once before reading merges, so a squash merged on the
-remote since your last fetch shows up. It is the only write `worktree ls` makes, and it is
-narrow:
+`worktree ls` does not fetch by default: it reads what git already knows, works offline, and
+prints how old its picture is when that is over an hour (one summary line for several
+repositories). With
+`--fetch` (or `"worktree_fetch": true` in the config) it fetches each repository once before
+reading merges, so a squash merged on the remote since your last fetch shows up. That is the
+only write `worktree ls` makes, and it is narrow:
 
 - Only the remotes the default branch is compared with (the remote the local default branch
   pulls from and origin, each when its remote-tracking branch exists and shares history), and
@@ -678,26 +691,41 @@ narrow:
 - A fetch of your own (or a session's) running at the same moment can make herdrmap's fail
   briefly on the remote-tracking ref's lock; it is reported as `ref locked (another git
   process is using it)`, and the next run fetches again. Your fetch is not affected.
-- `--no-fetch` skips it for one run; `"worktree_fetch": false` in the config makes that the
-  default, and `--fetch` then fetches anyway. The flag wins over the setting.
-- `map`, `show`, `page` (the badges) and `worktree rm` never fetch. See
+- `--fetch` fetches for one run; `"worktree_fetch": true` in the config makes that the
+  default, and `--no-fetch` then skips it. The flag wins over the setting.
+- `worktree rm` refreshes the one repository it is about to change before it decides (see
+  below). `map`, `show` and `page` (the badges) never fetch. See
   decisions/0003-worktree-fetch.md.
 
 Patch-ids are cached by commit, so they stay valid when a fetch moves a remote-tracking
 branch. Every other git call here only reads, each with `--no-optional-locks` so a session
 working in the repository is never blocked.
 
-### herdrmap worktree rm <path> [--force] [--yes]
+### herdrmap worktree rm <path> [--force] [--yes] [--no-fetch]
 
-1. Prints exactly what would be lost: the uncommitted files, each commit not on the default
+1. Plans the removal from local data. When it is refused whatever the remote says (the main
+   worktree, a live session inside, a folder already gone, or a path that is no worktree), it
+   stops there without fetching.
+2. Otherwise refreshes the worktree's repository, and only that one: the same narrow fetch as
+   `worktree ls --fetch` (same flags, never interactive, no tags, no prune, never writes
+   `FETCH_HEAD`) of the default branch, then of the worktree branch's own upstream when it has
+   one (an upstream branch already deleted on the remote is fine). It has 20 seconds, is not
+   skipped when the repository was fetched in the last 15 minutes, and is recorded like any
+   herdrmap fetch. So a branch merged on the remote since your last fetch counts as merged.
+   On a terminal, stderr shows `Refreshing acme-shop from origin (up to 20s)...` first.
+   If the refresh fails or times out, one line goes to stderr
+   (`could not refresh acme-shop from origin: network; deciding on local data`) and `rm`
+   goes on from what git already knew. `--no-fetch` skips the refresh (for offline use).
+   The plan is then read again, live, from the refreshed refs.
+3. Prints exactly what would be lost: the uncommitted files, each commit not on the default
    branch, the branch, and whether the branch will be deleted too.
-2. Refuses (exit 8), even with `--force`, when a live session's folder is inside the worktree
+4. Refuses (exit 8), even with `--force`, when a live session's folder is inside the worktree
    (it names the session), and for a repository's main worktree.
-3. Refuses (exit 7) when there are uncommitted files or unmerged commits, unless `--force`.
-4. Asks y/N (also with `--force`); `--yes` skips the question for scripts.
-5. Removes it with `git worktree remove` (`--force` only when you gave it); never by deleting
+5. Refuses (exit 7) when there are uncommitted files or unmerged commits, unless `--force`.
+6. Asks y/N (also with `--force`); `--yes` skips the question for scripts.
+7. Removes it with `git worktree remove` (`--force` only when you gave it); never by deleting
    the folder.
-6. Deletes the local branch only when it is merged, with `git branch -d` (never `-D`); never
+8. Deletes the local branch only when it is merged, with `git branch -d` (never `-D`); never
    the default branch or a branch checked out in another worktree. Otherwise it keeps the
    branch and says why. A squash- or rebase-merged worktree is safe to remove without
    `--force` (the summary says `merged (squashed) into <ref>`). Before planning the delete,

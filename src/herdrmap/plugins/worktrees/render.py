@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import shlex
+from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
 
@@ -15,10 +16,14 @@ _HEADINGS = ["REPO", "BRANCH", "OWNER", "DIRTY", "AHEAD", "MERGED", "SIZE", "PAT
 _CUT_COLUMNS = frozenset({0, 1, 2})
 _SHOWN_FILES = 20
 _SHOWN_COMMITS = 50
-# A repository with a remote that was last fetched longer ago than this (or never) gets a
-# hint under the table: merged and ahead are only as fresh as the last fetch.
-STALE_FETCH_DAYS = 7
+# A repository with a remote whose default branch was last checked against it longer ago than
+# this (or never) gets a freshness line under the table: merged and ahead are only as fresh
+# as that check.
+STALE_CHECK_SECONDS = 3600
+_SECONDS_PER_MINUTE = 60
+_SECONDS_PER_HOUR = 3600
 _SECONDS_PER_DAY = 86400
+_FETCH_SUGGESTION = "(run herdrmap worktree ls --fetch)"
 _MERGED_TEXT = {
     MergedBy.GIT: "yes",
     MergedBy.SQUASH: "squashed",
@@ -178,17 +183,71 @@ def _fetch_failure(repository: Worktree) -> str | None:
     )
 
 
-def _fetch_hint(repository: Worktree, path: Path, now: datetime) -> str | None:
-    # Not after a fetch this run succeeded.
-    if not repository.has_remote or repository.fetched is True:
+def _age_text(seconds: float) -> str:
+    # "12m", "3h" or "5d": whole minutes under an hour, whole hours under a day, else days.
+    if seconds < _SECONDS_PER_HOUR:
+        return f"{int(max(seconds, 0) // _SECONDS_PER_MINUTE)}m"
+    if seconds < _SECONDS_PER_DAY:
+        return f"{int(seconds // _SECONDS_PER_HOUR)}h"
+    return f"{int(seconds // _SECONDS_PER_DAY)}d"
+
+
+@dataclass(frozen=True)
+class _StaleRepository:
+    # One repository whose picture of its default branch is older than STALE_CHECK_SECONDS:
+    # its name, the age (None when never fetched), whether `ls --fetch` refreshes it, and
+    # the line shown when it is the only one.
+    repo: str
+    age_seconds: float | None
+    fetchable: bool
+    line: str
+
+
+def _stale_repository(repository: Worktree, path: Path, now: datetime) -> _StaleRepository | None:
+    # None when it was fetched within STALE_CHECK_SECONDS or has no remote. Its line's advice
+    # clears it: `ls --fetch` when the default branch is compared with a remote-tracking ref
+    # (what herdrmap fetches), else a plain git fetch. The ref is named only when the time is
+    # herdrmap's own fetch of it.
+    if not repository.has_remote:
         return None
-    command = f"run: git -C {shlex.quote(str(path))} fetch"
+    compared_to = repository.compared_to
+    fetchable = compared_to is not None and compared_to != repository.default_branch
+    suggestion = _FETCH_SUGGESTION if fetchable else f"(run: git -C {shlex.quote(str(path))} fetch)"
     if repository.last_fetched is None:
-        return f"{repository.repo}: never fetched; {command}"
-    days = int((now - repository.last_fetched).total_seconds() // _SECONDS_PER_DAY)
-    if days < STALE_FETCH_DAYS:
+        never = f"never checked against {compared_to} here" if fetchable else "never fetched"
+        return _StaleRepository(
+            repository.repo, None, fetchable, f"{repository.repo}: {never} {suggestion}"
+        )
+    age = (now - repository.last_fetched).total_seconds()
+    if age < STALE_CHECK_SECONDS:
         return None
-    return f"{repository.repo}: last fetched {days} days ago; {command}"
+    if fetchable and repository.last_fetch_recorded:
+        checked = f"checked against {compared_to} {_age_text(age)} ago"
+    else:
+        checked = f"last fetched {_age_text(age)} ago"
+    return _StaleRepository(
+        repository.repo, age, fetchable, f"{repository.repo}: {checked} {suggestion}"
+    )
+
+
+def _freshness_lines(stale: list[_StaleRepository]) -> list[str]:
+    # One repository keeps its own line. Several share one summary line (the youngest age as
+    # the floor, the oldest repository and its age), plus the own line of each one that
+    # `ls --fetch` cannot refresh.
+    if len(stale) <= 1:
+        return [repository.line for repository in stale]
+    ages = [repository.age_seconds for repository in stale]
+    oldest = next((repository for repository in stale if repository.age_seconds is None), None)
+    if oldest is None:
+        oldest = max(stale, key=lambda repository: repository.age_seconds or 0.0)
+    oldest_age = _age_text(oldest.age_seconds) if oldest.age_seconds is not None else "never"
+    known_ages = [age for age in ages if age is not None]
+    checked = f"last checked {_age_text(min(known_ages))}+ ago" if known_ages else "never checked"
+    summary = (
+        f"{len(stale)} repos {checked} (oldest {oldest.repo}, {oldest_age}); "
+        "run herdrmap worktree ls --fetch"
+    )
+    return [summary, *(repository.line for repository in stale if not repository.fetchable)]
 
 
 def _prune_hint(repository: Worktree, missing: int, path: Path) -> str | None:
@@ -202,13 +261,15 @@ def _prune_hint(repository: Worktree, missing: int, path: Path) -> str | None:
 
 
 def repository_hints(worktrees: list[Worktree], now: datetime) -> list[str]:
-    # One line per repository, in listing order, for a fetch this run that failed, for a
-    # stale (or missing) fetch and for worktree folders git still lists but that are gone; the
-    # last two name the git command to run in the main worktree. Each line is terminal_safe.
+    # One line per repository, in listing order, for a fetch this run that failed and for
+    # worktree folders git still lists but that are gone (the command runs in the main
+    # worktree); then the freshness lines for the repositories whose picture of the default
+    # branch is older than STALE_CHECK_SECONDS (or never fetched). Each line is terminal_safe.
     by_repository: dict[Path, list[Worktree]] = {}
     for worktree in worktrees:
         by_repository.setdefault(worktree.common_dir, []).append(worktree)
     hints: list[str] = []
+    stale: list[_StaleRepository] = []
     for common, repository_worktrees in by_repository.items():
         main = next((worktree for worktree in repository_worktrees if worktree.is_main), None)
         first = main or repository_worktrees[0]
@@ -218,9 +279,12 @@ def repository_hints(worktrees: list[Worktree], now: datetime) -> list[str]:
             hint
             for hint in (
                 _fetch_failure(first),
-                _fetch_hint(first, path, now),
                 _prune_hint(first, missing, path),
             )
             if hint is not None
         )
+        stale_repository = _stale_repository(first, path, now)
+        if stale_repository is not None:
+            stale.append(stale_repository)
+    hints.extend(_freshness_lines(stale))
     return [terminal_safe(hint) for hint in hints]

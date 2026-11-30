@@ -11,7 +11,11 @@ from herdrmap.core.models import Terminal, TerminalState
 from herdrmap.plugins.worktrees import git
 from herdrmap.plugins.worktrees.commit_facts import CommitFactCache
 from herdrmap.plugins.worktrees.fetch import fetch_repositories
-from herdrmap.plugins.worktrees.fetch_record import FetchRecord, last_fetched
+from herdrmap.plugins.worktrees.fetch_record import (
+    FetchRecord,
+    last_fetch_is_recorded,
+    last_fetched,
+)
 from herdrmap.plugins.worktrees.models import (
     DefaultBranch,
     FetchOutcome,
@@ -343,6 +347,7 @@ class RepositoryScan:
     owners: dict[Path, list[Owner]]
     last_fetched: datetime | None
     has_remote: bool
+    last_fetch_recorded: bool = False
     fetched: bool | None = None
     fetch_error: str | None = None
     fetch_skipped: FetchSkip | None = None
@@ -371,6 +376,7 @@ def _scan(
         owners=owners_of([entry.path for entry in entries], terminals),
         last_fetched=last_fetched(common, fetch_record),
         has_remote=bool(remote_names),
+        last_fetch_recorded=last_fetch_is_recorded(common, fetch_record),
         fetched=fetch_outcome.fetched if fetch_outcome is not None else None,
         fetch_error=fetch_outcome.error if fetch_outcome is not None else None,
         fetch_skipped=fetch_outcome.skipped if fetch_outcome is not None else None,
@@ -432,6 +438,7 @@ def _describe(
         fetched=repository.fetched,
         fetch_error=repository.fetch_error,
         fetch_skipped=repository.fetch_skipped,
+        last_fetch_recorded=repository.last_fetch_recorded,
     )
 
 

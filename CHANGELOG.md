@@ -62,6 +62,7 @@ All notable changes to this project are recorded here. The format follows
 
 ### Changed
 
+- Behaviour change: `worktree ls` no longer fetches by default (`--fetch`, or `"worktree_fetch": true`, now default false, turns it on) and prints a freshness line per repository last checked against its remote over an hour ago or never; `worktree rm` refreshes its own repository first (`--no-fetch` skips it; a failed refresh is one stderr line and it decides on local data); `rm` plans first and fetches only when the removal could go ahead.
 - The worktree add-on is faster, with the same output (`map` JSON stays version 3, `worktree`
   JSON version 1): git is read once per repository instead of once per worktree where it can
   be (worktree list, refs, ahead counts), folders are matched to repositories from `.git`

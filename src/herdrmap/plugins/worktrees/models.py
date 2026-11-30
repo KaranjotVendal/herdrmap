@@ -7,9 +7,9 @@ from pathlib import Path
 from pydantic import BaseModel, Field
 
 # The version of `herdrmap worktree ls --json`; its own, since its shape did not change when
-# herdrmap's map JSON went to version 2. Still 1: compared_to, merged_into, last_fetched, has_remote,
-# fetched, fetch_error, fetch_skipped and the merged_by values "squash", "rebase" and "no_changes" were added
-# without changing an existing key.
+# herdrmap's map JSON went to version 2. Still 1: compared_to, merged_into, last_fetched,
+# has_remote, fetched, fetch_error, fetch_skipped and the merged_by values "squash", "rebase"
+# and "no_changes" were added without changing an existing key.
 WORKTREE_JSON_VERSION = 1
 
 
@@ -104,7 +104,7 @@ class Worktree(BaseModel, frozen=True):
     on_default_branch: bool = False
     orphan: bool
     size_kib: int | None = None
-    # The repository's FETCH_HEAD time (None when it was never fetched) and whether it has any
+    # The repository's last fetch time (None when it was never fetched) and whether it has any
     # remote to fetch from.
     last_fetched: datetime | None = None
     has_remote: bool = False
@@ -115,6 +115,9 @@ class Worktree(BaseModel, frozen=True):
     fetch_error: str | None = None
     # Set (with `fetched` None) when it could have been fetched but was not: "recent".
     fetch_skipped: FetchSkip | None = None
+    # Whether `last_fetched` is herdrmap's own recorded fetch (not FETCH_HEAD): the freshness
+    # line then names the ref it refreshed. Text only, never in the JSON.
+    last_fetch_recorded: bool = Field(default=False, exclude=True)
 
 
 class WorktreeListing(BaseModel, frozen=True):

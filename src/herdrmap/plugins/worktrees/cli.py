@@ -13,7 +13,7 @@ from herdrmap.core.exit_codes import ExitCode
 from herdrmap.core.models import Terminal
 from herdrmap.core.seams import CommandContext
 from herdrmap.plugins.worktrees.commit_facts import CommitFactCache
-from herdrmap.plugins.worktrees.fetch import FETCH_DEADLINE_SECONDS
+from herdrmap.plugins.worktrees.fetch import FETCH_DEADLINE_SECONDS, FETCH_TIMEOUT_SECONDS
 from herdrmap.plugins.worktrees.fetch_record import FetchRecord
 from herdrmap.plugins.worktrees.inventory import inventory
 from herdrmap.plugins.worktrees.models import (
@@ -23,7 +23,11 @@ from herdrmap.plugins.worktrees.models import (
     Worktree,
     WorktreeListing,
 )
-from herdrmap.plugins.worktrees.removal import execute_removal, plan_removal
+from herdrmap.plugins.worktrees.removal import (
+    execute_removal,
+    plan_removal,
+    refresh_before_removal,
+)
 from herdrmap.plugins.worktrees.render import removal_summary, repository_hints, worktree_table
 from herdrmap.plugins.worktrees.sizes import SizeCache
 from herdrmap.plugins.worktrees.squash import PatchIdCache
@@ -40,6 +44,47 @@ def _announce_fetch(count: int) -> None:
         return
     repositories = "repository" if count == 1 else "repositories"
     typer.echo(f"Fetching {count} {repositories} (up to {FETCH_DEADLINE_SECONDS:g}s)...", err=True)
+
+
+# Refusals no fresh remote data can lift: `worktree rm` decides these before fetching.
+_ALWAYS_REFUSED = frozenset(
+    {RemovalRefusal.MAIN_WORKTREE, RemovalRefusal.LIVE_SESSION, RemovalRefusal.MISSING}
+)
+
+
+def _announce_refresh(repo: str) -> Callable[[list[str]], None]:
+    # One progress line on stderr before `worktree rm` fetches, only for a person watching.
+    def announce(remotes: list[str]) -> None:
+        if stderr_is_terminal():
+            typer.echo(
+                terminal_safe(
+                    f"Refreshing {repo} from {' and '.join(remotes)} "
+                    f"(up to {FETCH_TIMEOUT_SECONDS:g}s)..."
+                ),
+                err=True,
+            )
+
+    return announce
+
+
+def _refresh(worktree: Worktree, record: FetchRecord) -> None:
+    # A failed refresh is one line on stderr; the removal then goes on from local data.
+    failure = refresh_before_removal(worktree, record, _announce_refresh(worktree.repo))
+    if failure is None:
+        return
+    typer.echo(
+        terminal_safe(
+            f"could not refresh {worktree.repo} from {failure.remote}: {failure.reason}; "
+            "deciding on local data"
+        ),
+        err=True,
+    )
+
+
+def _plan_or_fail(plan: RemovalPlan | None, path: Path) -> RemovalPlan:
+    if plan is None:
+        _fail(f"{path} is not a git worktree herdrmap can find", ExitCode.NOT_FOUND)
+    return plan
 
 
 def _fail(message: str, exit_code: ExitCode) -> NoReturn:
@@ -103,7 +148,7 @@ def create_command_group(
     patch_ids: Callable[[], PatchIdCache],
     gh_binary: str,
     fetch_record: Callable[[], FetchRecord] = FetchRecord,
-    fetch_by_default: bool = True,
+    fetch_by_default: bool = False,
     commit_facts: Callable[[], CommitFactCache] = CommitFactCache,
 ) -> typer.Typer:
     """`herdrmap worktree ls` and `herdrmap worktree rm`."""
@@ -123,7 +168,7 @@ def create_command_group(
             "--fetch/--no-fetch",
             help=(
                 "Fetch each repository's default branch first, unless fetched in the last 15"
-                " minutes (default: on; config worktree_fetch)."
+                " minutes (default: off; config worktree_fetch)."
             ),
         ),
     ) -> None:
@@ -159,12 +204,21 @@ def create_command_group(
             False, "--force", help="Remove even with uncommitted files or unmerged commits."
         ),
         yes: bool = typer.Option(False, "--yes", help="Do not ask; for scripts."),  # noqa: FBT001 - Typer, not a caller, passes CLI flags
+        no_fetch: bool = typer.Option(  # noqa: FBT001 - Typer, not a caller, passes CLI flags
+            False,
+            "--no-fetch",
+            help="Do not refresh the repository from its remote first; decide on local data.",
+        ),
     ) -> None:
         """Remove one worktree after showing what would be lost and asking y/N."""
         terminals = _terminals(context)
-        plan = plan_removal(path, terminals, roots(), checkouts(), patch_ids())
-        if plan is None:
-            _fail(f"{path} is not a git worktree herdrmap can find", ExitCode.NOT_FOUND)
+        plan = _plan_or_fail(plan_removal(path, terminals, roots(), checkouts(), patch_ids()), path)
+        # Fetch only when the removal could go ahead, then decide again on the refreshed refs.
+        if not no_fetch and plan.refusal not in _ALWAYS_REFUSED:
+            _refresh(plan.worktree, fetch_record())
+            plan = _plan_or_fail(
+                plan_removal(path, terminals, roots(), checkouts(), patch_ids()), path
+            )
         typer.echo(removal_summary(plan))
         _refuse_when_unsafe(plan, force=force)
         if not yes and not typer.confirm("Remove this worktree?", default=False):

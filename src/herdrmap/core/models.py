@@ -274,12 +274,12 @@ class Settings(BaseModel, frozen=True):
     # installed one. `worktree_roots` are folders whose repos the worktree plugin scans. The
     # plugin also scans the terminal app's own worktree folder unless
     # `scan_app_worktree_folder` is False; `app_worktree_folder` overrides where that is.
-    # `worktree_fetch` False stops `worktree ls` fetching by default (--fetch still does).
+    # `worktree_fetch` True makes `worktree ls` fetch by default (--no-fetch still skips it).
     plugins: list[str] | None = None
     worktree_roots: list[Path] = Field(default_factory=list)
     scan_app_worktree_folder: bool = True
     app_worktree_folder: Path | None = None
-    worktree_fetch: bool = True
+    worktree_fetch: bool = False
 
 
 class CardKind(StrEnum):

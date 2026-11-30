@@ -28,14 +28,15 @@ the fake with `--host`. Adapter tests use small stand-in scripts, never the real
   (each layer's `ruff.toml` bans it); plugins load only through `data/plugins.load_plugins`.
   A plugin may import `core`, `utils` and `data`, never `backend` or `frontend`
   (`src/herdrmap/plugins/ruff.toml`). See decisions/0002-plugins.md.
-- The worktree plugin writes to real repositories only through `worktree rm` and the narrow
-  default-branch fetch in `worktree ls` (decisions/0003); everything else only reads.
-  `git worktree remove` and `git branch -d` run only from `herdrmap worktree rm`, and
-  `git fetch` only from `herdrmap worktree ls` (`fetch.py`); tests run them only against
-  throwaway repositories and bare remotes under pytest's `tmp_path`
-  (`tests/unit/worktree_repos.py`), with the developer's git config shut out by
-  `tests/conftest.py`. While developing, never run `worktree ls` without `--no-fetch`,
-  `worktree rm`, or `--check-prs` against a real repository.
+- The worktree plugin writes to real repositories only through `worktree rm` (its narrow
+  refresh fetch of that one repository, then the removal) and the narrow default-branch fetch
+  of `worktree ls --fetch` (decisions/0003); everything else only reads. A plain
+  `worktree ls` no longer fetches. `git worktree remove` and `git branch -d` run only from
+  `herdrmap worktree rm`, and `git fetch` only from `herdrmap worktree rm` and
+  `herdrmap worktree ls --fetch` (`fetch.py`); tests run them only against throwaway
+  repositories and bare remotes under pytest's `tmp_path` (`tests/unit/worktree_repos.py`),
+  with the developer's git config shut out by `tests/conftest.py`. While developing, never
+  run `worktree ls --fetch`, `worktree rm`, or `--check-prs` against a real repository.
 
 - Each layer folder has a `ruff.toml` banning imports from the layers above it. Moving a module
   across layers is a decision record.

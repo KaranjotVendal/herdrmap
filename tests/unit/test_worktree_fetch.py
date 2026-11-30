@@ -136,7 +136,7 @@ def test_ls_fetches_a_squash_made_on_the_remote_only_on_request(
     assert listed[feature]["merged"] is fetches
     assert listed[feature]["fetched"] is (True if fetches else None)
     assert listed[feature]["fetch_error"] is None
-    assert any("squashed" in line for line in table) is fetches
+    assert any("done (squash)" in line for line in table) is fetches
     # Only origin/main moved: no tag, no other branch, no local branch.
     assert git(shop, "tag").split() == []
     assert "origin/release" not in git(shop, "branch", "-r")

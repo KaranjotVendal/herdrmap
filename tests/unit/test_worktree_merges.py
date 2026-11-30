@@ -5,7 +5,7 @@ import logging
 import os
 import shutil
 import time
-from datetime import datetime
+from datetime import UTC, datetime
 from pathlib import Path
 
 import pytest
@@ -234,16 +234,19 @@ def test_a_squashed_worktree_is_shown_as_squashed_in_aligned_columns(shop: Path)
     unmerged = _feature(shop, "search")
 
     worktrees = _by_path(inventory([make_terminal("t1", cwd=shop)], []))
-    lines = worktree_table([worktrees[shop], worktrees[worktree], worktrees[unmerged]]).splitlines()
+    lines = worktree_table(
+        [worktrees[shop], worktrees[worktree], worktrees[unmerged]], now=datetime.now(tz=UTC)
+    ).splitlines()
 
-    merged_column = lines[0].index("MERGED")
-    assert [line[merged_column:].split()[0] for line in lines] == [
-        "MERGED",
-        "yes",
-        "squashed",
-        "no",
+    state_column = lines[0].index("STATE")
+    path_column = lines[0].index("PATH")
+    assert [line[state_column:path_column].strip() for line in lines] == [
+        "STATE",
+        "open",
+        "done (squash)",
+        "open",
     ]
-    assert {line.index(str(shop.parent)) for line in lines[1:]} == {lines[0].index("PATH")}
+    assert {line.index(str(shop.parent)) for line in lines[1:]} == {path_column}
 
 
 def _rm(tmp_path: Path, path: Path, *options: str, answer: str = "") -> Result:
@@ -388,14 +391,17 @@ def test_a_repository_not_checked_for_an_hour_gets_a_freshness_line(
     assert listed["has_remote"] is with_remote
 
 
-def test_worktree_folders_that_are_gone_get_a_prune_hint(tmp_path: Path, shop: Path) -> None:
+def test_worktree_folders_that_are_gone_get_one_prune_line(tmp_path: Path, shop: Path) -> None:
     gone = [add_worktree(shop, f"acme-shop-{name}", name) for name in ("one", "two")]
     for folder in gone:
         shutil.rmtree(folder)
 
     hints = _hint_lines(_ls(tmp_path, [make_terminal("t1", cwd=shop)]))
 
-    assert hints == [f"acme-shop: 2 worktree folders are gone; run: git -C {shop} worktree prune"]
+    assert hints == [
+        f"acme-shop: 2 folders gone (acme-shop-one, acme-shop-two); "
+        f"run: git -C {shop} worktree prune"
+    ]
     assert str(shop) in git(shop, "worktree", "list", "--porcelain")
 
 

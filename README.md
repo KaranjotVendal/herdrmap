@@ -577,21 +577,53 @@ or folder is fine; a malformed file logs one warning and the default folder is u
 A session owns the deepest worktree that holds its folder; an owner is live while its
 terminal runs, and gone when it has finished or no terminal is there.
 
-### herdrmap worktree ls [--orphans] [--size] [--check-prs] [--fetch | --no-fetch] [--json]
+### herdrmap worktree ls [--orphans] [--folder VERDICT]... [--state STATE]... [--size] [--check-prs] [--fetch | --no-fetch] [--json]
 
 ```
-REPO       BRANCH         OWNER     DIRTY  AHEAD  MERGED    SIZE  PATH
-acme-shop  main           t7 live   0      0      yes       -     /home/dev/acme-shop  (main)
-acme-shop  checkout-flow  t48 live  2      3      no        -     /home/dev/acme-shop-checkout
-acme-shop  old-search     -         0      0      yes       -     /home/dev/acme-shop-search  (orphan)
-acme-shop  new-filters    -         0      2      squashed  -     /home/dev/acme-shop-filters  (orphan)
-acme-shop  old-cart       -         -      -      no        -     /home/dev/acme-shop-cart  (missing)
+REPO       BRANCH         OWNER     DIRTY  UNPUSHED  VS TRUNK  LAST COMMIT  FOLDER             STATE          PATH
+acme-shop  main           -         0      0         -         2h           keep: main folder  open           /home/dev/acme-shop (main folder)
+acme-shop  checkout-flow  t48 live  2      3         +3 -120   4d           in use             open           /home/dev/acme-shop-checkout
+acme-shop  new-filters    -         0      0         +2 -45    3mo          safe               done (squash)  /home/dev/acme-shop-filters
+acme-shop  old-search     t12 gone  0      1         +1 -310   50d          keep: unpushed     stale          /home/dev/acme-shop-search
+acme-shop  stream-a       -         0      0         +0 -0     6d           ask                done           /home/dev/acme-shop-data
 
-acme-shop: 1 worktree folder is gone; run: git -C /home/dev/acme-shop worktree prune
-acme-shop: trunk is origin/release-2 (most branches track it)
+acme-shop: 2 folders gone (acme-shop-cart, acme-shop-pricing); run: git -C /home/dev/acme-shop worktree prune
 acme-shop: checked against origin/main 3h ago (run herdrmap worktree ls --fetch)
 ```
 
+- The table is for people: its cells hold spaces (`+3 -120`, `keep: main folder`) and its
+  columns may change, so scripts should use `--json`.
+- One row per worktree whose folder exists, grouped by repository. The columns:
+  - REPO, BRANCH (`(detached <commit>)` for a detached HEAD) and OWNER (the session's
+    terminal, `live` or `gone`, else `-`).
+  - DIRTY: uncommitted entries (below).
+  - UNPUSHED: commits on no remote-tracking branch and not on the trunk (JSON `unpushed`).
+  - VS TRUNK: `+<ahead> -<behind>` against the trunk (JSON `ahead_of_trunk` and
+    `behind_trunk`), `+0 -0` when level; `-` for the trunk's own branch and a detached HEAD.
+  - LAST COMMIT: how long ago HEAD was committed: `now` (under a minute), `12m`, `3h`,
+    `4d` (under 60 days), `3mo` (under 24 months), else `2y`.
+  - FOLDER: the folder verdict (below): `safe`, `ask`, `in use`, or `keep: <reason>`
+    (`main folder`, `uncommitted`, `unpushed`, `unknown`).
+  - STATE: the branch verdict (below): `done`, `open`, `stale` or `unknown`; a branch
+    done by other than plain ancestry says how: `done (squash)`, `done (rebase)`,
+    `done (empty)` or `done (pr)`. `-` for a detached HEAD.
+  - SIZE: only with `--size`.
+  - PATH: the folder; the main folder's ends in `(main folder)`, so `main` in BRANCH is not
+    read as the folder.
+- A gone folder (git still lists it, but it is missing from disk) is not a row: each
+  repository with gone folders gets one line under the table naming them by folder name (the
+  last part of the path, or `<parent>/<name>` when two share a name; at most 5, then
+  `and N more`) and the command to run, `acme-shop: 3 folders gone (acme-shop-cart,
+  acme-shop-docs, acme-shop-pricing); run: git -C /home/dev/acme-shop worktree prune`
+  (herdrmap never runs it). JSON still lists them, unless `--folder` or `--state` is given
+  (below).
+- `--folder safe|ask|keep|in-use` and `--state done|open|stale|unknown` list only the
+  worktrees with that verdict; each can be given more than once (any of the values), and
+  different filters, `--orphans` too, must all match. They apply to the table and to
+  `--json` alike (JSON then lists only the matching worktrees, in the same document), and
+  with either one a gone folder is left out of the JSON too, so both list the same worktrees. A
+  detached HEAD has no branch verdict, so `--state` never lists it. The lines under the table
+  still cover every worktree.
 - REPO, BRANCH and OWNER are at most 40 terminal cells wide (cut with "…"), columns line up by
   terminal cells, and control characters are escaped, as in `map`; PATH is never cut.
 - DIRTY counts uncommitted entries as `git status` shows them (untracked files count, an
@@ -604,11 +636,11 @@ acme-shop: checked against origin/main 3h ago (run herdrmap worktree ls --fetch)
   no history with origin's (with the local branch when origin has none) is left out, so a
   remote holding an unrelated project is never compared with. When one contains another, only
   the newer counts, so a stale local `main` behind `origin/main` no
-  longer inflates AHEAD. When they have diverged, each newest ref counts: merged into any of
-  them is merged, and AHEAD counts the commits on none of them. JSON `compared_to` names the
+  longer inflates `ahead`. When they have diverged, each newest ref counts: merged into any of
+  them is merged, and `ahead` counts the commits on none of them. JSON `compared_to` names the
   first (`origin/main`, or `main` without a remote), and `merged_into` the ref a merged
   branch matched.
-- AHEAD counts the commits that are not on the default branch.
+- JSON `ahead` counts the commits that are not on the default branch.
 - Each repository also has a **trunk**, the branch its work is based on, which can differ
   from the default branch (branches cut from a long-lived `release-2` while `main` is far
   behind). It is the branch set in `worktree_trunks` (see Configuration); else the
@@ -619,32 +651,33 @@ acme-shop: checked against origin/main 3h ago (run herdrmap worktree ls --fetch)
   default branch. It is read from the upstreams git already stores, in the same refs read,
   and compared the way the default branch is (its newest local and remote-tracking refs).
   A configured branch that does not exist gives one warning and the worked-out trunk is used.
-  The table is unchanged; a line under it names a trunk that is not the default branch:
+  VS TRUNK and STATE compare with it; a line under the table names a trunk that is not the
+  default branch:
   `acme-shop: trunk is origin/release-2 (most branches track it)`, or `(set in config)`.
-- MERGED is `yes` when the branch tip (read as `refs/heads/<branch>`, so a same-named tag
+- A branch is merged (JSON `merged`, `merged_by` `git`) when its tip (read as `refs/heads/<branch>`, so a same-named tag
   never stands in for it) is on the default branch. Otherwise herdrmap compares patch-ids
   (`git patch-id --stable`) with the default branch's commits since the merge base:
-  `squashed` when the branch's whole change since the merge base is exactly one of them (a
-  squash merge), `rebased` when each of the branch's own commits is exactly one of them (a
-  rebase merge), `yes (empty)` when the branch changes nothing since the merge base. The diffs
+  `squash` (STATE `done (squash)`) when the branch's whole change since the merge base is
+  exactly one of them (a squash merge), `rebase` (`done (rebase)`) when each of the
+  branch's own commits is exactly one of them (a rebase merge), `no_changes`
+  (`done (empty)`) when the branch changes nothing since the merge base. The diffs
   are read with `git diff-tree` and fixed options, so your diff settings do not change them. A squash
-  that was edited while merging does not match and stays `no`. Past 2000 commits on the
+  that was edited while merging does not match and stays not merged. Past 2000 commits on the
   default branch since the merge base, when git fails or times out, or when a change of the
-  branch has no patch-id, MERGED is `?`, never `no`. Patch-ids are kept in `~/.herdrmap/cache/patch_ids.json` (by commit, so they never go
-  stale), which makes repeat runs fast. So are merge bases, ancestry, AHEAD counts and settled
+  branch has no patch-id, it is unknown (`merged` null), never not merged. Patch-ids are kept in `~/.herdrmap/cache/patch_ids.json` (by commit, so they never go
+  stale), which makes repeat runs fast. So are merge bases, ancestry, ahead counts and settled
   squash verdicts, in `~/.herdrmap/cache/commit_facts.json` (by the commits they name; not for
   shallow repositories or ones with grafts or replace refs). Uncommitted files are always read
   live, and `worktree rm` reads everything live.
-- With `--check-prs`, a merged GitHub pull request for the branch also counts (`yes (PR)`),
+- With `--check-prs`, a merged GitHub pull request for the branch also counts (`pull_request`, STATE `done (pr)`),
   but only when the pull request's head commit is the tip or comes after it: a branch name
   re-used for new work stays unmerged. This asks
   `gh pr list --head <branch> --state merged --json number,headRefOid` (read only).
-- Under the table, one line per repository whose fetch this run failed
-  (`acme-shop: fetch failed (network); showing what git already knew`) and one per
-  repository with worktree folders that are gone (`(missing)`), naming the git command to run
-  (herdrmap never runs `git worktree prune`). Then the freshness of the repositories with a
-  remote last fetched more than an hour ago, or never, since MERGED and AHEAD are only as fresh
-  as that: one such repository gets its own line (below); several share one summary line,
+- Under the table, in this order: the gone-folder lines (above), the trunk lines, one line
+  per repository whose fetch this run failed
+  (`acme-shop: fetch failed (network); showing what git already knew`), then the freshness
+  of the repositories with a remote last fetched more than an hour ago, or never, since VS
+  TRUNK, STATE and the merge facts are only as fresh as that: one such repository gets its own line (below); several share one summary line,
   `19 repos last checked 2h+ ago (oldest acme-shop, 3d); run herdrmap worktree ls --fetch`
   (the youngest age as the floor, the oldest repository and its age), followed by the own line
   of each one that `--fetch` cannot refresh (the plain `git fetch` case below).
@@ -661,7 +694,8 @@ acme-shop: checked against origin/main 3h ago (run herdrmap worktree ls --fetch)
   `~/.herdrmap/cache/sizes.json`.
 - An **orphan** is not the main worktree, is not on the default branch, has no live owner, is
   merged, and has no uncommitted files (all of it known, nothing `?`). `--orphans` lists only
-  those.
+  those; it is close to `--folder safe --state done` (which also judges unpushed commits and
+  ignored files, and counts a merge into the trunk).
 - `--json` prints `{"version": 1, "worktrees": [...]}`, one object per worktree with `repo`,
   `common_dir`, `path`, `branch` (null when detached), `head`, `is_main`, `missing`,
   `uncommitted`, `default_branch`, `compared_to`, `ahead`, `merged`, `merged_by` (`git`,
@@ -693,13 +727,14 @@ acme-shop: checked against origin/main 3h ago (run herdrmap worktree ls --fetch)
     `unpushed`), else null.
   - `branch_verdict`: `done`, `open`, `stale` or `unknown`; null for a detached HEAD.
   - `branch_done_by`: how a `done` branch was merged (the `merged_by` values), else null.
-- **Verdicts** (JSON only for now; the table is unchanged). The folder verdict is the first
+- **Verdicts** (FOLDER and STATE in the table, `folder_verdict` and `branch_verdict` in
+  JSON). The folder verdict is the first
   that applies: `in_use` (a live session's folder is inside it), `keep` for the main folder,
   a gone folder, anything git could not read (status, unpushed commits or ignored files),
   uncommitted files, then unpushed commits; `ask` when it is otherwise clean but holds
   precious ignored files; else `safe`. A detached HEAD's commits count as unpushed unless a
   local branch, a remote-tracking branch or the trunk holds them. The branch verdict is
-  `done` when it is merged into the trunk by any route MERGED knows (also a merged pull
+  `done` when it is merged into the trunk by any route a merge is detected (above) (also a merged pull
   request with `--check-prs`), or into the default branch where that differs; `unknown`
   when git could not tell (never done or stale); `stale` when it is not done, its own remote
   branch exists and its newest commit (its own or that remote branch's) is older than
@@ -821,7 +856,7 @@ working in the repository is never blocked.
 
 Anything git could not read (uncommitted files, commits not on the default branch) is shown as
 unknown and makes the removal unsafe: refused without `--force` (exit 7). A worktree whose
-folder is already gone (`(missing)` in `ls`) is not removed: herdrmap says so and suggests
+folder is already gone (a prune line under the `ls` table) is not removed: herdrmap says so and suggests
 `git worktree prune` in its repository (exit 11).
 
 When the host cannot be read, removal is refused (exit 3): herdrmap cannot check for live

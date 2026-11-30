@@ -200,12 +200,17 @@ def test_ls_lists_and_filters_orphans_as_text_and_json(tmp_path: Path, shop: Pat
         "BRANCH",
         "OWNER",
         "DIRTY",
-        "AHEAD",
-        "MERGED",
-        "SIZE",
+        "UNPUSHED",
+        "VS",
+        "TRUNK",
+        "LAST",
+        "COMMIT",
+        "FOLDER",
+        "STATE",
         "PATH",
     ]
-    assert lines[1].split()[:7] == ["acme-shop", "main", "t1", "live", "0", "0", "yes"]
+    assert lines[1].split()[:7] == ["acme-shop", "main", "t1", "live", "0", "0", "-"]
+    assert lines[1].endswith(f"{shop} (main folder)")
     document = json.loads(orphans.stdout)
     assert document["version"] == 1
     assert [worktree["path"] for worktree in document["worktrees"]] == [str(merged)]

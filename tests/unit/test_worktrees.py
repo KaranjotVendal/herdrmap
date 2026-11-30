@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import stat
+from datetime import UTC, datetime
 from pathlib import Path
 
 import pytest
@@ -281,13 +282,33 @@ def test_a_worktree_on_the_default_branch_is_never_an_orphan(tmp_path: Path) -> 
     assert worktree.orphan is False
 
 
+_TABLE_HEADINGS = ["DIRTY", "UNPUSHED", "VS TRUNK", "LAST COMMIT"]
+
+
+def _table_cell(table: str, heading: str) -> str:
+    # The first row's cell under `heading`, cut at the next heading's position (the table
+    # aligns cells under their headings).
+    header, row = table.splitlines()[:2]
+    start = header.index(heading)
+    end = min(header.index(other) for other in _TABLE_HEADINGS if header.index(other) > start)
+    return row[start:end].strip()
+
+
 @pytest.mark.parametrize(
-    "failing, also_failing",
-    [("uncommitted_count", None), ("commits_ahead", "ahead_counts")],
+    "failing, also_failing, heading, expected",
+    [
+        ("uncommitted_count", None, "DIRTY", "?"),
+        ("commits_ahead", "ahead_counts", "VS TRUNK", "+? -0"),
+    ],
     ids=["uncommitted_count", "commits_ahead"],
 )
 def test_a_count_git_cannot_read_stays_unknown_and_is_never_an_orphan(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failing: str, also_failing: str | None
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    failing: str,
+    also_failing: str | None,
+    heading: str,
+    expected: str,
 ) -> None:
     shop = make_repository(tmp_path)
     merged = add_worktree(shop, "acme-shop-merged", "merged-work")
@@ -303,7 +324,8 @@ def test_a_count_git_cannot_read_stays_unknown_and_is_never_an_orphan(
     )
     assert unknown is None
     assert worktrees[merged].orphan is False
-    assert "?" in worktree_table([worktrees[merged]]).splitlines()[1].split()
+    table = worktree_table([worktrees[merged]], now=datetime.now(tz=UTC))
+    assert _table_cell(table, heading) == expected
 
 
 @pytest.mark.parametrize(
@@ -381,7 +403,7 @@ def test_the_worktree_table_is_terminal_safe_cut_and_aligned_by_display_width() 
         _listed_worktree(Path("/home/dev/acme-shop-long"), "feature/" + "checkout-" * 32),
     ]
 
-    lines = worktree_table(worktrees).splitlines()
+    lines = worktree_table(worktrees, now=datetime.now(tz=UTC)).splitlines()
 
     assert not any(character == "\x1b" for line in lines for character in line)
     assert "fix/\\x1b[31mred\\x1b[0m" in lines[1]

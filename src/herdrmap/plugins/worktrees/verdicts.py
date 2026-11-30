@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from collections.abc import Collection
 from dataclasses import dataclass, replace
 from datetime import datetime, timedelta
 
@@ -8,6 +9,7 @@ from herdrmap.plugins.worktrees.models import (
     FolderReason,
     FolderVerdict,
     MergedBy,
+    Worktree,
 )
 
 
@@ -109,3 +111,23 @@ def branch_verdict(
     ):
         return BranchVerdict.STALE, None
     return BranchVerdict.OPEN, None
+
+
+def is_listed(
+    worktree: Worktree,
+    *,
+    orphans_only: bool,
+    folders: Collection[FolderVerdict],
+    states: Collection[BranchVerdict],
+) -> bool:
+    """Whether `worktree ls` lists `worktree`: every filter given must match (an empty
+    collection matches everything). A detached HEAD has no branch verdict, so it matches no
+    state. A gone folder is never a table row (it is on the prune line), so with a folder or
+    state filter it is left out of the JSON too; without one the JSON lists it as ever."""
+    if orphans_only and not worktree.orphan:
+        return False
+    if (folders or states) and worktree.missing:
+        return False
+    if folders and worktree.folder_verdict not in folders:
+        return False
+    return not states or worktree.branch_verdict in states

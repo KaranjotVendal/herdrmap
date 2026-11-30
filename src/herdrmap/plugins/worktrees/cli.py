@@ -3,6 +3,7 @@ from __future__ import annotations
 import sys
 from collections.abc import Callable, Mapping
 from datetime import UTC, datetime
+from enum import StrEnum
 from pathlib import Path
 from typing import NoReturn
 
@@ -17,6 +18,8 @@ from herdrmap.plugins.worktrees.fetch import FETCH_DEADLINE_SECONDS, FETCH_TIMEO
 from herdrmap.plugins.worktrees.fetch_record import FetchRecord
 from herdrmap.plugins.worktrees.inventory import VerdictSettings, inventory
 from herdrmap.plugins.worktrees.models import (
+    BranchVerdict,
+    FolderVerdict,
     Owner,
     RemovalPlan,
     RemovalRefusal,
@@ -31,7 +34,24 @@ from herdrmap.plugins.worktrees.removal import (
 from herdrmap.plugins.worktrees.render import removal_summary, repository_hints, worktree_table
 from herdrmap.plugins.worktrees.sizes import SizeCache
 from herdrmap.plugins.worktrees.squash import PatchIdCache
+from herdrmap.plugins.worktrees.verdicts import is_listed
 from herdrmap.utils.text import terminal_safe
+
+
+class FolderChoice(StrEnum):
+    # The values of `worktree ls --folder`: the folder verdicts, spelled for a command line.
+    SAFE = "safe"
+    ASK = "ask"
+    KEEP = "keep"
+    IN_USE = "in-use"
+
+
+_FOLDER_VERDICTS = {
+    FolderChoice.SAFE: FolderVerdict.SAFE,
+    FolderChoice.ASK: FolderVerdict.ASK,
+    FolderChoice.KEEP: FolderVerdict.KEEP,
+    FolderChoice.IN_USE: FolderVerdict.IN_USE,
+}
 
 
 def stderr_is_terminal() -> bool:
@@ -161,7 +181,21 @@ def create_command_group(
     @group.command("ls")
     def list_command(
         context: typer.Context,
-        orphans: bool = typer.Option(False, "--orphans", help="Only worktrees safe to remove."),  # noqa: FBT001 - Typer, not a caller, passes CLI flags
+        orphans: bool = typer.Option(  # noqa: FBT001 - Typer, not a caller, passes CLI flags
+            False,
+            "--orphans",
+            help="Only worktrees safe to remove (close to --folder safe --state done).",
+        ),
+        folders: list[FolderChoice] | None = typer.Option(
+            None,
+            "--folder",
+            help="Only worktrees with this folder verdict (repeatable).",
+        ),
+        states: list[BranchVerdict] | None = typer.Option(
+            None,
+            "--state",
+            help="Only worktrees with this branch state (repeatable).",
+        ),
         with_sizes: bool = typer.Option(False, "--size", help="Measure each worktree (cached 1h)."),  # noqa: FBT001 - Typer, not a caller, passes CLI flags
         check_prs: bool = typer.Option(  # noqa: FBT001 - Typer, not a caller, passes CLI flags
             False, "--check-prs", help="Also count merged GitHub pull requests (gh, read only)."
@@ -177,6 +211,8 @@ def create_command_group(
         ),
     ) -> None:
         """List the worktrees of the repositories your sessions use and of the configured roots."""
+        settings = verdict_settings() if verdict_settings is not None else None
+        now = settings.now if settings is not None else datetime.now(tz=UTC)
         everything: list[Worktree] = inventory(
             _terminals(context),
             roots(),
@@ -190,14 +226,24 @@ def create_command_group(
             fetch_record=fetch_record(),
             commit_facts=commit_facts(),
             trunks=trunks,
-            verdict_settings=verdict_settings() if verdict_settings is not None else None,
+            verdict_settings=settings,
         )
-        worktrees = [worktree for worktree in everything if worktree.orphan or not orphans]
+        folder_verdicts = {_FOLDER_VERDICTS[choice] for choice in folders or []}
+        worktrees = [
+            worktree
+            for worktree in everything
+            if is_listed(
+                worktree,
+                orphans_only=orphans,
+                folders=folder_verdicts,
+                states=set(states or []),
+            )
+        ]
         if as_json:
             typer.echo(WorktreeListing(worktrees=worktrees).model_dump_json(indent=2))
             return
-        typer.echo(worktree_table(worktrees))
-        hints = repository_hints(everything, datetime.now(tz=UTC))
+        typer.echo(worktree_table(worktrees, now=now, with_sizes=with_sizes))
+        hints = repository_hints(everything, now)
         if hints:
             typer.echo("")
             typer.echo("\n".join(hints))

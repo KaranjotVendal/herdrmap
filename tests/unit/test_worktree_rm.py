@@ -358,7 +358,7 @@ def test_a_pushed_but_unmerged_clean_folder_is_removed_without_force_and_its_bra
     assert "pushed-work" in branches(shop)
 
 
-def test_a_branch_done_by_squash_with_its_remote_branch_deleted_is_removed_without_force(
+def test_a_branch_done_by_squash_with_its_remote_branch_deleted_is_removed_with_its_branch(
     tmp_path: Path, shop: Path
 ) -> None:
     origin = add_origin(shop, tmp_path)
@@ -375,8 +375,9 @@ def test_a_branch_done_by_squash_with_its_remote_branch_deleted_is_removed_witho
 
     assert result.exit_code == 0, result.output
     assert "Unpushed commits: 0" in result.stdout
-    assert "Branch checkout kept: git does not see it as merged." in result.stdout
+    assert "Branch checkout deleted (merged by squash)." in result.stdout
     assert not worktree.exists()
+    assert "checkout" not in branches(shop)
 
 
 def _with_ignored(shop: Path, ignored: dict[str, str]) -> Path:

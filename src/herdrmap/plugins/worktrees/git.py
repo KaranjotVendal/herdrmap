@@ -3,6 +3,7 @@ from __future__ import annotations
 import os
 import subprocess
 import threading
+from collections.abc import Collection
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Protocol
@@ -374,21 +375,6 @@ def _porcelain_entries(output: str) -> list[str]:
 def _read_repository(common: Path) -> list[str]:
     # Reads never take git's optional locks, so a session working there is never blocked.
     return ["--no-optional-locks", *_repository(common)]
-
-
-def _ref_tips(common: Path, refs: list[str]) -> dict[str, str] | None:
-    # The commit each of `refs` points at, for those that exist.
-    output = _output(
-        [*_read_repository(common), "for-each-ref", "--format=%(objectname) %(refname)", *refs]
-    )
-    if output is None:
-        return None
-    tips: dict[str, str] = {}
-    for line in output.splitlines():
-        commit, _separator, ref = line.partition(" ")
-        if ref in refs:
-            tips[ref] = commit
-    return tips
 
 
 @dataclass(frozen=True)
@@ -996,17 +982,6 @@ def commit_patch_ids(common: Path, commits: list[str]) -> dict[str, str] | None:
     }
 
 
-def git_sees_merged(common: Path, branch: str) -> bool:
-    # What `git branch -d` checks: the branch is merged into its upstream when it has one,
-    # else into HEAD (the main worktree's, as herdrmap runs it). False when git cannot tell.
-    output = _output(
-        [*_read_repository(common), "for-each-ref", "--format=%(upstream)", branch_ref(branch)]
-    )
-    upstream = output.strip() if output else ""
-    target = upstream if upstream and _ref_tips(common, [upstream]) else "HEAD"
-    return is_ancestor(common, branch_ref(branch), target)
-
-
 def last_fetched(common: Path) -> float | None:
     # When the repository was last fetched: the newest modification time of its FETCH_HEAD
     # and each worktree's own (git keeps one per worktree); None when it has never been (or
@@ -1038,9 +1013,22 @@ class FetchTargets:
     # default branch. Both empty when there is nothing to fetch.
     default: list[tuple[str, str]] = field(default_factory=list)
     trunk: list[tuple[str, str]] = field(default_factory=list)
+    # The remote each local branch tracks, by branch name (known remotes only): the remotes
+    # of the branches a run cares about are listed with ls-remote too, so an upstream deleted
+    # on its remote is seen as gone without pruning.
+    upstream_remotes: dict[str, str] = field(default_factory=dict)
 
     def covers(self, remote: str, branch: str) -> bool:
         return (remote, branch) in self.default or (remote, branch) in self.trunk
+
+    def listed_remotes(self, branches: Collection[str]) -> list[str]:
+        # Each remote this run needs once, in order: the default branch's, the trunk's, then
+        # those that `branches` (the ones with worktrees, or the one rm removes) track.
+        used = [remote for remote, _branch in [*self.default, *self.trunk]]
+        tracked = [
+            self.upstream_remotes[branch] for branch in branches if branch in self.upstream_remotes
+        ]
+        return list(dict.fromkeys([*used, *sorted(tracked)]))
 
 
 def fetch_targets(common: Path, configured_trunk: str | None = None) -> FetchTargets:
@@ -1074,7 +1062,18 @@ def fetch_targets(common: Path, configured_trunk: str | None = None) -> FetchTar
             and named not in trunk_targets
         ):
             trunk_targets.append((configured_remote, configured_name))
-    return FetchTargets(default=default_targets, trunk=trunk_targets)
+    upstream_remotes = (
+        {
+            ref.removeprefix(_LOCAL_BRANCH_PREFIX): upstream.remote
+            for ref, upstream in refs.upstreams.items()
+            if ref.startswith(_LOCAL_BRANCH_PREFIX) and upstream.remote in remote_names
+        }
+        if refs is not None
+        else {}
+    )
+    return FetchTargets(
+        default=default_targets, trunk=trunk_targets, upstream_remotes=upstream_remotes
+    )
 
 
 def branch_upstream(common: Path, branch: str) -> tuple[str, str] | None:
@@ -1114,6 +1113,46 @@ def fetch_command(common: Path, remote: str, branch: str) -> list[str]:
     ]
 
 
+def ls_remote_command(common: Path, remote: str) -> list[str]:
+    # Lists the branches on `remote` (a read: it writes no ref, no FETCH_HEAD, nothing).
+    return [_GIT, *_read_repository(common), "ls-remote", "--heads", remote]
+
+
+def remote_heads_from(output: str) -> dict[str, str]:
+    # `git ls-remote --heads` output as {branch: commit}.
+    heads: dict[str, str] = {}
+    for line in output.splitlines():
+        commit, _separator, ref = line.partition("\t")
+        if commit and ref.startswith(_LOCAL_BRANCH_PREFIX):
+            heads[ref.removeprefix(_LOCAL_BRANCH_PREFIX)] = commit
+    return heads
+
+
+def delete_remote_branch_command(
+    common: Path, remote: str, branch: str, expected_commit: str
+) -> list[str]:
+    # Deletes `branch` on `remote` only while it is still at `expected_commit` (a lease on
+    # that exact commit, never on whatever the remote-tracking ref says); no submodules.
+    return [
+        _GIT,
+        *_repository(common),
+        "push",
+        "--no-recurse-submodules",
+        f"--force-with-lease={branch_ref(branch)}:{expected_commit}",
+        "--delete",
+        remote,
+        branch_ref(branch),
+    ]
+
+
+def local_branch_commit(common: Path, branch: str) -> str | None:
+    # The commit the local branch points at now; None when it is gone or git cannot tell.
+    output = _output(
+        [*_read_repository(common), "rev-parse", "--verify", "--quiet", branch_ref(branch)]
+    )
+    return output.strip() if output and output.strip() else None
+
+
 def remove_worktree(common: Path, path: Path, *, force: bool) -> tuple[bool, str]:
     # `git worktree remove`: git itself refuses a worktree with changes unless forced.
     force_flag = ["--force"] if force else []
@@ -1130,6 +1169,19 @@ def remove_worktree(common: Path, path: Path, *, force: bool) -> tuple[bool, str
 def delete_merged_branch(common: Path, branch: str) -> tuple[bool, str]:
     # `git branch -d` (never -D): git refuses a branch it does not see as merged.
     completed = _run([*_repository(common), "branch", "-d", branch], timeout=_WRITE_TIMEOUT_SECONDS)
+    if completed is None:
+        return False, "git did not finish"
+    detail = (completed.stderr or completed.stdout).strip()
+    return completed.returncode == 0, detail
+
+
+def delete_branch_at(common: Path, branch: str, commit: str) -> tuple[bool, str]:
+    # `git update-ref -d refs/heads/<branch> <commit>`: git deletes the branch only while it
+    # still points at `commit`, so a branch that moved since herdrmap checked it stays.
+    completed = _run(
+        [*_repository(common), "update-ref", "-d", branch_ref(branch), commit],
+        timeout=_WRITE_TIMEOUT_SECONDS,
+    )
     if completed is None:
         return False, "git did not finish"
     detail = (completed.stderr or completed.stdout).strip()

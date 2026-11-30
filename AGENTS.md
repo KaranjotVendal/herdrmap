@@ -32,9 +32,14 @@ the fake with `--host`. Adapter tests use small stand-in scripts, never the real
   refresh fetch of that one repository, then the removal) and the narrow fetch of the
   default branch and the trunk in `worktree ls --fetch` (decisions/0003); everything else
   only reads. A plain
-  `worktree ls` no longer fetches. `git worktree remove` and `git branch -d` run only from
-  `herdrmap worktree rm`, and `git fetch` only from `herdrmap worktree rm` and
-  `herdrmap worktree ls --fetch` (`fetch.py`); tests run them only against throwaway
+  `worktree ls` no longer fetches. `git worktree remove`, `git branch -d` and
+  `git update-ref -d` (only for a branch verified as done, or stale and agreed, and only at
+  the commit herdrmap checked) run only from `herdrmap worktree rm`. `git fetch` and the
+  read-only `git ls-remote --heads` run only from `herdrmap worktree rm` and
+  `herdrmap worktree ls --fetch`, and `git push --delete` (a stale branch's remote branch,
+  leased on the commit shown) only from `herdrmap worktree rm` after the person said yes to
+  that branch, never with `--yes`, never with `--no-verify` (the owner's hooks run;
+  decisions/0004); all of them from `fetch.py` or `git.py`. Tests run them only against throwaway
   repositories and bare remotes under pytest's `tmp_path` (`tests/unit/worktree_repos.py`),
   with the developer's git config shut out by `tests/conftest.py`. While developing, never
   run `worktree ls --fetch`, `worktree rm`, or `--check-prs` against a real repository.

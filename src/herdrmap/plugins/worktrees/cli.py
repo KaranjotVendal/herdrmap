@@ -14,7 +14,12 @@ from herdrmap.core.exit_codes import ExitCode
 from herdrmap.core.models import Terminal
 from herdrmap.core.seams import CommandContext
 from herdrmap.plugins.worktrees.commit_facts import CommitFactCache
-from herdrmap.plugins.worktrees.fetch import FETCH_DEADLINE_SECONDS, FETCH_TIMEOUT_SECONDS
+from herdrmap.plugins.worktrees.fetch import (
+    DELETE_TIMEOUT_SECONDS,
+    FETCH_DEADLINE_SECONDS,
+    FETCH_TIMEOUT_SECONDS,
+    listing_error_text,
+)
 from herdrmap.plugins.worktrees.fetch_record import FetchRecord
 from herdrmap.plugins.worktrees.inventory import VerdictSettings, inventory
 from herdrmap.plugins.worktrees.models import (
@@ -28,6 +33,7 @@ from herdrmap.plugins.worktrees.models import (
     WorktreeListing,
 )
 from herdrmap.plugins.worktrees.removal import (
+    delete_stale_branch,
     execute_removal,
     needs_ignored_agreement,
     plan_removal,
@@ -94,18 +100,28 @@ def _announce_refresh(repo: str) -> Callable[[list[str]], None]:
     return announce
 
 
-def _refresh(worktree: Worktree, record: FetchRecord, trunks: Mapping[Path, str] | None) -> None:
-    # A failed refresh is one line on stderr; the removal then goes on from local data.
-    failure = refresh_before_removal(worktree, record, _announce_refresh(worktree.repo), trunks)
-    if failure is None:
-        return
-    typer.echo(
-        terminal_safe(
-            f"could not refresh {worktree.repo} from {failure.remote}: {failure.reason}; "
-            "deciding on local data"
-        ),
-        err=True,
-    )
+def _refresh(
+    worktree: Worktree, record: FetchRecord, trunks: Mapping[Path, str] | None
+) -> dict[str, dict[str, str]]:
+    # What ls-remote listed ({remote: {branch: commit}}). A failed refresh is one line on
+    # stderr; the removal then goes on from local data (and what was listed).
+    result = refresh_before_removal(worktree, record, _announce_refresh(worktree.repo), trunks)
+    failure = result.failure
+    if failure is not None:
+        typer.echo(
+            terminal_safe(
+                f"could not refresh {worktree.repo} from {failure.remote}: {failure.reason}; "
+                "deciding on local data"
+            ),
+            err=True,
+        )
+    listing_error = listing_error_text(result.listing_failure)
+    if listing_error is not None:
+        typer.echo(
+            terminal_safe(f"{worktree.repo}: {listing_error}; gone branches may show as present"),
+            err=True,
+        )
+    return result.remote_heads
 
 
 def _plan_or_fail(plan: RemovalPlan | None, path: Path) -> RemovalPlan:
@@ -207,6 +223,42 @@ def _agree_to_ignored_files(plan: RemovalPlan, *, force: bool, yes: bool) -> Non
     if not typer.confirm(question, default=False):
         typer.echo("Nothing removed.")
         raise typer.Exit(ExitCode.DECLINED)
+
+
+def _confirm_or_no(question: str) -> bool:
+    # y/N; no answer (stdin ended, not a terminal, or interrupted) is No.
+    try:
+        return typer.confirm(question, default=False)
+    except typer.Abort:
+        typer.echo("")
+        return False
+
+
+def _offer_stale_remote_delete(plan: RemovalPlan, *, yes: bool) -> None:
+    # After the folder is gone: a stale branch's remote branch is deleted (with the local
+    # branch) only when the person says yes to this branch, every time. --yes answers No.
+    stale = plan.stale_remote
+    branch = plan.worktree.branch
+    if stale is None or branch is None:
+        return
+    kept = f"Branch {branch} and its remote branch {stale.shown_as} kept"
+    if yes:
+        typer.echo(terminal_safe(f"{kept} (--yes never deletes a remote branch)."))
+        return
+    question = (
+        f"Its remote branch {stale.shown_as} has no commits for {stale.idle_days} days. "
+        f"Delete it on {stale.remote} and here?"
+    )
+    if not _confirm_or_no(terminal_safe(question)):
+        typer.echo(terminal_safe(f"{kept}."))
+        return
+    if stderr_is_terminal():
+        typer.echo(
+            terminal_safe(f"Deleting {stale.shown_as} (up to {DELETE_TIMEOUT_SECONDS:g}s)..."),
+            err=True,
+        )
+    for message in delete_stale_branch(plan).messages:
+        typer.echo(terminal_safe(message))
 
 
 def create_command_group(
@@ -312,7 +364,10 @@ def create_command_group(
         yes: bool = typer.Option(  # noqa: FBT001 - Typer, not a caller, passes CLI flags
             False,
             "--yes",
-            help="Do not ask to remove; for scripts. Never agrees to precious files alone.",
+            help=(
+                "Do not ask to remove; for scripts. Never agrees to precious files alone, and"
+                " answers No to deleting a stale remote branch."
+            ),
         ),
         no_fetch: bool = typer.Option(  # noqa: FBT001 - Typer, not a caller, passes CLI flags
             False,
@@ -323,7 +378,9 @@ def create_command_group(
         """Remove one worktree after showing what would be lost and asking y/N."""
         terminals = _terminals(context)
 
-        def plan(*, read_ignored: bool) -> RemovalPlan:
+        def plan(
+            *, read_ignored: bool, remote_heads: Mapping[str, Mapping[str, str]] | None = None
+        ) -> RemovalPlan:
             # Read live every time, with the time now taken afresh.
             settings = verdict_settings() if verdict_settings is not None else None
             return _plan_or_fail(
@@ -335,6 +392,7 @@ def create_command_group(
                     trunks,
                     settings,
                     read_ignored=read_ignored,
+                    remote_heads=remote_heads,
                 ),
                 path,
             )
@@ -344,9 +402,9 @@ def create_command_group(
         removal = plan(read_ignored=no_fetch)
         # Fetch only when the removal could go ahead, then decide again on the refreshed refs.
         if not no_fetch and removal.refusal not in _ALWAYS_REFUSED:
-            _refresh(removal.worktree, fetch_record(), trunks)
-            removal = plan(read_ignored=True)
-        typer.echo(removal_summary(removal))
+            remote_heads = _refresh(removal.worktree, fetch_record(), trunks)
+            removal = plan(read_ignored=True, remote_heads=remote_heads)
+        typer.echo(removal_summary(removal, yes=yes))
         _refuse_when_unsafe(removal, force=force)
         if not yes and not typer.confirm("Remove this worktree?", default=False):
             typer.echo("Nothing removed.")
@@ -360,5 +418,6 @@ def create_command_group(
         typer.echo(terminal_safe(outcome.message))
         if outcome.branch_message is not None:
             typer.echo(terminal_safe(outcome.branch_message))
+        _offer_stale_remote_delete(removal, yes=yes)
 
     return group

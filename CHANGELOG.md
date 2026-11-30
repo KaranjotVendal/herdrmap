@@ -8,6 +8,7 @@ All notable changes to this project are recorded here. The format follows
 
 ### Changed
 
+- Behaviour change: `worktree rm` deletes a `done` branch also when it was squash- or rebase-merged (`git branch -d`, else `git update-ref -d` at the exact commit it checked; a branch that moved since is kept), offers per branch, every time, to delete a `stale` branch on its remote and here (`git push --force-with-lease=<branch>:<commit shown> --delete`; `--yes` and no answer mean No; decisions/0004), and `worktree ls --fetch` and rm's refresh run one read-only `git ls-remote --heads` per remote they need so `upstream_gone` is true for an upstream deleted on its remote without pruning (listings are kept in `fetches.json` so a repository skipped as recent keeps the same verdicts; a failed listing is its own line, not a failed fetch).
 - Behaviour change: `worktree rm` decides by the folder verdict, read live: it refuses without `--force` (exit 7) only `keep: uncommitted`, `keep: unpushed` or `keep: unknown`, so a pushed but unmerged branch's clean folder no longer needs `--force` (its branch is kept); the summary adds the unpushed commits, the precious ignored files with their sizes and the rebuildable ones by name, and precious files, or ignored files git could not read, get their own "Delete these too? y/N" (`--yes` alone stops at exit 7; `--force` lifts that).
 
 ### Added

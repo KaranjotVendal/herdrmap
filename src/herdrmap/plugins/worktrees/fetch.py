@@ -9,12 +9,12 @@ import threading
 import time
 from collections.abc import Callable, Mapping
 from concurrent.futures import ThreadPoolExecutor, wait
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
 
 from herdrmap.plugins.worktrees import git
-from herdrmap.plugins.worktrees.fetch_record import FetchRecord, last_fetched
+from herdrmap.plugins.worktrees.fetch_record import FetchRecord, RemoteListing, last_fetched
 from herdrmap.plugins.worktrees.models import FetchOutcome, FetchSkip
 from herdrmap.utils.logging import initialise_logger
 
@@ -24,6 +24,9 @@ logger = initialise_logger(__name__)
 FETCH_WORKERS = 6
 # Each repository's fetch (all its remotes) is killed past this many seconds.
 FETCH_TIMEOUT_SECONDS = 20.0
+# `worktree rm`'s asked remote branch delete is killed past this many seconds: longer than a
+# fetch, since the owner's pre-push hooks run (herdrmap never skips them).
+DELETE_TIMEOUT_SECONDS = 60.0
 # The fetch phase's limit, counted from its start: no fetch starts after it, the ones still
 # running are killed, and the reads that decide what to fetch stop between git calls (one
 # read already running may add up to its own 10s timeout).
@@ -49,6 +52,10 @@ _NETWORK = "network"
 _GONE_REMOTE_BRANCH = "couldn't find remote ref"
 _REF_LOCKED = "ref locked (another git process is using it)"
 _REF_LOCK_SIGNS = ("cannot lock ref",)
+# How git push reports a lease that no longer holds: the remote branch is not at the commit
+# herdrmap named.
+_MOVED_ON_REMOTE = "it moved on the remote since it was checked"
+_STALE_LEASE_SIGNS = ("(stale info)",)
 # Phrases a remote (or its transport) gives when it refused the credentials; a local
 # "Permission denied" (a file herdrmap cannot write) is not one of them.
 _AUTHENTICATION_SIGNS = (
@@ -112,11 +119,14 @@ def fetch_environment(
 
 
 def describe_fetch_error(stderr: str) -> str:
-    # "ref locked (...)", "authentication", "network", else git's first fatal (or error)
-    # line, cut short.
+    # The short reason a fetch, ls-remote or push failed: "ref locked (...)", "it moved on the
+    # remote ...", "authentication", "network", else git's first fatal (or error) line, cut
+    # short.
     lowered = stderr.lower()
     if any(sign in lowered for sign in _REF_LOCK_SIGNS):
         return _REF_LOCKED
+    if any(sign in lowered for sign in _STALE_LEASE_SIGNS):
+        return _MOVED_ON_REMOTE
     if any(sign in lowered for sign in _AUTHENTICATION_SIGNS):
         return _AUTHENTICATION
     if any(sign in lowered for sign in _NETWORK_SIGNS):
@@ -183,20 +193,20 @@ def _not_started_message() -> str:
 
 def _wait_for(
     process: subprocess.Popen[bytes], deadline: float, run: _FetchRun
-) -> tuple[bytes, bool]:
-    # (stderr, finished): waits in short steps until the process ends, `deadline` passes or
-    # the phase is stopped. On a clean exit nothing is signalled, so helpers git left running
-    # on purpose stay alive.
+) -> tuple[bytes, bytes, bool]:
+    # (stdout, stderr, finished): waits in short steps until the process ends, `deadline`
+    # passes or the phase is stopped. On a clean exit nothing is signalled, so helpers git
+    # left running on purpose stay alive.
     while True:
         try:
-            _output, errors = process.communicate(
+            output, errors = process.communicate(
                 timeout=max(0.0, min(_POLL_SECONDS, deadline - time.monotonic()))
             )
         except subprocess.TimeoutExpired:
             if run.stopped or time.monotonic() >= deadline:
-                return b"", False
+                return b"", b"", False
             continue
-        return errors, True
+        return output, errors, True
 
 
 def _run_fetch(
@@ -206,10 +216,23 @@ def _run_fetch(
     run: _FetchRun,
     limit_seconds: float | None = None,
 ) -> str | None:
-    # One git fetch; None when it succeeded, else why it did not. A timeout reports
-    # `limit_seconds` when given, else the time this fetch had.
+    # One git fetch (or push); None when it succeeded, else why it did not.
+    _output, error = _run_remote(command, environment, deadline, run, limit_seconds)
+    return error
+
+
+def _run_remote(
+    command: list[str],
+    environment: dict[str, str],
+    deadline: float,
+    run: _FetchRun,
+    limit_seconds: float | None = None,
+) -> tuple[bytes, str | None]:
+    # One git command that talks to a remote, never interactive: (its stdout, None) when it
+    # succeeded, else (b"", why it did not). A timeout reports `limit_seconds` when given,
+    # else the time this command had.
     if run.past_deadline():
-        return _not_started_message()
+        return b"", _not_started_message()
     started = time.monotonic()
     try:
         process = subprocess.Popen(
@@ -221,9 +244,9 @@ def _run_fetch(
             start_new_session=True,
         )
     except OSError as e:
-        return f"could not run git: {e}"
+        return b"", f"could not run git: {e}"
     try:
-        errors, finished = _wait_for(process, deadline, run)
+        output, errors, finished = _wait_for(process, deadline, run)
     except BaseException:
         _kill_group(process)
         _reap(process)
@@ -232,21 +255,26 @@ def _run_fetch(
         _kill_group(process)
         _reap(process)
         if run.past_deadline():
-            return _stopped_message()
+            return b"", _stopped_message()
         allowed = limit_seconds if limit_seconds is not None else deadline - started
-        return f"timed out after {round(allowed)}s"
+        return b"", f"timed out after {round(allowed)}s"
     if process.returncode == 0:
-        return None
-    return describe_fetch_error(errors.decode("utf-8", errors="replace"))
+        return output, None
+    return b"", describe_fetch_error(errors.decode("utf-8", errors="replace"))
 
 
 @dataclass(frozen=True)
 class _FetchPlan:
-    # What to do for one repository: fetch `targets`, or report `outcome`.
+    # What to do for one repository: fetch `targets` (when `fetch_due`) and list the
+    # remotes in `listing_due`, or report `outcome`. `stored_heads` are the recorded
+    # listings still fresh, used for a repository whose fetch is recent.
     common: Path
     targets: git.FetchTargets
     ssh_command: str | None = None
     outcome: FetchOutcome | None = None
+    fetch_due: bool = True
+    listing_due: list[str] = field(default_factory=list)
+    stored_heads: dict[str, dict[str, str]] = field(default_factory=dict)
 
 
 def _is_recent(common: Path, record: FetchRecord) -> bool:
@@ -255,6 +283,18 @@ def _is_recent(common: Path, record: FetchRecord) -> bool:
         fetched is not None
         and (datetime.now(tz=UTC) - fetched).total_seconds() < FETCH_FRESH_SECONDS
     )
+
+
+def _fresh_listings(
+    common: Path, record: FetchRecord, remotes: list[str]
+) -> dict[str, dict[str, str]]:
+    # The recorded listings of `remotes` made in the last FETCH_FRESH_SECONDS.
+    now = time.time()
+    return {
+        remote: listing.heads
+        for remote, listing in record.listings(common).items()
+        if remote in remotes and now - listing.listed_at < FETCH_FRESH_SECONDS
+    }
 
 
 def _plan(
@@ -268,41 +308,88 @@ def _plan(
     targets = git.fetch_targets(common, configured_trunk)
     if not targets.default:
         return None
-    if _is_recent(common, record):
+    worktree_branches = [entry.branch for entry in git.list_worktrees(common) if entry.branch]
+    needed = targets.listed_remotes(worktree_branches)
+    fetch_due = not _is_recent(common, record)
+    stored = {} if fetch_due else _fresh_listings(common, record, needed)
+    listing_due = [remote for remote in needed if remote not in stored]
+    if not fetch_due and not listing_due:
+        # Fresh only when both the fetch and every listing it needs are.
         return _FetchPlan(
-            common, targets, outcome=FetchOutcome(fetched=None, skipped=FetchSkip.RECENT)
+            common,
+            targets,
+            outcome=FetchOutcome(fetched=None, skipped=FetchSkip.RECENT, remote_heads=stored),
         )
     if run.past_deadline():
         return _FetchPlan(common, targets, outcome=_not_started())
     ssh_command = git.configured_ssh_command(common)
     if run.past_deadline():
         return _FetchPlan(common, targets, outcome=_not_started())
-    return _FetchPlan(common, targets, ssh_command=ssh_command)
+    return _FetchPlan(
+        common,
+        targets,
+        ssh_command=ssh_command,
+        fetch_due=fetch_due,
+        listing_due=listing_due,
+        stored_heads=stored,
+    )
 
 
 def _not_started() -> FetchOutcome:
     return FetchOutcome(fetched=False, error=_not_started_message())
 
 
+def _not_reached(plan: _FetchPlan) -> FetchOutcome:
+    # A planned repository the phase never reached: a fetch not started, or, for a recent
+    # fetch that only needed listing, its listing not started (the fetch stays skipped).
+    if plan.fetch_due:
+        return _not_started()
+    return FetchOutcome(
+        fetched=None,
+        skipped=FetchSkip.RECENT,
+        remote_heads=plan.stored_heads,
+        listing_error=f"could not list branches: {_not_started_message()}",
+    )
+
+
 def _fetch_repository(plan: _FetchPlan, run: _FetchRun, record: FetchRecord) -> FetchOutcome:
     if run.past_deadline():
-        return _not_started()
+        return _not_reached(plan)
     environment = fetch_environment(os.environ, plan.ssh_command)
     repository_deadline = min(time.monotonic() + FETCH_TIMEOUT_SECONDS, run.deadline)
-    for remote, branch in plan.targets.default:
-        error = _run_fetch(
-            git.fetch_command(plan.common, remote, branch), environment, repository_deadline, run
+    if plan.fetch_due:
+        for remote, branch in plan.targets.default:
+            error = _run_fetch(
+                git.fetch_command(plan.common, remote, branch),
+                environment,
+                repository_deadline,
+                run,
+            )
+            if error is not None:
+                logger.info(f"fetch of {remote}/{branch} into {plan.common} failed: {error}")
+                return FetchOutcome(fetched=False, error=error)
+        record.record(plan.common, time.time())
+        failure = _fetch_unless_gone(
+            plan.common, plan.targets.trunk, environment, repository_deadline, run
         )
-        if error is not None:
-            logger.info(f"fetch of {remote}/{branch} into {plan.common} failed: {error}")
-            return FetchOutcome(fetched=False, error=error)
-    record.record(plan.common, time.time())
-    failure = _fetch_unless_gone(
-        plan.common, plan.targets.trunk, environment, repository_deadline, run
+        if failure is not None:
+            return FetchOutcome(fetched=False, error=failure.reason)
+    listed, listing_failure = _list_heads(
+        plan.common, plan.listing_due, environment, repository_deadline, run, record
     )
-    if failure is not None:
-        return FetchOutcome(fetched=False, error=failure.reason)
-    return FetchOutcome(fetched=True)
+    return FetchOutcome(
+        fetched=True if plan.fetch_due else None,
+        skipped=None if plan.fetch_due else FetchSkip.RECENT,
+        remote_heads={**plan.stored_heads, **listed},
+        listing_error=listing_error_text(listing_failure),
+    )
+
+
+def listing_error_text(failure: RefreshFailure | None) -> str | None:
+    # How a failed ls-remote is reported: "could not list branches on origin: network".
+    if failure is None:
+        return None
+    return f"could not list branches on {failure.remote}: {failure.reason}"
 
 
 def _fetch_unless_gone(
@@ -328,6 +415,34 @@ def _fetch_unless_gone(
         logger.info(f"fetch of {remote}/{branch} into {common} failed: {error}")
         return RefreshFailure(remote=remote, reason=error)
     return None
+
+
+def _list_heads(
+    common: Path,
+    remotes: list[str],
+    environment: dict[str, str],
+    deadline: float,
+    run: _FetchRun,
+    record: FetchRecord,
+    limit_seconds: float | None = None,
+) -> tuple[dict[str, dict[str, str]], RefreshFailure | None]:
+    # One read-only `git ls-remote --heads` per remote: ({remote: {branch: commit}} for the
+    # remotes it could list, the first failure). Each successful listing is kept in `record`
+    # (so a run that skips the repository as recent judges by it); a remote that could not be
+    # listed is left out, so its upstreams fall back to git's own [gone] marker.
+    heads: dict[str, dict[str, str]] = {}
+    first_failure: RefreshFailure | None = None
+    for remote in remotes:
+        output, error = _run_remote(
+            git.ls_remote_command(common, remote), environment, deadline, run, limit_seconds
+        )
+        if error is not None:
+            logger.info(f"ls-remote of {remote} for {common} failed: {error}")
+            first_failure = first_failure or RefreshFailure(remote=remote, reason=error)
+            continue
+        heads[remote] = git.remote_heads_from(output.decode("utf-8", errors="replace"))
+        record.record_listing(common, remote, RemoteListing(time.time(), heads[remote]))
+    return heads, first_failure
 
 
 def _in_pool[Item, Result](
@@ -356,9 +471,15 @@ def fetch_repositories(
     """Fetch each repository's default branch from the remotes `worktree ls` compares with,
     and its trunk (configured in `trunks_by_common`, by common dir, else worked out) in the
     same fetch when that differs, FETCH_WORKERS at a time, each within FETCH_TIMEOUT_SECONDS
-    and all within FETCH_DEADLINE_SECONDS; never asks for credentials and never writes FETCH_HEAD. A
-    repository with nothing to fetch is left out; one fetched in the last FETCH_FRESH_SECONDS
-    is skipped as recent. `announce` is told how many will be fetched (not when none).
+    and all within FETCH_DEADLINE_SECONDS; never asks for credentials and never writes FETCH_HEAD.
+    After a successful fetch, one read-only `git ls-remote --heads` per remote the run needs
+    (the default branch's, the trunk's, and those its worktrees' branches track; within the
+    same limits) gives the outcome's `remote_heads`, so a deleted upstream is seen without
+    pruning; a failed listing is reported apart (`listing_error`) and does not fail the
+    fetch. A repository with nothing to fetch is left out; one fetched in the last
+    FETCH_FRESH_SECONDS whose needed listings are that fresh too (kept in `record`) is
+    skipped as recent, with the recorded listings; one fetched recently but not listed is only
+    listed. `announce` is told how many will be fetched (not when none).
     Successful fetches are kept in `record`, which is saved. No fetch process is left
     running when this returns, on any path."""
     fetch_record = record if record is not None else FetchRecord()
@@ -375,12 +496,14 @@ def fetch_repositories(
     ]
     outcomes = {plan.common: plan.outcome for plan in plans if plan.outcome is not None}
     due = [plan for plan in plans if plan.outcome is None]
-    if due and announce is not None:
-        announce(len(due))
+    # Only repositories due a fetch are announced; one only listed again is quick.
+    fetch_due = [plan for plan in due if plan.fetch_due]
+    if fetch_due and announce is not None:
+        announce(len(fetch_due))
     fetching = _FetchRun(planning.deadline)
     results = _in_pool(lambda plan: _fetch_repository(plan, fetching, fetch_record), due, fetching)
     for plan, result in zip(due, results, strict=True):
-        outcomes[plan.common] = result if result is not None else _not_started()
+        outcomes[plan.common] = result if result is not None else _not_reached(plan)
     fetch_record.save()
     return outcomes
 
@@ -393,23 +516,35 @@ class RefreshFailure:
     reason: str
 
 
+@dataclass(frozen=True)
+class RefreshResult:
+    # How `worktree rm`'s refresh went: why its fetch failed (None when it succeeded or there
+    # was nothing to fetch), why a remote could not be listed (apart from the fetch), and the
+    # branches on each remote it could list ({remote: {branch: commit}}).
+    failure: RefreshFailure | None = None
+    listing_failure: RefreshFailure | None = None
+    remote_heads: dict[str, dict[str, str]] = field(default_factory=dict)
+
+
 def refresh_repository(
     common: Path,
     branch: str | None,
     record: FetchRecord | None = None,
     announce: Callable[[list[str]], None] | None = None,
     configured_trunk: str | None = None,
-) -> RefreshFailure | None:
+) -> RefreshResult:
     """Fetch one repository for `worktree rm`: the default branch from the remotes
     `worktree ls --fetch` uses, then the trunk when it differs, then the worktree branch's own
     upstream (when it has one), each with the same narrow command and non-interactive
-    environment, all within FETCH_TIMEOUT_SECONDS. A recent fetch is not skipped. A trunk or
-    upstream branch gone from the remote is not a failure. A successful fetch of the default branch is kept in `record`,
-    which is saved. `announce` is told the remotes before anything is fetched. None when it
-    succeeded or there was nothing to fetch."""
+    environment, then one read-only `git ls-remote --heads` per remote it needs (the default
+    branch's, the trunk's and the branch's upstream remote), all within FETCH_TIMEOUT_SECONDS.
+    A recent fetch is not skipped. A trunk or upstream branch gone from the remote is not a
+    failure, and a failed listing is reported apart from the fetch. A successful fetch of the
+    default branch and each successful listing are kept in `record`, which is saved.
+    `announce` is told the remotes before anything is fetched."""
     targets = git.fetch_targets(common, configured_trunk)
     if not targets.default:
-        return None
+        return RefreshResult()
     fetch_record = record if record is not None else FetchRecord()
     upstream = git.branch_upstream(common, branch) if branch is not None else None
     later = [*targets.trunk]
@@ -432,9 +567,43 @@ def refresh_repository(
         )
         if error is not None:
             logger.info(f"refresh of {remote}/{remote_branch} into {common} failed: {error}")
-            return RefreshFailure(remote=remote, reason=error)
+            return RefreshResult(failure=RefreshFailure(remote=remote, reason=error))
     fetch_record.record(common, time.time())
     fetch_record.save()
-    return _fetch_unless_gone(
+    failure = _fetch_unless_gone(
         common, later, environment, repository_deadline, run, FETCH_TIMEOUT_SECONDS
     )
+    if failure is not None:
+        return RefreshResult(failure=failure)
+    needed = targets.listed_remotes([branch] if branch is not None else [])
+    if upstream is not None:
+        needed = list(dict.fromkeys([*needed, upstream[0]]))
+    heads, listing_failure = _list_heads(
+        common, needed, environment, repository_deadline, run, fetch_record, FETCH_TIMEOUT_SECONDS
+    )
+    fetch_record.save()
+    return RefreshResult(listing_failure=listing_failure, remote_heads=heads)
+
+
+def delete_remote_branch(
+    common: Path, remote: str, branch: str, expected_commit: str
+) -> str | None:
+    """Delete `branch` on `remote` with `git push --force-with-lease=refs/heads/<branch>:
+    <expected_commit> --delete`: the remote refuses when the branch is no longer at that exact
+    commit. Never interactive (the fetch environment), within DELETE_TIMEOUT_SECONDS; the
+    owner's pre-push hooks run (no --no-verify). The only write herdrmap makes to a remote;
+    `worktree rm` calls it only after the person said yes. None when it was deleted, else
+    why not."""
+    environment = fetch_environment(os.environ, git.configured_ssh_command(common))
+    error = _run_fetch(
+        git.delete_remote_branch_command(common, remote, branch, expected_commit),
+        environment,
+        time.monotonic() + DELETE_TIMEOUT_SECONDS,
+        _FetchRun(math.inf),
+        DELETE_TIMEOUT_SECONDS,
+    )
+    if error is None:
+        logger.info(f"deleted {remote}/{branch} of {common} at {expected_commit}")
+    else:
+        logger.info(f"could not delete {remote}/{branch} of {common}: {error}")
+    return error

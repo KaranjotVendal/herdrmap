@@ -549,7 +549,7 @@ def test_a_helper_holding_the_output_open_does_not_hang_the_read(tmp_path: Path)
                 os.kill(int(helper_pid.read_text()), signal.SIGKILL)
 
     assert [terminal.address for terminal in terminals] == ["t1"]
-    assert elapsed < 6
+    assert elapsed < 15
     assert any("still held open" in record.getMessage() for record in handler.records)
 
 

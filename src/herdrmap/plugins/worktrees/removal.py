@@ -6,10 +6,11 @@ from pathlib import Path
 
 from herdrmap.core.models import Terminal, TerminalState
 from herdrmap.plugins.worktrees import git
-from herdrmap.plugins.worktrees.fetch import RefreshFailure, refresh_repository
+from herdrmap.plugins.worktrees.fetch import RefreshResult, delete_remote_branch, refresh_repository
 from herdrmap.plugins.worktrees.fetch_record import FetchRecord
 from herdrmap.plugins.worktrees.ignored import precious_paths
 from herdrmap.plugins.worktrees.inventory import (
+    RemoteBranch,
     RemovalRead,
     VerdictSettings,
     WorktreeListings,
@@ -21,6 +22,7 @@ from herdrmap.plugins.worktrees.inventory import (
     read_for_removal,
 )
 from herdrmap.plugins.worktrees.models import (
+    BranchVerdict,
     FolderReason,
     FolderVerdict,
     GitWorktree,
@@ -30,6 +32,8 @@ from herdrmap.plugins.worktrees.models import (
     RemovalOutcome,
     RemovalPlan,
     RemovalRefusal,
+    StaleBranchOutcome,
+    StaleRemoteBranch,
     Worktree,
 )
 from herdrmap.plugins.worktrees.sizes import measure_within
@@ -39,17 +43,27 @@ from herdrmap.utils.logging import initialise_logger
 
 logger = initialise_logger(__name__)
 
+# How a deleted done branch was merged, in its message ("Branch x deleted (merged by squash).").
+_DONE_HOW = {
+    MergedBy.GIT: "merged",
+    MergedBy.SQUASH: "merged by squash",
+    MergedBy.REBASE: "merged by rebase",
+    MergedBy.NO_CHANGES: "no changes of its own",
+    MergedBy.PULL_REQUEST: "merged pull request",
+}
+_MOVED = "it moved since it was checked"
+
 
 def refresh_before_removal(
     worktree: Worktree,
     record: FetchRecord | None = None,
     announce: Callable[[list[str]], None] | None = None,
     trunks: Mapping[Path, str] | None = None,
-) -> RefreshFailure | None:
+) -> RefreshResult:
     """Refresh the worktree's repository from its remote (fetch.refresh_repository: the
-    default branch and the trunk when it differs, then the branch's upstream) so its plan can
-    be decided on fresh refs. `trunks` is the worktree_trunks setting (by main worktree
-    path). Why it failed; None when it succeeded or there was nothing to fetch."""
+    default branch and the trunk when it differs, then the branch's upstream, then ls-remote
+    of the remotes used) so its plan can be decided on fresh refs. `trunks` is the
+    worktree_trunks setting (by main worktree path)."""
     common = worktree.common_dir
     configured = configured_trunks([common], trunks, WorktreeListings()).get(common)
     return refresh_repository(common, worktree.branch, record, announce, configured)
@@ -72,6 +86,7 @@ def _find_worktree(
     checkouts: list[Path],
     trunks: Mapping[Path, str] | None,
     verdict_settings: VerdictSettings,
+    remote_heads: Mapping[str, Mapping[str, str]] | None,
 ) -> RemovalRead | None:
     # The worktree at `folder`: from the repository holding it, or, when its folder is gone,
     # from any repository herdrmap knows (the terminals', the roots' and the app folder's)
@@ -90,27 +105,68 @@ def _find_worktree(
             patch_ids=PatchIdCache(),
             trunks=trunks,
             verdict_settings=verdict_settings,
+            remote_heads=remote_heads,
         )
         if found is not None:
             return found
     return None
 
 
-def _branch_kept_because(worktree: Worktree, others: list[GitWorktree]) -> str | None:
-    # Why the branch must stay even after the worktree goes; None when it may be deleted.
+# Why a branch that is neither done nor stale stays, by its verdict.
+_KEPT_BY_VERDICT = {
+    BranchVerdict.OPEN: "it is not merged",
+    BranchVerdict.UNKNOWN: "git could not tell whether it is merged",
+}
+
+
+def _branch_kept_because(
+    worktree: Worktree, others: list[GitWorktree], branch_commit: str | None
+) -> str | None:
+    # Why the branch must stay even after the worktree goes; None when it may be deleted (it is
+    # done, or stale with its remote branch offered). Never the default branch, the trunk or a
+    # branch checked out in another worktree.
     if worktree.branch is None:
         return None
     if worktree.on_default_branch:
         return "it is the default branch"
+    if worktree.branch == worktree.trunk:
+        return "it is the trunk"
     if any(other.branch == worktree.branch for other in others if other.path != worktree.path):
         return "it is checked out in another worktree"
-    if worktree.merged is not True:
-        return "it is not merged"
-    if not git.git_sees_merged(worktree.common_dir, worktree.branch):
-        # `git branch -d` would refuse it (a squash, rebase or pull request merge, or a merge
-        # only on the remote), and herdrmap never uses -D.
-        return "git does not see it as merged"
+    if worktree.branch_verdict not in {BranchVerdict.DONE, BranchVerdict.STALE}:
+        return _KEPT_BY_VERDICT.get(
+            worktree.branch_verdict or BranchVerdict.UNKNOWN, _KEPT_BY_VERDICT[BranchVerdict.OPEN]
+        )
+    if branch_commit is None:
+        return "git could not read its commit"
     return None
+
+
+def _stale_remote(
+    worktree: Worktree, own_remote: RemoteBranch | None, now: datetime
+) -> StaleRemoteBranch | None:
+    # The stale branch's own remote branch as rm shows it, with the whole days since the
+    # branch's newest commit (its own or the remote branch's).
+    if own_remote is None or own_remote.moved:
+        return None
+    times = [
+        time
+        for time in (
+            worktree.last_commit_at,
+            datetime.fromtimestamp(own_remote.committed_at, tz=UTC)
+            if own_remote.committed_at is not None
+            else None,
+        )
+        if time is not None
+    ]
+    if not times:
+        return None
+    return StaleRemoteBranch(
+        remote=own_remote.remote,
+        branch=own_remote.name,
+        commit=own_remote.commit,
+        idle_days=(now - max(times)).days,
+    )
 
 
 def _folder_verdict(
@@ -174,6 +230,7 @@ def plan_removal(
     verdict_settings: VerdictSettings | None = None,
     *,
     read_ignored: bool = True,
+    remote_heads: Mapping[str, Mapping[str, str]] | None = None,
 ) -> RemovalPlan | None:
     """What removing the worktree at `path` would lose and whether it may go ahead; None when
     no repository herdrmap can find lists `path` as a worktree. Reads only, and everything
@@ -182,10 +239,15 @@ def plan_removal(
     read is kept as unknown (None) and makes the removal unsafe. `verdict_settings` give the
     time now and worktree_rebuildable (the defaults without them). Without `read_ignored`
     the ignored files are neither listed nor measured (both shown as none): for a first plan
-    that only decides whether a refresh is worth it, never for one rm acts on."""
+    that only decides whether a refresh is worth it, never for one rm acts on. `remote_heads`
+    is what the refresh listed with ls-remote, so an upstream deleted on its remote is gone
+    (and its branch not stale) without pruning. A done branch is to be deleted at the commit
+    it was checked at; a stale one's remote branch is offered (`stale_remote`)."""
     folder = path.expanduser().resolve()
     settings = verdict_settings or VerdictSettings(now=datetime.now(tz=UTC))
-    found = _find_worktree(folder, terminals, roots or [], checkouts or [], trunks, settings)
+    found = _find_worktree(
+        folder, terminals, roots or [], checkouts or [], trunks, settings, remote_heads
+    )
     if found is None:
         return None
     worktree = found.worktree
@@ -219,7 +281,21 @@ def plan_removal(
             "folder_reason": reason,
         }
     )
-    kept_because = _branch_kept_because(worktree, git.list_worktrees(worktree.common_dir))
+    kept_because = _branch_kept_because(
+        worktree, git.list_worktrees(worktree.common_dir), found.branch_commit
+    )
+    stale_remote = None
+    if kept_because is None and worktree.branch_verdict is BranchVerdict.STALE:
+        # Never offered for a branch whose commits are not all on some remote branch or the
+        # trunk (a forced removal of a keep: unpushed folder): deleting it would lose them.
+        if found.unpushed_commits is None:
+            kept_because = "git could not tell whether its commits are pushed"
+        elif found.unpushed_commits:
+            kept_because = "it has commits on no remote branch"
+        else:
+            stale_remote = _stale_remote(worktree, found.own_remote, settings.now)
+            if stale_remote is None:
+                kept_because = "git could not read its remote branch"
     return RemovalPlan(
         worktree=worktree,
         uncommitted_files=files,
@@ -227,8 +303,12 @@ def plan_removal(
         unpushed_commits=found.unpushed_commits,
         precious_files=precious,
         rebuildable_ignored=rebuildable,
-        delete_branch=worktree.branch is not None and kept_because is None,
+        delete_branch=worktree.branch is not None
+        and kept_because is None
+        and worktree.branch_verdict is BranchVerdict.DONE,
         branch_kept_because=kept_because,
+        branch_commit=found.branch_commit,
+        stale_remote=stale_remote,
         live_owners=live_owners,
         refusal=_refusal(worktree, live_owners),
     )
@@ -245,9 +325,12 @@ def execute_removal(
     plan: RemovalPlan, *, force: bool, delete_precious: bool = False
 ) -> RemovalOutcome:
     """Removes the worktree with `git worktree remove` (never by deleting the folder; git
-    deletes its ignored files with it), then its branch with `git branch -d` when the plan
-    says it is merged. The caller has already checked the plan's refusal and asked the
-    person, also about its precious or unreadable ignored files (`delete_precious`)."""
+    deletes its ignored files with it), then its branch when the plan says it is done
+    (`git branch -d`, else `git update-ref -d` at the commit the plan checked; a branch that
+    moved since is kept). A stale branch is left to delete_stale_branch, after the person's
+    answer (no branch message here). The caller has already checked the plan's refusal and
+    asked the person, also about its precious or unreadable ignored files
+    (`delete_precious`)."""
     if plan.refusal in {
         RemovalRefusal.MAIN_WORKTREE,
         RemovalRefusal.LIVE_SESSION,
@@ -266,26 +349,80 @@ def execute_removal(
             removed=False, message=detail, branch_deleted=False, branch_message=None
         )
     logger.info(f"worktree removed path={worktree.path} force={force}")
-    if worktree.branch is None:
+    if worktree.branch is None or plan.stale_remote is not None:
         return RemovalOutcome(
             removed=True, message="Worktree removed.", branch_deleted=False, branch_message=None
         )
-    if not plan.delete_branch:
+    if not plan.delete_branch or plan.branch_commit is None:
         return RemovalOutcome(
             removed=True,
             message="Worktree removed.",
             branch_deleted=False,
             branch_message=f"Branch {worktree.branch} kept: {plan.branch_kept_because}.",
         )
-    deleted, branch_detail = git.delete_merged_branch(worktree.common_dir, worktree.branch)
-    branch_message = (
-        f"Branch {worktree.branch} deleted (merged)."
-        if deleted
-        else f"Branch {worktree.branch} kept: git branch -d refused: {branch_detail}"
-    )
+    kept_because = _delete_local_branch(worktree.common_dir, worktree.branch, plan.branch_commit)
+    how = _DONE_HOW.get(worktree.branch_done_by or MergedBy.GIT, _DONE_HOW[MergedBy.GIT])
     return RemovalOutcome(
         removed=True,
         message="Worktree removed.",
-        branch_deleted=deleted,
-        branch_message=branch_message,
+        branch_deleted=kept_because is None,
+        branch_message=f"Branch {worktree.branch} deleted ({how})."
+        if kept_because is None
+        else f"Branch {worktree.branch} kept: {kept_because}.",
+    )
+
+
+def _delete_local_branch(common: Path, branch: str, checked_commit: str) -> str | None:
+    # Deletes the local branch only while it is at `checked_commit`: `git branch -d` first,
+    # and when git refuses (a squash, a rebase, no changes of its own, a stale branch)
+    # `git update-ref -d` naming that exact commit. None when it was deleted, else why not.
+    current = git.local_branch_commit(common, branch)
+    if current != checked_commit:
+        logger.info(f"branch {branch} of {common} kept: at {current}, checked at {checked_commit}")
+        return _MOVED
+    deleted, detail = git.delete_merged_branch(common, branch)
+    if deleted:
+        logger.info(f"branch {branch} of {common} deleted with git branch -d")
+        return None
+    logger.info(f"git branch -d refused {branch} of {common}: {detail}")
+    deleted, detail = git.delete_branch_at(common, branch, checked_commit)
+    if deleted:
+        logger.info(f"branch {branch} of {common} deleted at {checked_commit}")
+        return None
+    logger.warning(f"git update-ref -d refused {branch} of {common}: {detail}")
+    if git.local_branch_commit(common, branch) != checked_commit:
+        return _MOVED
+    return f"git update-ref refused: {detail}"
+
+
+def delete_stale_branch(plan: RemovalPlan) -> StaleBranchOutcome:
+    """After the folder was removed and the person said yes: delete the stale branch's remote
+    branch with a lease on the exact commit rm showed (fetch.delete_remote_branch), then the
+    local branch at the commit rm checked (as for a done branch). A failed remote delete
+    keeps the local branch."""
+    stale = plan.stale_remote
+    branch = plan.worktree.branch
+    if stale is None or branch is None or plan.branch_commit is None:
+        raise ValueError(f"{plan.worktree.path} has no stale branch to delete")
+    common = plan.worktree.common_dir
+    error = delete_remote_branch(common, stale.remote, stale.branch, stale.commit)
+    if error is not None:
+        return StaleBranchOutcome(
+            remote_deleted=False,
+            branch_deleted=False,
+            messages=[
+                f"Remote branch {stale.shown_as} kept: {error}.",
+                f"Branch {branch} kept: its remote branch was not deleted.",
+            ],
+        )
+    kept_because = _delete_local_branch(common, branch, plan.branch_commit)
+    return StaleBranchOutcome(
+        remote_deleted=True,
+        branch_deleted=kept_because is None,
+        messages=[
+            f"Remote branch {stale.shown_as} deleted.",
+            f"Branch {branch} deleted (stale)."
+            if kept_because is None
+            else f"Branch {branch} kept: {kept_because}.",
+        ],
     )

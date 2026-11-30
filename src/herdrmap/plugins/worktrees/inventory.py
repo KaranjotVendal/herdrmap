@@ -506,12 +506,16 @@ class RepositoryScan:
     fetched: bool | None = None
     fetch_error: str | None = None
     fetch_skipped: FetchSkip | None = None
+    listing_error: str | None = None
     # Every local branch's and remote-tracking ref's commit, read once with the default branch.
     refs: git.RepositoryRefs | None = None
     # The branch the repository's work is based on (worktree_trunks, else the one most
     # branches track, else the default branch); None without either.
     trunk: Trunk | None = None
     remote_names: list[str] = field(default_factory=list)
+    # The branches on each remote ls-remote listed this run ({remote: {branch: commit}}):
+    # only after a fetch (`ls --fetch`, rm's refresh); empty otherwise.
+    remote_heads: Mapping[str, Mapping[str, str]] = field(default_factory=dict)
 
 
 def _scan(
@@ -522,6 +526,7 @@ def _scan(
     listings: WorktreeListings,
     history: git.History | None,
     configured_trunk: str | None,
+    remote_heads: Mapping[str, Mapping[str, str]],
 ) -> RepositoryScan | None:
     entries = listings.of(common)
     if not entries:
@@ -541,8 +546,10 @@ def _scan(
         fetched=fetch_outcome.fetched if fetch_outcome is not None else None,
         fetch_error=fetch_outcome.error if fetch_outcome is not None else None,
         fetch_skipped=fetch_outcome.skipped if fetch_outcome is not None else None,
+        listing_error=fetch_outcome.listing_error if fetch_outcome is not None else None,
         refs=refs,
         remote_names=remote_names,
+        remote_heads=remote_heads,
         trunk=git.trunk(
             common,
             default,
@@ -597,21 +604,62 @@ def _unpushed(
 
 
 @dataclass(frozen=True)
+class RemoteBranch:
+    # A branch's own remote branch: its remote-tracking ref, the remote, the branch's name
+    # there, its commit (the one ls-remote listed when it ran, else the remote-tracking ref's)
+    # and the remote-tracking commit's committer date in seconds (None when git gave none).
+    # `moved`: ls-remote listed another commit than the remote-tracking ref holds, so its
+    # date says nothing about the remote branch (never stale, never offered for deletion).
+    ref: str
+    remote: str
+    name: str
+    commit: str
+    committed_at: int | None
+    moved: bool = False
+
+
+@dataclass(frozen=True)
 class UpstreamState:
-    # A branch's configured upstream ("origin/feature-x") and whether git marks it gone (None
-    # without one, or when the refs are unknown); and its own remote branch, when one exists,
-    # with its newest commit's time.
+    # A branch's configured upstream ("origin/feature-x") and whether it is gone (None
+    # without one, or when the refs are unknown); and its own remote branch, when one exists.
     name: str | None = None
     gone: bool | None = None
-    own_remote_ref: str | None = None
-    own_remote_time: int | None = None
+    own_remote: RemoteBranch | None = None
 
 
-def _own_remote_ref(repository: RepositoryScan, branch: str) -> str | None:
+def _on_remote(repository: RepositoryScan, remote: str, branch: str) -> bool:
+    # Whether ls-remote saw `branch` on `remote` this run; True when the remote was not
+    # listed (then its remote-tracking ref is all herdrmap knows).
+    heads = repository.remote_heads.get(remote)
+    return heads is None or branch in heads
+
+
+def _remote_branch(
+    repository: RepositoryScan, ref: str, remote: str, name: str
+) -> RemoteBranch | None:
+    # The remote branch behind the remote-tracking `ref`, when the ref exists and ls-remote (if
+    # it ran) still saw the branch on its remote.
+    refs = repository.refs
+    if refs is None or ref not in refs.tips or not _on_remote(repository, remote, name):
+        return None
+    listed = repository.remote_heads.get(remote, {}).get(name)
+    return RemoteBranch(
+        ref=ref,
+        remote=remote,
+        name=name,
+        commit=listed or refs.tips[ref],
+        committed_at=refs.committed_at.get(ref),
+        moved=listed is not None and listed != refs.tips[ref],
+    )
+
+
+def _own_remote(repository: RepositoryScan, branch: str) -> RemoteBranch | None:
     # The branch's own remote branch: its upstream when that is a remote-tracking branch that
     # exists and is not the trunk or the default branch (a branch made with
     # `git worktree add -b feature-x <path> origin/main` tracks origin/main, which is its base,
-    # not its own); else a remote-tracking branch of the same name (origin's first).
+    # not its own); else a remote-tracking branch of the same name (origin's first). A branch
+    # ls-remote did not see on its remote this run does not count, even when its
+    # remote-tracking ref is still here (nothing is pruned).
     refs = repository.refs
     if refs is None:
         return None
@@ -626,31 +674,48 @@ def _own_remote_ref(repository: RepositoryScan, branch: str) -> str | None:
             )
             if base is not None
         }
-        if upstream.ref in refs.tips and (
-            upstream_branch == branch or upstream_branch not in base_names
-        ):
-            return upstream.ref
+        if upstream_branch == branch or upstream_branch not in base_names:
+            found = _remote_branch(repository, upstream.ref, upstream.remote, upstream_branch)
+            if found is not None:
+                return found
     remotes = sorted(repository.remote_names, key=lambda remote: remote != _ORIGIN)
     return next(
-        (ref for remote in remotes if (ref := f"{_REMOTES_PREFIX}{remote}/{branch}") in refs.tips),
+        (
+            found
+            for remote in remotes
+            if (
+                found := _remote_branch(
+                    repository, f"{_REMOTES_PREFIX}{remote}/{branch}", remote, branch
+                )
+            )
+            is not None
+        ),
         None,
     )
+
+
+def _upstream_gone(repository: RepositoryScan, upstream: git.Upstream) -> bool:
+    # Gone when ls-remote listed the upstream's remote this run and the branch was not there;
+    # otherwise git's own [gone] marker (its remote-tracking ref is missing).
+    refs = repository.refs
+    heads = repository.remote_heads.get(upstream.remote)
+    if heads is not None and upstream.merge_ref.startswith(_LOCAL_BRANCH_PREFIX):
+        return upstream.merge_ref.removeprefix(_LOCAL_BRANCH_PREFIX) not in heads
+    return refs is None or upstream.ref not in refs.tips
 
 
 def _upstream_state(repository: RepositoryScan, branch: str | None) -> UpstreamState:
     refs = repository.refs
     if refs is None or branch is None:
         return UpstreamState()
-    own = _own_remote_ref(repository, branch)
-    own_time = refs.committed_at.get(own) if own is not None else None
+    own = _own_remote(repository, branch)
     upstream = refs.upstreams.get(git.branch_ref(branch))
     if upstream is None:
-        return UpstreamState(own_remote_ref=own, own_remote_time=own_time)
+        return UpstreamState(own_remote=own)
     return UpstreamState(
         name=git.short_ref(upstream.ref),
-        gone=upstream.ref not in refs.tips,
-        own_remote_ref=own,
-        own_remote_time=own_time,
+        gone=_upstream_gone(repository, upstream),
+        own_remote=own,
     )
 
 
@@ -699,7 +764,9 @@ def _describe(
     head = _head_commit(repository, entry)
     head_time = commit_times.get(head) if head is not None else None
     upstream = _upstream_state(repository, entry.branch)
-    times = [time for time in (head_time, upstream.own_remote_time) if time is not None]
+    own_remote = upstream.own_remote
+    own_remote_time = own_remote.committed_at if own_remote is not None else None
+    times = [time for time in (head_time, own_remote_time) if time is not None]
     branch_state, branch_done_by = branch_verdict(
         BranchFacts(
             branch=entry.branch,
@@ -709,7 +776,11 @@ def _describe(
             trunk_merged_by=trunk_state.merged_by,
             merged_into_default=merged if repository.default is not None else False,
             default_merged_by=merged_by,
-            remote_branch_exists=upstream.own_remote_time is not None,
+            # A remote branch that moved since it was fetched may hold new commits: never
+            # stale on the dates herdrmap has.
+            remote_branch_exists=own_remote_time is not None
+            and own_remote is not None
+            and not own_remote.moved,
             newest_commit_at=_utc(max(times)) if times else None,
         ),
         now=verdict_settings.now,
@@ -768,6 +839,7 @@ def _describe(
         fetched=repository.fetched,
         fetch_error=repository.fetch_error,
         fetch_skipped=repository.fetch_skipped,
+        listing_error=repository.listing_error,
         last_fetch_recorded=repository.last_fetch_recorded,
         trunk=trunk.branch.name if trunk is not None else None,
         trunk_source=trunk.source if trunk is not None else None,
@@ -802,6 +874,19 @@ def configured_trunks(
     return found
 
 
+def _heads_of(
+    common: Path,
+    listed_heads: Mapping[Path, Mapping[str, Mapping[str, str]]],
+    outcomes: Mapping[Path, FetchOutcome],
+) -> Mapping[str, Mapping[str, str]]:
+    # What ls-remote listed for the repository this run: given directly (rm's refresh), else
+    # from its fetch outcome (`ls --fetch`); nothing without either.
+    if common in listed_heads:
+        return listed_heads[common]
+    outcome = outcomes.get(common)
+    return outcome.remote_heads if outcome is not None else {}
+
+
 def scan_repositories(
     common_dirs: list[Path],
     terminals: list[Terminal],
@@ -811,14 +896,17 @@ def scan_repositories(
     listings: WorktreeListings | None = None,
     history: git.History | None = None,
     trunks_by_common: Mapping[Path, str] | None = None,
+    remote_heads: Mapping[Path, Mapping[str, Mapping[str, str]]] | None = None,
 ) -> list[RepositoryScan]:
     # Each repository's worktree list, default branch, trunk (`trunks_by_common` holds the
     # configured ones, by common dir) and owners (cheap: no status reads), with how its fetch
-    # went when `worktree ls` fetched first. A few git calls per repository, none per
+    # went when `worktree ls` fetched first and what ls-remote listed then (`remote_heads`,
+    # by common dir; also from rm's refresh). A few git calls per repository, none per
     # worktree; repositories are read in parallel.
     outcomes = fetch_outcomes or {}
     run_listings = listings or WorktreeListings()
     configured = trunks_by_common or {}
+    listed_heads = remote_heads or {}
     return [
         repository
         for repository in _in_parallel(
@@ -830,6 +918,7 @@ def scan_repositories(
                 run_listings,
                 history,
                 configured.get(common),
+                _heads_of(common, listed_heads, outcomes),
             ),
             common_dirs,
         )
@@ -1043,9 +1132,13 @@ def describe_scans(
 class RemovalRead:
     # One worktree as `worktree rm` reads it (REMOVAL_READS) and the commits its folder would
     # lose: "<short hash> <subject>" lines on no remote-tracking branch and not on trunk (none
-    # when its branch is done); None when git could not tell.
+    # when its branch is done); None when git could not tell. `branch_commit` is the commit
+    # its local branch is at, and `own_remote` the branch's own remote branch (as in the
+    # branch verdict); None without them.
     worktree: Worktree
     unpushed_commits: list[str] | None
+    branch_commit: str | None = None
+    own_remote: RemoteBranch | None = None
 
 
 def _unpushed_commits(
@@ -1076,10 +1169,12 @@ def read_for_removal(
     patch_ids: PatchIdCache,
     trunks: Mapping[Path, str] | None = None,
     verdict_settings: VerdictSettings | None = None,
+    remote_heads: Mapping[str, Mapping[str, str]] | None = None,
 ) -> RemovalRead | None:
     # The worktree at `folder` in the repository `common`, read live: no commit fact cache,
     # so nothing an earlier run kept can change what `worktree rm` decides. `trunks` is the
-    # worktree_trunks setting (by main worktree path). None when the repository does not
+    # worktree_trunks setting (by main worktree path); `remote_heads` what rm's refresh
+    # listed with ls-remote ({remote: {branch: commit}}). None when the repository does not
     # list `folder`.
     listings = WorktreeListings()
     repositories = scan_repositories(
@@ -1087,6 +1182,7 @@ def read_for_removal(
         terminals,
         listings=listings,
         trunks_by_common=configured_trunks([common], trunks, listings),
+        remote_heads={common: remote_heads} if remote_heads else None,
     )
     worktrees = describe_scans(
         repositories,
@@ -1100,11 +1196,16 @@ def read_for_removal(
             if entry.path != folder:
                 continue
             worktree = next(found for found in worktrees if found.path == folder)
+            refs = repository.refs
             return RemovalRead(
                 worktree=worktree,
                 unpushed_commits=None
                 if worktree.missing
                 else _unpushed_commits(repository, entry, worktree),
+                branch_commit=refs.branch_tip(entry.branch)
+                if refs is not None and entry.branch is not None
+                else None,
+                own_remote=_upstream_state(repository, entry.branch).own_remote,
             )
     return None
 
@@ -1150,7 +1251,8 @@ def inventory(
         else {}
     )
     # A fetch can move the refs and the worktrees' own state, so after one the worktree lists
-    # are read again.
+    # are read again. What ls-remote listed after the fetch reaches the scans through the
+    # outcomes.
     worktrees = describe_scans(
         scan_repositories(
             common_dirs,

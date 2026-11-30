@@ -255,7 +255,7 @@ def _rm(tmp_path: Path, path: Path, *options: str, answer: str = "") -> Result:
     )
 
 
-def test_a_squash_merged_worktree_is_removed_without_force_but_its_branch_is_kept(
+def test_a_squash_merged_worktree_is_removed_without_force_with_its_branch(
     tmp_path: Path, shop: Path
 ) -> None:
     worktree = _feature(shop)
@@ -267,11 +267,11 @@ def test_a_squash_merged_worktree_is_removed_without_force_but_its_branch_is_kep
     assert declined.exit_code == 9
     assert "Merged:     merged (squashed) into main" in declined.stdout
     assert "Commits not on main: 2" in declined.stdout
-    assert "Branch checkout will be kept (git does not see it as merged)." in declined.stdout
+    assert "Branch checkout will also be deleted (it is done" in declined.stdout
     assert accepted.exit_code == 0, accepted.output
-    assert "Branch checkout kept: git does not see it as merged." in accepted.stdout
+    assert "Branch checkout deleted (merged by squash)." in accepted.stdout
     assert not worktree.exists()
-    assert "checkout" in branches(shop)
+    assert "checkout" not in branches(shop)
 
 
 def _stale_local_main(shop: Path, tmp_path: Path) -> tuple[Path, Path]:
@@ -675,7 +675,7 @@ def test_merged_into_names_the_ref_a_branch_matched(tmp_path: Path, shop: Path) 
     assert "Merged:     merged (squashed) into main" in summary.stdout
 
 
-def test_a_branch_merged_only_on_the_remote_is_kept_because_git_does_not_see_it(
+def test_a_branch_merged_only_on_the_remote_is_deleted_though_git_does_not_see_it(
     tmp_path: Path, shop: Path
 ) -> None:
     merged, _later = _stale_local_main(shop, tmp_path)
@@ -684,9 +684,9 @@ def test_a_branch_merged_only_on_the_remote_is_kept_because_git_does_not_see_it(
 
     assert result.exit_code == 0, result.output
     assert "Merged:     merged into origin/main" in result.stdout
-    assert "Branch merged will be kept (git does not see it as merged)." in result.stdout
+    assert "Branch merged deleted (merged)." in result.stdout
     assert not merged.exists()
-    assert "merged" in branches(shop)
+    assert "merged" not in branches(shop)
 
 
 def test_work_on_the_unrelated_project_is_compared_with_its_own_ref(

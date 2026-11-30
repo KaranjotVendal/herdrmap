@@ -717,8 +717,10 @@ acme-shop: checked against origin/main 3h ago (run herdrmap worktree ls --fetch)
   - `behind_trunk`: trunk commits HEAD does not have (null when unknown).
   - `last_commit_at`: HEAD's committer date, as an ISO time in UTC.
   - `upstream`: the branch's configured upstream (`origin/feature-x`), or null.
-  - `upstream_gone`: true when git marks that upstream gone, false when it exists, null
-    without one.
+  - `upstream_gone`: true when the upstream is gone, false when it exists, null without
+    one. With `--fetch`, gone means ls-remote did not list its branch on its remote (see
+    Fetching), even while its remote-tracking ref is still here; otherwise git's own
+    `[gone]` marker (the remote-tracking ref is missing).
   - `precious_ignored`: the ignored paths that are not rebuildable, relative to the worktree
     (a fully ignored folder once, as `data/`); null when the folder is not otherwise safe
     (they are not read then) or git could not read them.
@@ -811,6 +813,22 @@ only write `worktree ls` makes, and it is narrow:
 - A fetch of your own (or a session's) running at the same moment can make herdrmap's fail
   briefly on the remote-tracking ref's lock; it is reported as `ref locked (another git
   process is using it)`, and the next run fetches again. Your fetch is not affected.
+- After a repository's fetches succeed, one read-only `git ls-remote --heads <remote>` per
+  remote the run needs (the default branch's and the trunk's remotes, and the remotes that
+  branches with worktrees track), with the same never-interactive setup and within the same
+  limits. It writes nothing to the repository and prunes nothing. An upstream whose branch
+  it does not list is gone (JSON `upstream_gone`), and such a branch is not `stale`, even
+  though its remote-tracking ref is still here. When it lists another commit for a branch's
+  own remote branch than the remote-tracking ref holds (it moved since your last fetch of
+  it), the branch is not `stale` either. Each successful listing is kept with herdrmap's
+  fetch times in `~/.herdrmap/cache/fetches.json`, so a repository skipped as recent is
+  judged by the same listing and the verdicts do not change between runs; a repository is
+  skipped only when its fetch and every listing it needs are less than 15 minutes old (a
+  recent fetch with an old or failed listing is only listed again). A failed listing does
+  not fail the fetch; it gets its own line under the table
+  (`acme-shop: could not list branches on origin: network; gone branches may show as
+  present`, text only), and that remote falls back to git's own `[gone]` marker. Without
+  a fetch, git's marker decides.
 - `--fetch` fetches for one run; `"worktree_fetch": true` in the config makes that the
   default, and `--no-fetch` then skips it. The flag wins over the setting.
 - `worktree rm` refreshes the one repository it is about to change before it decides (see
@@ -830,7 +848,12 @@ working in the repository is never blocked.
    `worktree ls --fetch` (same flags, never interactive, no tags, no prune, never writes
    `FETCH_HEAD`) of the default branch, then of the trunk when it differs, then of the
    worktree branch's own upstream when it has one (a trunk or upstream branch already deleted
-   on the remote is fine). It has 20 seconds, is not
+   on the remote is fine), then one `git ls-remote --heads` per remote it needs (the
+   default branch's, the trunk's and the branch's upstream remote), as in Fetching, so an
+   upstream deleted on its remote is seen as gone (and its branch is not offered as stale).
+   A failed listing is its own stderr line
+   (`acme-shop: could not list branches on origin: network; gone branches may show as
+   present`), not a failed refresh. It has 20 seconds, is not
    skipped when the repository was fetched in the last 15 minutes, and is recorded like any
    herdrmap fetch. So a branch merged on the remote since your last fetch counts as merged.
    On a terminal, stderr shows `Refreshing acme-shop from origin (up to 20s)...` first.
@@ -867,19 +890,58 @@ working in the repository is never blocked.
    way: No is exit 9, `--yes` without `--force` stops (exit 7), `--force --yes` goes ahead.
 9. Removes it with `git worktree remove` (`--force` only when you gave it); never by
    deleting the folder or any file itself.
-10. Deletes the local branch only when it is merged, with `git branch -d` (never `-D`); never
-   the default branch or a branch checked out in another worktree. Otherwise it keeps the
-   branch and says why. A squash- or rebase-merged worktree is safe to remove without
-   `--force` (the summary says `merged (squashed) into <ref>`). Before planning the delete,
-   herdrmap checks what `git branch -d` checks (merged into the branch's upstream, else into
-   HEAD); when git does not see it as merged (a squash or rebase, a pull request, a merge only
-   on the remote), the branch is kept with "git does not see it as merged", and herdrmap never
-   forces the delete.
+10. Deletes the local branch when its branch verdict is `done` (merged into the trunk or the
+   default branch by any route: ancestry, squash, rebase, no changes of its own), and only
+   at the commit it checked: `git branch -d` first, and when git refuses (it does not see a
+   squash, a rebase or a merge only on the remote), `git update-ref -d refs/heads/<branch>
+   <commit>` naming that exact commit. It never runs `git branch -D`: it deletes only a
+   branch herdrmap checked as done, and only at the commit it checked. A branch that moved
+   since the check is kept (`Branch stream-checkout kept: it moved since it was checked.`).
+   Never the default branch, the trunk or a branch checked out in another worktree. Messages:
+   `Branch new-filters deleted (merged).`, `Branch stream-checkout deleted (merged by
+   squash).`, `(merged by rebase)`, `(no changes of its own)`. An `open` or `unknown`
+   branch is kept and rm says why (`Branch old-cart kept: it is not merged.`).
+11. A `stale` branch (not done, its own remote branch still on the remote, no commit for
+   `worktree_stale_days`): the summary shows the commit its remote branch is at, and after
+   the folder is removed rm asks, for this branch, every time:
+   `Its remote branch origin/old-search has no commits for 45 days. Delete it on origin and
+   here? [y/N]`. Yes deletes it on the remote with
+   `git push --no-recurse-submodules --force-with-lease=refs/heads/old-search:<commit shown> --delete origin refs/heads/old-search`
+   (the lease is on the exact commit shown, which is the commit ls-remote listed; a remote
+   branch someone pushed to since is kept, and one whose listed commit differs from your
+   remote-tracking ref is never offered). It is never interactive, your pre-push hooks run
+   (herdrmap never passes `--no-verify`), and it has 60 seconds; on a terminal, stderr
+   shows `Deleting origin/old-search (up to 60s)...` first. Then the local branch goes at
+   the commit it checked, as above. If the push fails, rm says why and keeps the local branch
+   (`Remote branch origin/old-search kept: it moved on the remote since it was checked.`).
+   No, no answer (stdin ended or not a terminal) and `--yes` keep both; with `--yes` the
+   summary already says both will be kept. A stale branch with commits on no remote branch
+   (a `keep: unpushed` folder removed with `--force`) is never offered
+   (`Branch old-search kept: it has commits on no remote branch.`), nor one whose unpushed
+   commits git could not read (`kept: git could not tell whether its commits are pushed`). This is the only
+   write herdrmap makes to a remote; see decisions/0004-remote-branch-delete.md.
 
 `--force` means: remove even with uncommitted files, unpushed commits or what git could not
 read, and (with `--yes`) delete precious or unreadable ignored files without asking.
 `--yes` means: do not ask "Remove this worktree?"; it never agrees to deleting precious or
-unreadable ignored files on its own.
+unreadable ignored files on its own, and it answers No to deleting a stale remote branch
+(no flag answers Yes to that).
+
+A session with a stale branch:
+
+```
+$ herdrmap worktree rm /home/dev/acme-shop-search
+Worktree:   /home/dev/acme-shop-search
+Repository: acme-shop
+Branch:     old-search
+...
+Branch old-search is stale: its remote branch origin/old-search is at 1a2b3c4d, with no commits for 45 days; after the removal you are asked whether to delete it on origin and here.
+Remove this worktree? [y/N]: y
+Worktree removed.
+Its remote branch origin/old-search has no commits for 45 days. Delete it on origin and here? [y/N]: y
+Remote branch origin/old-search deleted.
+Branch old-search deleted (stale).
+```
 
 Anything git could not read (uncommitted files, unpushed commits, ignored files) is shown as
 unknown and makes the folder `keep: unknown`: refused without `--force` (exit 7). A worktree whose

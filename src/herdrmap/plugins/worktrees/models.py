@@ -70,10 +70,15 @@ class FetchSkip(StrEnum):
 
 class FetchOutcome(BaseModel, frozen=True):
     # One repository's fetch by `worktree ls`: whether it succeeded (None when it was skipped,
-    # with `skipped` saying why) and why not (a short reason).
+    # with `skipped` saying why) and why not (a short reason). `remote_heads` holds what
+    # ls-remote listed after the fetch ({remote: {branch: commit}}), for this run only.
     fetched: bool | None
     error: str | None = None
     skipped: FetchSkip | None = None
+    remote_heads: dict[str, dict[str, str]] = Field(default_factory=dict)
+    # Why a remote's branches could not be listed ("could not list branches on origin:
+    # network"); the fetch itself is judged apart from it.
+    listing_error: str | None = None
 
 
 class MergedBy(StrEnum):
@@ -199,6 +204,9 @@ class Worktree(BaseModel, frozen=True):
     # Whether `last_fetched` is herdrmap's own recorded fetch (not FETCH_HEAD): the freshness
     # line then names the ref it refreshed. Text only, never in the JSON.
     last_fetch_recorded: bool = Field(default=False, exclude=True)
+    # Why ls-remote could not list a remote's branches this run, so gone upstreams there may
+    # show as present. Text only, never in the JSON.
+    listing_error: str | None = Field(default=None, exclude=True)
 
 
 class WorktreeListing(BaseModel, frozen=True):
@@ -239,6 +247,20 @@ class PreciousFile(BaseModel, frozen=True):
     size_kib: int | None
 
 
+class StaleRemoteBranch(BaseModel, frozen=True):
+    # A stale branch's own remote branch, as `worktree rm` shows it before asking to delete
+    # it: the remote, the branch's name there, the commit herdrmap read for it (the push's
+    # lease) and the whole days since the branch's newest commit.
+    remote: str
+    branch: str
+    commit: str
+    idle_days: int
+
+    @property
+    def shown_as(self) -> str:
+        return f"{self.remote}/{self.branch}"
+
+
 class RemovalPlan(BaseModel, frozen=True):
     # Exactly what removing a worktree would lose, and whether it may go ahead. The file and
     # commit lists are None when git could not read them. `unpushed_commits` are those on no
@@ -246,7 +268,9 @@ class RemovalPlan(BaseModel, frozen=True):
     # `rebuildable_ignored` are its ignored paths, which `git worktree remove` deletes too
     # (both empty for a folder rm refuses whatever happens, None when git could not read
     # them). `worktree.folder_verdict` is judged with all of these. `branch_kept_because`
-    # says why the branch stays when `delete_branch` is False.
+    # says why the branch stays when `delete_branch` is False. `branch_commit` is the commit
+    # the local branch was at when checked: it is deleted only while still there.
+    # `stale_remote` is set for a stale branch rm may offer to delete on its remote.
     worktree: Worktree
     uncommitted_files: list[str] | None
     unmerged_commits: list[str] | None
@@ -255,6 +279,8 @@ class RemovalPlan(BaseModel, frozen=True):
     rebuildable_ignored: list[str] | None = Field(default_factory=list)
     delete_branch: bool
     branch_kept_because: str | None = None
+    branch_commit: str | None = None
+    stale_remote: StaleRemoteBranch | None = None
     live_owners: list[Owner]
     refusal: RemovalRefusal | None
 
@@ -264,3 +290,10 @@ class RemovalOutcome(BaseModel, frozen=True):
     message: str
     branch_deleted: bool
     branch_message: str | None
+
+
+class StaleBranchOutcome(BaseModel, frozen=True):
+    # What deleting a stale branch on its remote and here did, with a line for each.
+    remote_deleted: bool
+    branch_deleted: bool
+    messages: list[str]

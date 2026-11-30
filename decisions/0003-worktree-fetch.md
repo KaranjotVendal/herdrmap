@@ -117,3 +117,29 @@ The owner changed the default: `worktree ls` no longer fetches unless asked.
   branch's: that is not a failure (as for rm's upstream), and the fetch is recorded once the
   default branch succeeded. This holds for `worktree ls --fetch` and for `worktree rm`'s
   refresh. Nothing else changes: still no tags, no prune, no other branch.
+
+## Amended 2026-11-30: ls-remote
+
+- `worktree ls --fetch` and `worktree rm`'s refresh run one read-only
+  `git ls-remote --heads <remote>` per remote the run needs: the default branch's and the
+  trunk's remotes, plus (ls) the remotes that branches with worktrees track, or (rm) the
+  removed branch's upstream remote. They run after the fetches succeed, with the same
+  non-interactive environment and limits (for `ls` inside the same 20 second repository
+  limit and 60 second phase). The listing writes nothing to the repository and prunes
+  nothing.
+- An upstream whose branch is not in its remote's heads is gone (JSON `upstream_gone`), and
+  such a branch is not stale, even while its remote-tracking ref is still here. A branch
+  whose own remote branch is listed at another commit than its remote-tracking ref (it moved
+  since it was fetched) is not stale either, and the listed commit is the one rm shows and
+  leases on.
+- Verdicts must not flip between runs, so each successful listing is kept with herdrmap's
+  fetch times in `~/.herdrmap/cache/fetches.json` (an additive "listed" section, by
+  repository and remote, with its time; the file stays version 1). A repository is skipped
+  as recent only when its fetch and every listing it needs are less than 15 minutes old,
+  and a skipped repository is judged by the recorded listing. A recent fetch whose listing
+  is old, missing or failed is listed again without fetching.
+- A failed listing does not fail the fetch (`fetched` stays true): it is its own line,
+  `acme-shop: could not list branches on origin: <reason>; gone branches may show as
+  present` (under the `ls` table, text only; on stderr for rm), and that remote falls back
+  to git's own `[gone]` marker. Without a fetch, git's marker decides, as before.
+- The remote delete rm may make for a stale branch is decision 0004.

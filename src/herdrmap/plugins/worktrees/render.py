@@ -21,6 +21,8 @@ from herdrmap.utils.text import aligned_rows, fit_cells, terminal_safe
 
 _MISSING = "-"
 _UNKNOWN = "?"
+# How many hex digits name a commit in text ("(detached 1a2b3c4d)").
+_SHORT_COMMIT_LENGTH = 8
 _HEADINGS = [
     "REPO",
     "BRANCH",
@@ -168,7 +170,7 @@ def _state(worktree: Worktree) -> str:
 def branch_text(worktree: Worktree) -> str:
     if worktree.branch is not None:
         return worktree.branch
-    return f"(detached {worktree.head[:8]})" if worktree.head else "(detached)"
+    return f"(detached {worktree.head[:_SHORT_COMMIT_LENGTH]})" if worktree.head else "(detached)"
 
 
 def _row(worktree: Worktree, now: datetime, *, with_sizes: bool) -> list[str]:
@@ -301,17 +303,38 @@ def _ignored_lines(plan: RemovalPlan) -> list[str]:
     return lines
 
 
-def _branch_line(plan: RemovalPlan) -> str:
+def _short_commit(commit: str | None) -> str:
+    return commit[:_SHORT_COMMIT_LENGTH] if commit else _UNKNOWN
+
+
+def _branch_line(plan: RemovalPlan, *, yes: bool) -> str:
     branch = plan.worktree.branch
     if branch is None:
         return "No branch to delete (detached HEAD)."
     if plan.delete_branch:
-        return f"Branch {branch} will also be deleted (git branch -d; it is merged)."
+        return (
+            f"Branch {branch} will also be deleted (it is done; only while at "
+            f"{_short_commit(plan.branch_commit)})."
+        )
+    stale = plan.stale_remote
+    if stale is not None and yes:
+        return (
+            f"Branch {branch} is stale (its remote branch {stale.shown_as} is at "
+            f"{_short_commit(stale.commit)}, with no commits for {stale.idle_days} days); both "
+            "will be kept: --yes never deletes a remote branch."
+        )
+    if stale is not None:
+        return (
+            f"Branch {branch} is stale: its remote branch {stale.shown_as} is at "
+            f"{_short_commit(stale.commit)}, with no commits for {stale.idle_days} days; after the "
+            f"removal you are asked whether to delete it on {stale.remote} and here."
+        )
     return f"Branch {branch} will be kept ({plan.branch_kept_because})."
 
 
-def removal_summary(plan: RemovalPlan) -> str:
-    # Exactly what removing the worktree would lose.
+def removal_summary(plan: RemovalPlan, *, yes: bool = False) -> str:
+    # Exactly what removing the worktree would lose; `yes` is rm's --yes, which never deletes
+    # a stale branch's remote branch.
     worktree = plan.worktree
     lines = [
         f"Worktree:   {worktree.path}",
@@ -326,8 +349,14 @@ def removal_summary(plan: RemovalPlan) -> str:
         lines.extend(_commit_lines(plan))
         lines.extend(_unpushed_lines(plan))
         lines.extend(_ignored_lines(plan))
-    lines.append(_branch_line(plan))
+    lines.append(_branch_line(plan, yes=yes))
     return "\n".join(terminal_safe(line) for line in lines)
+
+
+def _listing_failure(repository: Worktree) -> str | None:
+    if repository.listing_error is None:
+        return None
+    return f"{repository.repo}: {repository.listing_error}; gone branches may show as present"
 
 
 def _fetch_failure(repository: Worktree) -> str | None:
@@ -441,7 +470,8 @@ def _trunk_line(repository: Worktree) -> str | None:
 def repository_hints(worktrees: list[Worktree], now: datetime) -> list[str]:
     # The lines under the table, each kind in listing order: one per repository with gone
     # worktree folders (the command runs in the main worktree), one per trunk that is not the
-    # default branch, one per fetch this run that failed, then the freshness lines for the
+    # default branch, one per fetch this run that failed and one per failed ls-remote listing,
+    # then the freshness lines for the
     # repositories whose picture of the default branch is older than STALE_CHECK_SECONDS (or
     # never fetched). Each line is terminal_safe.
     by_repository: dict[Path, list[Worktree]] = {}
@@ -460,6 +490,7 @@ def repository_hints(worktrees: list[Worktree], now: datetime) -> list[str]:
             (prune_lines, _prune_line(first, gone, path)),
             (trunk_lines, _trunk_line(first)),
             (fetch_failures, _fetch_failure(first)),
+            (fetch_failures, _listing_failure(first)),
         ):
             if line is not None:
                 lines.append(line)

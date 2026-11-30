@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import json
+import os
+import stat
 import subprocess
 import time
 from collections.abc import Callable
@@ -13,6 +15,11 @@ logger = initialise_logger(__name__)
 
 SIZE_CACHE_TTL_SECONDS = 3600.0
 _DU_TIMEOUT_SECONDS = 120.0
+# How long `worktree rm` measures its precious ignored files, all of them together; one not
+# measured by then is shown as unknown.
+PRECIOUS_SIZE_SECONDS = 5.0
+_BLOCK_BYTES = 512
+_KIB = 1024
 
 
 def default_size_cache_path() -> Path:
@@ -33,6 +40,56 @@ def measure_kib(path: Path) -> int | None:
         return None
     first_field = completed.stdout.split("\t", 1)[0].strip()
     return int(first_field) if first_field.isdigit() else None
+
+
+def _allocated_bytes(entry_stat: os.stat_result, seen: set[tuple[int, int]]) -> int:
+    # The disk space an entry takes, as du counts it: its allocated blocks (its size where the
+    # system has no block count), and a file with several hard links only the first time.
+    if entry_stat.st_nlink > 1 and not stat.S_ISDIR(entry_stat.st_mode):
+        identity = (entry_stat.st_dev, entry_stat.st_ino)
+        if identity in seen:
+            return 0
+        seen.add(identity)
+    blocks = getattr(entry_stat, "st_blocks", None)
+    return blocks * _BLOCK_BYTES if blocks is not None else entry_stat.st_size
+
+
+def disk_usage_kib(
+    path: Path, deadline: float, clock: Callable[[], float] = time.monotonic
+) -> int | None:
+    # Like `du -sk`, in Python: the disk use of `path` and everything under it in KiB, never
+    # following a symlink. None when any part cannot be read or the walk is still going at
+    # `deadline` (a `clock` time).
+    seen: set[tuple[int, int]] = set()
+    try:
+        root_stat = path.lstat()
+    except OSError:
+        return None
+    total = _allocated_bytes(root_stat, seen)
+    pending = [path] if stat.S_ISDIR(root_stat.st_mode) else []
+    try:
+        while pending:
+            with os.scandir(pending.pop()) as entries:
+                for entry in entries:
+                    if clock() > deadline:
+                        return None
+                    total += _allocated_bytes(entry.stat(follow_symlinks=False), seen)
+                    if entry.is_dir(follow_symlinks=False):
+                        pending.append(Path(entry.path))
+    except OSError:
+        return None
+    return -(-total // _KIB)
+
+
+def measure_within(
+    paths: list[Path],
+    *,
+    time_limit: float = PRECIOUS_SIZE_SECONDS,
+    clock: Callable[[], float] = time.monotonic,
+) -> dict[Path, int | None]:
+    # Each path's disk_usage_kib, all within `time_limit` seconds together.
+    deadline = clock() + time_limit
+    return {path: disk_usage_kib(path, deadline, clock) for path in paths}
 
 
 def _fresh_kib(entry: object, now: float, ttl: float) -> int | None:

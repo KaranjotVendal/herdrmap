@@ -392,17 +392,20 @@ class Reads:
     # `verdicts`: what only the verdicts use (unpushed commits, whether a local branch holds a
     # detached HEAD's commit, ignored files and the merge state against a trunk that is not the
     # default branch). `unpushed_in_use`: unpushed commits also for a worktree in use (whose
-    # folder is in use whatever they are).
+    # folder is in use whatever they are). `ignored`: ignored files, for a folder that would be
+    # safe without them (with `verdicts`); without it the folder verdict is judged as if there
+    # were none and the caller reads them itself.
     behind: bool = True
     verdicts: bool = True
     unpushed_in_use: bool = True
+    ignored: bool = True
 
 
 # worktree ls reads everything; map, show and page only what their extras need; worktree rm
-# does not use the verdicts yet.
+# reads the ignored files itself, for any folder it may remove (removal.plan_removal).
 LIST_READS = Reads()
 MAP_READS = Reads(behind=False, unpushed_in_use=False)
-REMOVAL_READS = Reads(behind=False, verdicts=False, unpushed_in_use=False)
+REMOVAL_READS = Reads(behind=False, unpushed_in_use=False, ignored=False)
 
 
 @dataclass(frozen=True)
@@ -727,7 +730,7 @@ def _describe(
         detached_commit_on_a_branch=detached_on_a_branch,
     )
     precious: list[str] | None = None
-    if reads.verdicts and needs_ignored_files(folder_facts):
+    if reads.verdicts and reads.ignored and needs_ignored_files(folder_facts):
         ignored = git.ignored_paths(entry.path)
         precious = (
             precious_paths(ignored, verdict_settings.rebuildable) if ignored is not None else None
@@ -1036,35 +1039,74 @@ def describe_scans(
     )
 
 
-def worktrees_of(
+@dataclass(frozen=True)
+class RemovalRead:
+    # One worktree as `worktree rm` reads it (REMOVAL_READS) and the commits its folder would
+    # lose: "<short hash> <subject>" lines on no remote-tracking branch and not on trunk (none
+    # when its branch is done); None when git could not tell.
+    worktree: Worktree
+    unpushed_commits: list[str] | None
+
+
+def _unpushed_commits(
+    repository: RepositoryScan, entry: GitWorktree, worktree: Worktree
+) -> list[str] | None:
+    # The commits behind worktree.unpushed, listed; a done branch's, and a detached HEAD's
+    # that a local branch holds, count as none, as in the folder verdict.
+    if worktree.branch_verdict is BranchVerdict.DONE or worktree.unpushed == 0:
+        return []
+    head = _head_commit(repository, entry)
+    excluded = _unpushed_excluded(repository)
+    if worktree.unpushed is None or head is None or excluded is None:
+        return None
+    if entry.branch is None:
+        on_a_branch = git.on_a_local_branch(repository.common, head)
+        if on_a_branch is None:
+            return None
+        if on_a_branch:
+            return []
+    return git.commits_outside(repository.common, head, excluded)
+
+
+def read_for_removal(
     common: Path,
+    folder: Path,
     terminals: list[Terminal],
     *,
-    check_prs: bool = False,
-    gh_binary: str = "gh",
-    patch_ids: PatchIdCache | None = None,
-    only: Path | None = None,
+    patch_ids: PatchIdCache,
     trunks: Mapping[Path, str] | None = None,
     verdict_settings: VerdictSettings | None = None,
-) -> list[Worktree]:
-    # Read live: no commit fact cache from earlier runs. `trunks` is the worktree_trunks
-    # setting (by main worktree path). For worktree rm, which does not use the verdicts yet:
-    # their reads (REMOVAL_READS) are left out.
+) -> RemovalRead | None:
+    # The worktree at `folder` in the repository `common`, read live: no commit fact cache,
+    # so nothing an earlier run kept can change what `worktree rm` decides. `trunks` is the
+    # worktree_trunks setting (by main worktree path). None when the repository does not
+    # list `folder`.
     listings = WorktreeListings()
-    return describe_scans(
-        scan_repositories(
-            [common],
-            terminals,
-            listings=listings,
-            trunks_by_common=configured_trunks([common], trunks, listings),
-        ),
-        check_prs=check_prs,
-        gh_binary=gh_binary,
+    repositories = scan_repositories(
+        [common],
+        terminals,
+        listings=listings,
+        trunks_by_common=configured_trunks([common], trunks, listings),
+    )
+    worktrees = describe_scans(
+        repositories,
         patch_ids=patch_ids,
-        only=only,
+        only=folder,
         verdict_settings=verdict_settings,
         reads=REMOVAL_READS,
     )
+    for repository in repositories:
+        for entry in repository.entries:
+            if entry.path != folder:
+                continue
+            worktree = next(found for found in worktrees if found.path == folder)
+            return RemovalRead(
+                worktree=worktree,
+                unpushed_commits=None
+                if worktree.missing
+                else _unpushed_commits(repository, entry, worktree),
+            )
+    return None
 
 
 def inventory(

@@ -19,6 +19,7 @@ from herdrmap.plugins.worktrees.fetch_record import FetchRecord
 from herdrmap.plugins.worktrees.inventory import VerdictSettings, inventory
 from herdrmap.plugins.worktrees.models import (
     BranchVerdict,
+    FolderReason,
     FolderVerdict,
     Owner,
     RemovalPlan,
@@ -28,10 +29,16 @@ from herdrmap.plugins.worktrees.models import (
 )
 from herdrmap.plugins.worktrees.removal import (
     execute_removal,
+    needs_ignored_agreement,
     plan_removal,
     refresh_before_removal,
 )
-from herdrmap.plugins.worktrees.render import removal_summary, repository_hints, worktree_table
+from herdrmap.plugins.worktrees.render import (
+    precious_file_lines,
+    removal_summary,
+    repository_hints,
+    worktree_table,
+)
 from herdrmap.plugins.worktrees.sizes import SizeCache
 from herdrmap.plugins.worktrees.squash import PatchIdCache
 from herdrmap.plugins.worktrees.verdicts import is_listed
@@ -131,9 +138,18 @@ def _owner_names(plan_owners: list[Owner]) -> str:
     )
 
 
+# Why a folder kept by its verdict is refused without --force.
+_KEEP_REASONS = {
+    FolderReason.UNCOMMITTED: "keep: uncommitted: it has uncommitted files",
+    FolderReason.UNPUSHED: "keep: unpushed: it has commits on no remote branch and not on trunk",
+    FolderReason.UNKNOWN: "keep: unknown: git could not read what removing it would lose",
+}
+
+
 def _refuse_when_unsafe(plan: RemovalPlan, *, force: bool) -> None:
-    # The main worktree and a worktree with a live session inside are always refused;
-    # uncommitted files or unmerged commits only without --force.
+    # The main worktree and a worktree with a live session inside are always refused, and a
+    # folder already gone; a folder kept for uncommitted files, unpushed commits or what git
+    # could not read only without --force.
     if plan.refusal is RemovalRefusal.MAIN_WORKTREE:
         _fail(
             f"{plan.worktree.path} is the main worktree of {plan.worktree.repo}; "
@@ -153,11 +169,44 @@ def _refuse_when_unsafe(plan: RemovalPlan, *, force: bool) -> None:
             ExitCode.ALWAYS_REFUSED,
         )
     if plan.refusal is RemovalRefusal.UNSAFE and not force:
+        reason = _KEEP_REASONS.get(
+            plan.worktree.folder_reason or FolderReason.UNKNOWN, _KEEP_REASONS[FolderReason.UNKNOWN]
+        )
+        _fail(f"{reason}; --force removes it anyway", ExitCode.UNSAFE_WITHOUT_FORCE)
+
+
+def _agree_to_ignored_files(plan: RemovalPlan, *, force: bool, yes: bool) -> None:
+    # `git worktree remove` deletes the folder's ignored files with it, so precious ones, and
+    # ones git could not read (any of them may be precious), need their own yes: asked unless
+    # --yes; --yes alone stops here, --force --yes goes ahead.
+    if not needs_ignored_agreement(plan):
+        return
+    if yes and not force:
+        what = (
+            "its precious ignored files (listed above)"
+            if plan.precious_files
+            else "its ignored files, which git could not read,"
+        )
         _fail(
-            "it has uncommitted files or unmerged commits (or git could not tell); "
-            "--force removes it anyway",
+            f"{what} would be deleted with it; "
+            "--yes does not agree to that: run without --yes to answer, or add --force",
             ExitCode.UNSAFE_WITHOUT_FORCE,
         )
+    if yes:
+        return
+    if plan.precious_files is None:
+        question = (
+            "Could not read this folder's ignored files; git worktree remove would delete "
+            "whatever is there. Delete them too?"
+        )
+    else:
+        typer.echo("git worktree remove deletes these precious ignored files with the folder:")
+        for line in precious_file_lines(plan.precious_files):
+            typer.echo(terminal_safe(line))
+        question = "Delete these too?"
+    if not typer.confirm(question, default=False):
+        typer.echo("Nothing removed.")
+        raise typer.Exit(ExitCode.DECLINED)
 
 
 def create_command_group(
@@ -253,9 +302,18 @@ def create_command_group(
         context: typer.Context,
         path: Path = typer.Argument(..., help="The worktree folder to remove."),
         force: bool = typer.Option(  # noqa: FBT001 - Typer, not a caller, passes CLI flags
-            False, "--force", help="Remove even with uncommitted files or unmerged commits."
+            False,
+            "--force",
+            help=(
+                "Remove even with uncommitted files, unpushed commits or what git cannot read;"
+                " with --yes, also delete precious or unreadable ignored files."
+            ),
         ),
-        yes: bool = typer.Option(False, "--yes", help="Do not ask; for scripts."),  # noqa: FBT001 - Typer, not a caller, passes CLI flags
+        yes: bool = typer.Option(  # noqa: FBT001 - Typer, not a caller, passes CLI flags
+            False,
+            "--yes",
+            help="Do not ask to remove; for scripts. Never agrees to precious files alone.",
+        ),
         no_fetch: bool = typer.Option(  # noqa: FBT001 - Typer, not a caller, passes CLI flags
             False,
             "--no-fetch",
@@ -264,21 +322,39 @@ def create_command_group(
     ) -> None:
         """Remove one worktree after showing what would be lost and asking y/N."""
         terminals = _terminals(context)
-        plan = _plan_or_fail(
-            plan_removal(path, terminals, roots(), checkouts(), patch_ids(), trunks), path
-        )
-        # Fetch only when the removal could go ahead, then decide again on the refreshed refs.
-        if not no_fetch and plan.refusal not in _ALWAYS_REFUSED:
-            _refresh(plan.worktree, fetch_record(), trunks)
-            plan = _plan_or_fail(
-                plan_removal(path, terminals, roots(), checkouts(), patch_ids(), trunks), path
+
+        def plan(*, read_ignored: bool) -> RemovalPlan:
+            # Read live every time, with the time now taken afresh.
+            settings = verdict_settings() if verdict_settings is not None else None
+            return _plan_or_fail(
+                plan_removal(
+                    path,
+                    terminals,
+                    roots(),
+                    checkouts(),
+                    trunks,
+                    settings,
+                    read_ignored=read_ignored,
+                ),
+                path,
             )
-        typer.echo(removal_summary(plan))
-        _refuse_when_unsafe(plan, force=force)
+
+        # The first plan only decides whether to refresh: the ignored files are listed and
+        # measured once, for the plan rm acts on (the first one only with --no-fetch).
+        removal = plan(read_ignored=no_fetch)
+        # Fetch only when the removal could go ahead, then decide again on the refreshed refs.
+        if not no_fetch and removal.refusal not in _ALWAYS_REFUSED:
+            _refresh(removal.worktree, fetch_record(), trunks)
+            removal = plan(read_ignored=True)
+        typer.echo(removal_summary(removal))
+        _refuse_when_unsafe(removal, force=force)
         if not yes and not typer.confirm("Remove this worktree?", default=False):
             typer.echo("Nothing removed.")
             raise typer.Exit(ExitCode.DECLINED)
-        outcome = execute_removal(plan, force=force)
+        _agree_to_ignored_files(removal, force=force, yes=yes)
+        outcome = execute_removal(
+            removal, force=force, delete_precious=needs_ignored_agreement(removal)
+        )
         if not outcome.removed:
             _fail(f"git could not remove the worktree: {outcome.message}", ExitCode.GIT_FAILED)
         typer.echo(terminal_safe(outcome.message))

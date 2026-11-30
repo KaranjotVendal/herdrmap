@@ -11,6 +11,7 @@ from herdrmap.plugins.worktrees.models import (
     FolderReason,
     FolderVerdict,
     MergedBy,
+    PreciousFile,
     RemovalPlan,
     TrunkSource,
     Worktree,
@@ -39,6 +40,10 @@ _CUT_COLUMNS = frozenset({0, 1, 2})
 _MAIN_FOLDER_LABEL = " (main folder)"
 _SHOWN_FILES = 20
 _SHOWN_COMMITS = 50
+# The rebuildable ignored paths the rm summary names before "and N more".
+_SHOWN_REBUILDABLE = 10
+_KIB_PER_MIB = 1024
+_KIB_PER_GIB = 1024 * 1024
 # The gone folders a prune line names before "and N more".
 _SHOWN_GONE_FOLDERS = 5
 # A repository with a remote whose default branch was last checked against it longer ago than
@@ -247,6 +252,55 @@ def _commit_lines(plan: RemovalPlan) -> list[str]:
     ]
 
 
+def _unpushed_lines(plan: RemovalPlan) -> list[str]:
+    if plan.live_owners:
+        # Not read for a folder in use, which rm refuses whatever they are.
+        return ["Unpushed commits: not checked (in use)"]
+    if plan.unpushed_commits is None:
+        return ["Unpushed commits: unknown (git could not read them)"]
+    return [
+        f"Unpushed commits: {len(plan.unpushed_commits)}",
+        *_limited(plan.unpushed_commits, _SHOWN_COMMITS),
+    ]
+
+
+def size_text(size_kib: int | None) -> str:
+    # A disk use for people: "12K", "3.4M", "1.2G"; "?" when it could not be measured.
+    if size_kib is None:
+        return _UNKNOWN
+    if size_kib < _KIB_PER_MIB:
+        return f"{size_kib}K"
+    if size_kib < _KIB_PER_GIB:
+        return f"{size_kib / _KIB_PER_MIB:.1f}M"
+    return f"{size_kib / _KIB_PER_GIB:.1f}G"
+
+
+def precious_file_lines(files: list[PreciousFile]) -> list[str]:
+    """Each precious ignored path with its size, as `worktree rm` lists them; not yet
+    terminal-safe."""
+    return _limited(
+        [f"{size_text(entry.size_kib):>7}  {entry.path}" for entry in files], _SHOWN_FILES
+    )
+
+
+def _ignored_lines(plan: RemovalPlan) -> list[str]:
+    # The ignored files `git worktree remove` deletes with the folder: the precious ones with
+    # their sizes, the rebuildable ones by name on one line.
+    if plan.precious_files is None or plan.rebuildable_ignored is None:
+        return ["Ignored files: unknown (git could not read them)"]
+    lines: list[str] = []
+    if plan.precious_files:
+        lines.append(f"Precious ignored files: {len(plan.precious_files)}")
+        lines.extend(precious_file_lines(plan.precious_files))
+    if plan.rebuildable_ignored:
+        shown = ", ".join(plan.rebuildable_ignored[:_SHOWN_REBUILDABLE])
+        more = len(plan.rebuildable_ignored) - _SHOWN_REBUILDABLE
+        lines.append(
+            f"Rebuildable ignored files: {shown}" + (f" and {more} more" if more > 0 else "")
+        )
+    return lines
+
+
 def _branch_line(plan: RemovalPlan) -> str:
     branch = plan.worktree.branch
     if branch is None:
@@ -270,6 +324,8 @@ def removal_summary(plan: RemovalPlan) -> str:
         lines.append(_merged_line(worktree))
         lines.extend(_files_lines(plan.uncommitted_files))
         lines.extend(_commit_lines(plan))
+        lines.extend(_unpushed_lines(plan))
+        lines.extend(_ignored_lines(plan))
     lines.append(_branch_line(plan))
     return "\n".join(terminal_safe(line) for line in lines)
 

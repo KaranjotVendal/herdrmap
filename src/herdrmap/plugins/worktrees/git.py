@@ -773,6 +773,21 @@ def commits_ahead(common: Path, tip: str, base_refs: list[str]) -> list[str] | N
     return [line for line in output.splitlines() if line] if output is not None else None
 
 
+def commits_outside(common: Path, tip: str, excluded: list[str]) -> list[str] | None:
+    # The commits reachable from `tip` and from none of the `excluded` commits, newest first,
+    # one "<short hash> <subject>" line each. The commits go to git on stdin, never on the
+    # command line, since they can be many (every remote-tracking branch's).
+    revisions = [tip, *(f"^{commit}" for commit in excluded)]
+    output = _run_bytes(
+        [*_read_repository(common), "log", "--format=%h %s", "--stdin"],
+        "".join(f"{revision}\n" for revision in revisions).encode("ascii"),
+        timeout=_READ_TIMEOUT_SECONDS,
+    )
+    if output is None:
+        return None
+    return [line for line in output.decode("utf-8", errors="replace").splitlines() if line]
+
+
 def ancestry(common: Path, tip: str, ref: str) -> bool | None:
     # Whether `tip` is `ref` or one of its ancestors; None when git cannot tell (it exits
     # with neither 0 nor 1).

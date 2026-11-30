@@ -1,22 +1,36 @@
 from __future__ import annotations
 
 import json
+import re
 import shutil
+import time
 from pathlib import Path
 
 import pytest
 import typer
 from herdrmap_fakes import FakeAttentionSource, FakeBranchReader, FakeTerminalHost, make_terminal
 from typer.testing import CliRunner, Result
-from worktree_repos import add_worktree, branches, commit, git, make_repository
+from worktree_repos import (
+    add_origin,
+    add_worktree,
+    branches,
+    commit,
+    git,
+    make_repository,
+    squash_merge,
+)
 
 from herdrmap.core.errors import HostError
 from herdrmap.core.models import Settings, Terminal, TerminalState
 from herdrmap.frontend.app import create_app
 from herdrmap.plugins.worktrees import cli as worktree_cli
 from herdrmap.plugins.worktrees import git as worktree_git
+from herdrmap.plugins.worktrees import removal
 from herdrmap.plugins.worktrees.models import RemovalOutcome, RemovalPlan
 from herdrmap.plugins.worktrees.plugin import WorktreePlugin
+from herdrmap.plugins.worktrees.removal import execute_removal, plan_removal
+from herdrmap.plugins.worktrees.render import size_text
+from herdrmap.plugins.worktrees.sizes import disk_usage_kib
 
 
 def _app(terminals: list[Terminal], tmp_path: Path, roots: list[Path] | None = None) -> typer.Typer:
@@ -86,19 +100,39 @@ def test_a_merged_clean_worktree_is_removed_and_its_branch_deleted_with_d(
     assert branches(shop) == ["main"]
 
 
-@pytest.mark.parametrize("make_unsafe", ["uncommitted", "unmerged"])
-def test_uncommitted_or_unmerged_work_is_refused_without_force(
-    tmp_path: Path, shop: Path, make_unsafe: str
+def _pushed_then_committed(shop: Path, tmp_path: Path) -> Path:
+    # A branch pushed to origin, then one more commit that is not.
+    add_origin(shop, tmp_path)
+    worktree = add_worktree(shop, "acme-shop-pushed", "pushed-work")
+    commit(worktree, "pushed.txt", "pushed work")
+    git(worktree, "push", "-q", "-u", "origin", "pushed-work")
+    commit(worktree, "local.txt", "local only work")
+    return worktree
+
+
+@pytest.mark.parametrize(
+    "make_unsafe, reason",
+    [
+        ("uncommitted", "keep: uncommitted"),
+        ("unpushed", "keep: unpushed"),
+        ("unpushed-after-a-push", "keep: unpushed"),
+    ],
+)
+def test_uncommitted_or_unpushed_work_is_refused_without_force(
+    tmp_path: Path, shop: Path, make_unsafe: str, reason: str
 ) -> None:
     if make_unsafe == "uncommitted":
         worktree = _merged_worktree(shop)
         (worktree / "draft.txt").write_text("draft\n")
-    else:
+    elif make_unsafe == "unpushed":
         worktree = _unmerged_worktree(shop)
+    else:
+        worktree = _pushed_then_committed(shop, tmp_path)
 
-    result = _rm(tmp_path, worktree, terminals=[], answer="y\n")
+    result = _rm(tmp_path, worktree, "--no-fetch", terminals=[], answer="y\n")
 
     assert result.exit_code == 7
+    assert reason in result.stderr
     assert "--force" in result.stderr
     assert worktree.is_dir()
 
@@ -126,6 +160,7 @@ def test_an_unmerged_branch_is_kept_after_a_forced_removal(tmp_path: Path, shop:
 
     assert result.exit_code == 0, result.output
     assert "Commits not on main: 1" in result.stdout
+    assert "Unpushed commits: 1" in result.stdout
     assert "unmerged work" in result.stdout
     assert "Branch unmerged-work kept: it is not merged." in result.stdout
     assert not worktree.exists()
@@ -285,7 +320,9 @@ def test_gits_removal_messages_never_send_control_characters(
 ) -> None:
     worktree = _merged_worktree(shop)
 
-    def removal_with_hostile_messages(plan: RemovalPlan, *, force: bool) -> RemovalOutcome:
+    def removal_with_hostile_messages(
+        plan: RemovalPlan, *, force: bool, delete_precious: bool = False
+    ) -> RemovalOutcome:
         return RemovalOutcome(
             removed=removed,
             message="fatal: \x1b[31mred\nsecond line",
@@ -302,3 +339,239 @@ def test_gits_removal_messages_never_send_control_characters(
     assert "fatal: \\x1b[31mred\\nsecond line" in result.output
     if removed:
         assert "Deleted branch \\x1b]0;title\\x07" in result.stdout
+
+
+def test_a_pushed_but_unmerged_clean_folder_is_removed_without_force_and_its_branch_kept(
+    tmp_path: Path, shop: Path
+) -> None:
+    add_origin(shop, tmp_path)
+    worktree = add_worktree(shop, "acme-shop-pushed", "pushed-work")
+    commit(worktree, "pushed.txt", "pushed work")
+    git(worktree, "push", "-q", "-u", "origin", "pushed-work")
+
+    result = _rm(tmp_path, worktree, terminals=[], answer="y\n")
+
+    assert result.exit_code == 0, result.output
+    assert "Unpushed commits: 0" in result.stdout
+    assert "Branch pushed-work kept: it is not merged." in result.stdout
+    assert not worktree.exists()
+    assert "pushed-work" in branches(shop)
+
+
+def test_a_branch_done_by_squash_with_its_remote_branch_deleted_is_removed_without_force(
+    tmp_path: Path, shop: Path
+) -> None:
+    origin = add_origin(shop, tmp_path)
+    worktree = add_worktree(shop, "acme-shop-checkout", "checkout")
+    commit(worktree, "checkout-one.txt", "checkout one")
+    commit(worktree, "checkout-two.txt", "checkout two")
+    git(worktree, "push", "-q", "-u", "origin", "checkout")
+    squash_merge(shop, "checkout", "checkout (squashed)")
+    git(shop, "push", "-q", "origin", "main")
+    git(origin, "branch", "-q", "-D", "checkout")
+    git(shop, "branch", "-q", "-d", "-r", "origin/checkout")
+
+    result = _rm(tmp_path, worktree, terminals=[], answer="y\n")
+
+    assert result.exit_code == 0, result.output
+    assert "Unpushed commits: 0" in result.stdout
+    assert "Branch checkout kept: git does not see it as merged." in result.stdout
+    assert not worktree.exists()
+
+
+def _with_ignored(shop: Path, ignored: dict[str, str]) -> Path:
+    # A merged, clean worktree holding `ignored` (path: content), all of them git-ignored.
+    git_ignore = "".join(f"{path.split('/')[0]}\n" for path in ignored)
+    commit(shop, ".gitignore", git_ignore.rstrip("\n"))
+    worktree = _merged_worktree(shop)
+    for path, content in ignored.items():
+        (worktree / path).parent.mkdir(parents=True, exist_ok=True)
+        (worktree / path).write_text(content)
+    return worktree
+
+
+@pytest.mark.parametrize(
+    "answer, exit_code, removed",
+    [("y\nn\n", 9, False), ("y\ny\n", 0, True)],
+    ids=["declined", "agreed"],
+)
+def test_precious_ignored_files_get_their_own_question(
+    tmp_path: Path, shop: Path, answer: str, exit_code: int, *, removed: bool
+) -> None:
+    worktree = _with_ignored(shop, {".env": "TOKEN=made-up\n"})
+
+    result = _rm(tmp_path, worktree, terminals=[], answer=answer)
+
+    assert result.exit_code == exit_code, result.output
+    assert "Precious ignored files: 1" in result.stdout
+    assert "git worktree remove deletes these precious ignored files" in result.stdout
+    assert "Delete these too?" in result.stdout
+    assert ("Nothing removed." in result.stdout) is not removed
+    assert worktree.exists() is not removed
+    assert (worktree / ".env").exists() is not removed
+
+
+@pytest.mark.parametrize(
+    "options, exit_code, removed",
+    [(["--yes"], 7, False), (["--force", "--yes"], 0, True)],
+    ids=["yes-stops", "force-yes-removes"],
+)
+def test_yes_alone_never_agrees_to_deleting_precious_files(
+    tmp_path: Path, shop: Path, options: list[str], exit_code: int, *, removed: bool
+) -> None:
+    worktree = _with_ignored(shop, {".env": "TOKEN=made-up\n"})
+
+    result = _rm(tmp_path, worktree, *options, terminals=[])
+
+    assert result.exit_code == exit_code, result.output
+    assert "Delete these too?" not in result.stdout
+    assert ("--yes does not agree" in result.stderr) is not removed
+    assert worktree.exists() is not removed
+
+
+def test_force_without_yes_still_asks_about_precious_files(tmp_path: Path, shop: Path) -> None:
+    worktree = _with_ignored(shop, {".env": "TOKEN=made-up\n"})
+
+    result = _rm(tmp_path, worktree, "--force", terminals=[], answer="y\nn\n")
+
+    assert result.exit_code == 9
+    assert "Delete these too?" in result.stdout
+    assert (worktree / ".env").exists()
+
+
+def test_rebuildable_ignored_folders_are_named_and_never_asked_about(
+    tmp_path: Path, shop: Path
+) -> None:
+    worktree = _with_ignored(
+        shop, {".venv/bin/python": "made-up\n", "node_modules/left-pad/index.js": "made-up\n"}
+    )
+
+    result = _rm(tmp_path, worktree, terminals=[], answer="y\n")
+
+    assert result.exit_code == 0, result.output
+    assert "Rebuildable ignored files: .venv/, node_modules/" in result.stdout
+    assert "Precious ignored files" not in result.stdout
+    assert "Delete these too?" not in result.stdout
+    assert not worktree.exists()
+
+
+def test_precious_files_are_shown_with_their_sizes(tmp_path: Path, shop: Path) -> None:
+    worktree = _with_ignored(shop, {".env": "TOKEN=made-up\n", "data/orders.db": "x" * 200_000})
+    outside = tmp_path / "big-outside.bin"
+    outside.write_bytes(b"x" * 4_000_000)
+    (worktree / "data" / "linked.bin").symlink_to(outside)
+
+    result = _rm(tmp_path, worktree, terminals=[], answer="n\n")
+
+    assert result.exit_code == 9
+    sizes = {
+        match.group(2): int(match.group(1))
+        for match in re.finditer(r"^ +(\d+)K  (\S+)$", result.stdout, re.MULTILINE)
+    }
+    assert set(sizes) == {".env", "data/"}
+    # data/ holds about 200K and a link to 4M outside it, which is not followed.
+    assert 190 <= sizes["data/"] < 1024
+
+
+def test_a_walk_past_its_deadline_is_unknown(tmp_path: Path) -> None:
+    folder = tmp_path / "data"
+    folder.mkdir()
+    (folder / "orders.db").write_text("made-up\n")
+
+    assert disk_usage_kib(folder, time.monotonic() - 1) is None
+    assert disk_usage_kib(folder, time.monotonic() + 60) is not None
+
+
+@pytest.mark.parametrize(
+    "size_kib, shown",
+    [(None, "?"), (0, "0K"), (1023, "1023K"), (1536, "1.5M"), (3 * 1024 * 1024, "3.0G")],
+)
+def test_sizes_are_shown_in_k_m_and_g(size_kib: int | None, shown: str) -> None:
+    assert size_text(size_kib) == shown
+
+
+@pytest.mark.parametrize(
+    "options, answer, exit_code, removed",
+    [
+        ([], "y\n", 7, False),
+        (["--force"], "y\nn\n", 9, False),
+        (["--force"], "y\ny\n", 0, True),
+        (["--yes"], "", 7, False),
+        (["--force", "--yes"], "", 0, True),
+    ],
+    ids=["plain", "force-declined", "force-agreed", "yes-stops", "force-yes"],
+)
+def test_unreadable_ignored_files_are_asked_about_like_precious_ones(
+    tmp_path: Path,
+    shop: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    options: list[str],
+    answer: str,
+    exit_code: int,
+    *,
+    removed: bool,
+) -> None:
+    worktree = _merged_worktree(shop)
+    monkeypatch.setattr(worktree_git, "ignored_paths", lambda *arguments: None)
+
+    result = _rm(tmp_path, worktree, *options, terminals=[], answer=answer)
+
+    assert result.exit_code == exit_code, result.output
+    assert "Ignored files: unknown (git could not read them)" in result.stdout
+    asked = "Could not read this folder's ignored files" in result.stdout
+    assert asked is (options == ["--force"])
+    assert worktree.exists() is not removed
+
+
+def test_execute_removal_refuses_unreadable_ignored_files_without_agreement(
+    tmp_path: Path, shop: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    worktree = _merged_worktree(shop)
+    monkeypatch.setattr(worktree_git, "ignored_paths", lambda *arguments: None)
+    plan = plan_removal(worktree, [])
+    assert plan is not None
+
+    with pytest.raises(ValueError, match="ignored files"):
+        execute_removal(plan, force=True)
+
+    assert worktree.is_dir()
+
+
+def test_only_the_plan_rm_acts_on_lists_and_measures_ignored_files(
+    tmp_path: Path, shop: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    add_origin(shop, tmp_path)
+    worktree = _with_ignored(shop, {".env": "TOKEN=made-up\n"})
+    reads: list[str] = []
+    real_ignored_paths = worktree_git.ignored_paths
+    real_measure_within = removal.measure_within
+
+    def counted_ignored_paths(path: Path) -> list[str] | None:
+        reads.append("listed")
+        return real_ignored_paths(path)
+
+    def counted_measure_within(paths: list[Path]) -> dict[Path, int | None]:
+        reads.append("measured")
+        return real_measure_within(paths)
+
+    monkeypatch.setattr(worktree_git, "ignored_paths", counted_ignored_paths)
+    monkeypatch.setattr(removal, "measure_within", counted_measure_within)
+
+    result = _rm(tmp_path, worktree, terminals=[], answer="n\n")
+
+    assert result.exit_code == 9, result.output
+    assert "Precious ignored files: 1" in result.stdout
+    assert reads == ["listed", "measured"]
+
+
+def test_a_folder_in_use_does_not_claim_its_unpushed_commits_are_unreadable(
+    tmp_path: Path, shop: Path
+) -> None:
+    worktree = _merged_worktree(shop)
+    terminals = [make_terminal("t48", name="stream-checkout", cwd=worktree)]
+
+    result = _rm(tmp_path, worktree, terminals=terminals)
+
+    assert result.exit_code == 8
+    assert "Unpushed commits: not checked (in use)" in result.stdout
+    assert "could not read" not in result.stdout

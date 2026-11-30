@@ -457,9 +457,9 @@ For a session, `project` is the label of its project, or null when it is in none
 | 4 | `show`: nothing matches the selector. `worktree rm`: the path is not a git worktree. |
 | 5 | `show`: the selector is the label of more than one project or the exact name of more than one session (the candidates are listed on stderr). |
 | 6 | `page`: the port cannot be used (taken, or not allowed). |
-| 7 | `worktree rm`: uncommitted files or unmerged commits, and no `--force`. |
+| 7 | `worktree rm`: the folder is `keep` (uncommitted files, unpushed commits, or something git could not read), and no `--force`; or it holds precious ignored files and `--yes` was given without `--force`. |
 | 8 | `worktree rm`: always refused, even with `--force`: a live session is inside the worktree, or it is the main worktree. |
-| 9 | `worktree rm`: you answered no at the prompt; nothing was removed. |
+| 9 | `worktree rm`: you answered no at a prompt (removing it, or deleting its precious ignored files); nothing was removed. |
 | 10 | `worktree rm`: git could not remove the worktree. |
 | 11 | `worktree rm`: the worktree's folder is already gone from disk; run `git worktree prune` in its repository to tidy git's record (herdrmap does not run it). |
 | 12 | `link`, `unlink`, `start`: the host refused or failed the change. |
@@ -668,7 +668,7 @@ acme-shop: checked against origin/main 3h ago (run herdrmap worktree ls --fetch)
   stale), which makes repeat runs fast. So are merge bases, ancestry, ahead counts and settled
   squash verdicts, in `~/.herdrmap/cache/commit_facts.json` (by the commits they name; not for
   shallow repositories or ones with grafts or replace refs). Uncommitted files are always read
-  live, and `worktree rm` reads everything live.
+  live, and `worktree rm` reads everything live, patch-ids included (no cache file at all).
 - With `--check-prs`, a merged GitHub pull request for the branch also counts (`pull_request`, STATE `done (pr)`),
   but only when the pull request's head commit is the tip or comes after it: a branch name
   re-used for new work stays unmerged. This asks
@@ -746,7 +746,8 @@ acme-shop: checked against origin/main 3h ago (run herdrmap worktree ls --fetch)
   squash or rebase), so its folder counts nothing as unpushed (JSON `unpushed` still shows
   the count): a branch whose upstream is gone is `done` with a `safe` folder when its
   changes are on the trunk, and otherwise its folder is `keep` (unpushed).
-- **Ignored files** are read only for a worktree that is otherwise `safe` (not in use, not
+- **Ignored files** are read (by `ls`, `map`, `show` and `page`; `worktree rm` reads them
+  for any folder it may remove) only for a worktree that is otherwise `safe` (not in use, not
   gone, nothing unknown, uncommitted or unpushed), with
   `git ls-files --others --ignored --exclude-standard --directory --no-empty-directory`, so a
   fully ignored folder is one entry and git does not look inside it; DIRTY's `git status` is
@@ -837,15 +838,36 @@ working in the repository is never blocked.
    (`could not refresh acme-shop from origin: network; deciding on local data`) and `rm`
    goes on from what git already knew. `--no-fetch` skips the refresh (for offline use).
    The plan is then read again, live, from the refreshed refs.
-3. Prints exactly what would be lost: the uncommitted files, each commit not on the default
-   branch, the branch, and whether the branch will be deleted too.
-4. Refuses (exit 8), even with `--force`, when a live session's folder is inside the worktree
-   (it names the session), and for a repository's main worktree.
-5. Refuses (exit 7) when there are uncommitted files or unmerged commits, unless `--force`.
-6. Asks y/N (also with `--force`); `--yes` skips the question for scripts.
-7. Removes it with `git worktree remove` (`--force` only when you gave it); never by deleting
-   the folder.
-8. Deletes the local branch only when it is merged, with `git branch -d` (never `-D`); never
+3. Reads everything it decides on live, never from a cache (no commit facts, no patch-ids
+   from earlier runs): the uncommitted files, the unpushed commits (on no remote-tracking
+   branch and not on the trunk; none when the branch is `done`, as in `ls`), the ignored
+   files (precious or rebuildable, as in `ls`, for any folder it may remove), the size of
+   each precious one (measured like `du -sk`, without following symlinks, all within 5
+   seconds; `?` when it could not finish) and both verdicts.
+4. Prints exactly what would be lost: the uncommitted files, each commit not on the default
+   branch, each unpushed commit, each precious ignored file with its size, the rebuildable
+   ignored folders by name on one line, the branch, and whether the branch will be deleted
+   too.
+5. Refuses (exit 8), even with `--force`, when a live session's folder is inside the worktree
+   (it names the session), and for a repository's main worktree. A folder already gone is
+   exit 11 (below).
+6. Refuses (exit 7) when its folder verdict is `keep`: `keep: uncommitted`,
+   `keep: unpushed` or `keep: unknown` (git could not read something), unless `--force`.
+   A branch that is pushed but not merged no longer needs `--force`: its clean folder is
+   removed and the branch is kept (`kept: it is not merged`).
+7. Asks "Remove this worktree? y/N" (also with `--force`); `--yes` skips this question.
+8. When precious ignored files are there, lists them with their sizes and asks "Delete these
+   too? y/N" (`git worktree remove` deletes ignored files with the folder). No removes
+   nothing (exit 9). `--yes` alone never agrees to this: without `--force` it stops here
+   (exit 7) and says so. `--force --yes` deletes them without asking; `--force` without
+   `--yes` still asks. Rebuildable ignored files (`.venv`, `node_modules`, ...) are never
+   asked about. When git could not read the ignored files (the folder is then
+   `keep: unknown`, so this needs `--force`), rm asks "Could not read this folder's ignored
+   files; git worktree remove would delete whatever is there. Delete them too? y/N" the same
+   way: No is exit 9, `--yes` without `--force` stops (exit 7), `--force --yes` goes ahead.
+9. Removes it with `git worktree remove` (`--force` only when you gave it); never by
+   deleting the folder or any file itself.
+10. Deletes the local branch only when it is merged, with `git branch -d` (never `-D`); never
    the default branch or a branch checked out in another worktree. Otherwise it keeps the
    branch and says why. A squash- or rebase-merged worktree is safe to remove without
    `--force` (the summary says `merged (squashed) into <ref>`). Before planning the delete,
@@ -854,8 +876,13 @@ working in the repository is never blocked.
    on the remote), the branch is kept with "git does not see it as merged", and herdrmap never
    forces the delete.
 
-Anything git could not read (uncommitted files, commits not on the default branch) is shown as
-unknown and makes the removal unsafe: refused without `--force` (exit 7). A worktree whose
+`--force` means: remove even with uncommitted files, unpushed commits or what git could not
+read, and (with `--yes`) delete precious or unreadable ignored files without asking.
+`--yes` means: do not ask "Remove this worktree?"; it never agrees to deleting precious or
+unreadable ignored files on its own.
+
+Anything git could not read (uncommitted files, unpushed commits, ignored files) is shown as
+unknown and makes the folder `keep: unknown`: refused without `--force` (exit 7). A worktree whose
 folder is already gone (a prune line under the `ls` table) is not removed: herdrmap says so and suggests
 `git worktree prune` in its repository (exit 11).
 

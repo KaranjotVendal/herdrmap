@@ -223,8 +223,8 @@ class SessionWorktree(BaseModel, frozen=True):
 
 class RemovalRefusal(StrEnum):
     # Why `herdrmap worktree rm` will not go ahead. MAIN_WORKTREE, LIVE_SESSION and MISSING hold
-    # even with --force; UNSAFE (uncommitted files or unmerged commits, or either unknown) is
-    # lifted by --force.
+    # even with --force; UNSAFE (the folder verdict is keep: uncommitted, unpushed or unknown)
+    # is lifted by --force.
     MAIN_WORKTREE = "main_worktree"
     LIVE_SESSION = "live_session"
     UNSAFE = "unsafe"
@@ -232,13 +232,27 @@ class RemovalRefusal(StrEnum):
     MISSING = "missing"
 
 
+class PreciousFile(BaseModel, frozen=True):
+    # A precious ignored path of a worktree (relative to it, a folder with a trailing "/") and
+    # its disk use in KiB; None when it could not be measured in time.
+    path: str
+    size_kib: int | None
+
+
 class RemovalPlan(BaseModel, frozen=True):
     # Exactly what removing a worktree would lose, and whether it may go ahead. The file and
-    # commit lists are None when git could not read them. `branch_kept_because` says why the
-    # branch stays when `delete_branch` is False.
+    # commit lists are None when git could not read them. `unpushed_commits` are those on no
+    # remote-tracking branch and not on trunk (none for a done branch); `precious_files` and
+    # `rebuildable_ignored` are its ignored paths, which `git worktree remove` deletes too
+    # (both empty for a folder rm refuses whatever happens, None when git could not read
+    # them). `worktree.folder_verdict` is judged with all of these. `branch_kept_because`
+    # says why the branch stays when `delete_branch` is False.
     worktree: Worktree
     uncommitted_files: list[str] | None
     unmerged_commits: list[str] | None
+    unpushed_commits: list[str] | None = Field(default_factory=list)
+    precious_files: list[PreciousFile] | None = Field(default_factory=list)
+    rebuildable_ignored: list[str] | None = Field(default_factory=list)
     delete_branch: bool
     branch_kept_because: str | None = None
     live_owners: list[Owner]

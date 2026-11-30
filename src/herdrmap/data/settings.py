@@ -38,9 +38,19 @@ def read_settings(path: Path | None = None) -> Settings:
         logger.warning(f"config {settings_path} is not valid, using defaults: {e}")
         return Settings()
     app_folder = settings.app_worktree_folder
+    trunks = {path.expanduser(): branch for path, branch in settings.worktree_trunks.items()}
+    relative = [str(path) for path in trunks if not path.is_absolute()]
+    if relative:
+        logger.warning(
+            f"config {settings_path}: worktree_trunks keys must be absolute or start with ~,"
+            f" ignoring {', '.join(relative)}"
+        )
     return settings.model_copy(
         update={
             "worktree_roots": [root.expanduser() for root in settings.worktree_roots],
             "app_worktree_folder": app_folder.expanduser() if app_folder is not None else None,
+            "worktree_trunks": {
+                path: branch for path, branch in trunks.items() if path.is_absolute()
+            },
         }
     )

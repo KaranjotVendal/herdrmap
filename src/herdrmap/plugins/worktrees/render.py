@@ -5,7 +5,7 @@ from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
 
-from herdrmap.plugins.worktrees.models import MergedBy, RemovalPlan, Worktree
+from herdrmap.plugins.worktrees.models import MergedBy, RemovalPlan, TrunkSource, Worktree
 from herdrmap.utils.config import TEXT_COLUMN_MAX_CELLS
 from herdrmap.utils.text import aligned_rows, fit_cells, terminal_safe
 
@@ -24,6 +24,10 @@ _SECONDS_PER_MINUTE = 60
 _SECONDS_PER_HOUR = 3600
 _SECONDS_PER_DAY = 86400
 _FETCH_SUGGESTION = "(run herdrmap worktree ls --fetch)"
+_TRUNK_REASONS = {
+    TrunkSource.TRACKED: "most branches track it",
+    TrunkSource.SETTING: "set in config",
+}
 _MERGED_TEXT = {
     MergedBy.GIT: "yes",
     MergedBy.SQUASH: "squashed",
@@ -260,10 +264,18 @@ def _prune_hint(repository: Worktree, missing: int, path: Path) -> str | None:
     )
 
 
+def _trunk_line(repository: Worktree) -> str | None:
+    # Only for a trunk that is not the default branch.
+    reason = _TRUNK_REASONS.get(repository.trunk_source) if repository.trunk_source else None
+    if reason is None or repository.trunk is None or repository.trunk == repository.default_branch:
+        return None
+    return f"{repository.repo}: trunk is {repository.trunk_shown_as or repository.trunk} ({reason})"
+
+
 def repository_hints(worktrees: list[Worktree], now: datetime) -> list[str]:
-    # One line per repository, in listing order, for a fetch this run that failed and for
+    # One line per repository, in listing order, for a fetch this run that failed, for
     # worktree folders git still lists but that are gone (the command runs in the main
-    # worktree); then the freshness lines for the repositories whose picture of the default
+    # worktree) and for a trunk that is not the default branch; then the freshness lines for the repositories whose picture of the default
     # branch is older than STALE_CHECK_SECONDS (or never fetched). Each line is terminal_safe.
     by_repository: dict[Path, list[Worktree]] = {}
     for worktree in worktrees:
@@ -280,6 +292,7 @@ def repository_hints(worktrees: list[Worktree], now: datetime) -> list[str]:
             for hint in (
                 _fetch_failure(first),
                 _prune_hint(first, missing, path),
+                _trunk_line(first),
             )
             if hint is not None
         )

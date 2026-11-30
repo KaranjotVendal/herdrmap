@@ -56,5 +56,20 @@ def add_origin(repository: Path, parent: Path) -> Path:
     return origin
 
 
+def push_branch(repository: Path, branch: str, commits: int) -> None:
+    # A branch off main with `commits` commits of its own, pushed to origin with -u (so it
+    # tracks its own copy); main is checked out again.
+    git(repository, "checkout", "-q", "-b", branch, "main")
+    for number in range(commits):
+        commit(repository, f"{branch}-{number}.txt", f"{branch} {number}")
+    git(repository, "push", "-q", "-u", "origin", branch)
+    git(repository, "checkout", "-q", "main")
+
+
+def track(repository: Path, branch: str, upstream: str) -> None:
+    # A new local branch at `upstream`, tracking it.
+    git(repository, "branch", "-q", "--track", branch, upstream)
+
+
 def branches(repository: Path) -> list[str]:
     return git(repository, "branch", "--format=%(refname:short)").split()

@@ -517,7 +517,8 @@ elsewhere):
   "worktree_roots": ["~/code", "~/work"],
   "scan_app_worktree_folder": true,
   "app_worktree_folder": null,
-  "worktree_fetch": false
+  "worktree_fetch": false,
+  "worktree_trunks": {"~/code/acme-shop": "origin/release-2"}
 }
 ```
 
@@ -526,6 +527,10 @@ for none. `worktree_roots` are folders the worktree plugin also scans. The plugi
 the Herdr app's worktree folder (see Worktrees); `"scan_app_worktree_folder": false` turns
 that off and `app_worktree_folder` names a folder to use instead of the app's.
 `"worktree_fetch": true` makes `worktree ls` fetch by default (see Fetching below).
+`worktree_trunks` sets a repository's trunk (see Worktrees): the key is the repository's main
+worktree folder, which must be absolute or start with `~` (other keys are ignored with one
+warning), the value a branch, as `origin/release-2` or `release-2` (`origin/release-2`
+falls back to the local `release-2` until origin's is fetched).
 herdrmap never writes this file.
 
 ### Writing a plugin
@@ -573,6 +578,7 @@ acme-shop  new-filters    -         0      2      squashed  -     /home/dev/acme
 acme-shop  old-cart       -         -      -      no        -     /home/dev/acme-shop-cart  (missing)
 
 acme-shop: 1 worktree folder is gone; run: git -C /home/dev/acme-shop worktree prune
+acme-shop: trunk is origin/release-2 (most branches track it)
 acme-shop: checked against origin/main 3h ago (run herdrmap worktree ls --fetch)
 ```
 
@@ -593,6 +599,18 @@ acme-shop: checked against origin/main 3h ago (run herdrmap worktree ls --fetch)
   first (`origin/main`, or `main` without a remote), and `merged_into` the ref a merged
   branch matched.
 - AHEAD counts the commits that are not on the default branch.
+- Each repository also has a **trunk**, the branch its work is based on, which can differ
+  from the default branch (branches cut from a long-lived `release-2` while `main` is far
+  behind). It is the branch set in `worktree_trunks` (see Configuration); else the
+  remote-tracking branch that the most local branches track, counting only branches that
+  track a branch with another name than their own (a branch pushed with `-u` tracks its own
+  copy, which says nothing about its base) and needing at least 2 of them (a tie with the
+  default branch goes to the default branch, other ties to the first by name); else the
+  default branch. It is read from the upstreams git already stores, in the same refs read,
+  and compared the way the default branch is (its newest local and remote-tracking refs).
+  A configured branch that does not exist gives one warning and the worked-out trunk is used.
+  The table is unchanged; a line under it names a trunk that is not the default branch:
+  `acme-shop: trunk is origin/release-2 (most branches track it)`, or `(set in config)`.
 - MERGED is `yes` when the branch tip (read as `refs/heads/<branch>`, so a same-named tag
   never stands in for it) is on the default branch. Otherwise herdrmap compares patch-ids
   (`git patch-id --stable`) with the default branch's commits since the merge base:
@@ -643,7 +661,11 @@ acme-shop: checked against origin/main 3h ago (run herdrmap worktree ls --fetch)
   repository's last fetch as an ISO time, or null), `has_remote`, `fetched` (true or false
   when this run fetched the repository, null when it did not try) and `fetch_error` (the
   short reason a fetch failed, else null) and `fetch_skipped` (`"recent"` when it was not
-  fetched because it was fetched in the last 15 minutes, else null). Counts are null when they could not be read. The
+  fetched because it was fetched in the last 15 minutes, else null), `trunk` (the trunk's
+  branch name), `trunk_source` (`setting`, `tracked` or `default`), `trunk_compared_to`
+  and `ahead_of_trunk` (as `compared_to` and `ahead`, against the trunk; equal to them when
+  the trunk is the default branch). `default_branch`, `compared_to`, `ahead`, `merged` and
+  the other keys keep comparing with the default branch. Counts are null when they could not be read. The
   hints are text only. The version stays 1: the new keys and `merged_by` values are additive,
   and no key changed meaning or went away.
 
@@ -658,7 +680,10 @@ only write `worktree ls` makes, and it is narrow:
 
 - Only the remotes the default branch is compared with (the remote the local default branch
   pulls from and origin, each when its remote-tracking branch exists and shares history), and
-  only the default branch:
+  only the default branch, then the trunk when it is not the default branch (its own fetch
+  after the default branch's, from the trunk's remotes, with the same flags; a configured
+  `<remote>/<branch>` is fetched from that remote even before you have its remote-tracking
+  branch; a trunk deleted on the remote is not a failure):
   `git --git-dir <repo> fetch --no-tags --no-recurse-submodules --no-prune --no-write-fetch-head --no-auto-maintenance --no-write-commit-graph --refmap= <remote> +refs/heads/<default>:refs/remotes/<remote>/<default>`.
   No tags, no prune, no other branch, no maintenance; local branches, the index and working
   trees are never touched. Your `FETCH_HEAD` is never written, not even by a failed fetch
@@ -708,8 +733,9 @@ working in the repository is never blocked.
    stops there without fetching.
 2. Otherwise refreshes the worktree's repository, and only that one: the same narrow fetch as
    `worktree ls --fetch` (same flags, never interactive, no tags, no prune, never writes
-   `FETCH_HEAD`) of the default branch, then of the worktree branch's own upstream when it has
-   one (an upstream branch already deleted on the remote is fine). It has 20 seconds, is not
+   `FETCH_HEAD`) of the default branch, then of the trunk when it differs, then of the
+   worktree branch's own upstream when it has one (a trunk or upstream branch already deleted
+   on the remote is fine). It has 20 seconds, is not
    skipped when the repository was fetched in the last 15 minutes, and is recorded like any
    herdrmap fetch. So a branch merged on the remote since your last fetch counts as merged.
    On a terminal, stderr shows `Refreshing acme-shop from origin (up to 20s)...` first.

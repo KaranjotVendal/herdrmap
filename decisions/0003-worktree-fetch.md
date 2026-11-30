@@ -105,3 +105,15 @@ The owner changed the default: `worktree ls` no longer fetches unless asked.
 - The plugin still writes to repositories in two places only: `worktree rm` (its refresh,
   `git worktree remove`, `git branch -d`) and `worktree ls` with `--fetch` or the setting.
   Every fetch runs from `fetch.py`.
+
+## Amended 2026-11-30: trunk
+
+- A repository's trunk (task 2 of the worktree verdicts design: `worktree_trunks`, else the
+  branch most local branches track, else the default branch) is fetched too when it is not
+  the default branch: `+refs/heads/<trunk>:refs/remotes/<remote>/<trunk>`, in its own
+  narrow fetch with the same flags after the default branch's, from the trunk's remotes (the
+  same candidates as the default branch's, plus the remote a configured `<remote>/<branch>`
+  names). Its own fetch so that a trunk deleted on the remote cannot fail the default
+  branch's: that is not a failure (as for rm's upstream), and the fetch is recorded once the
+  default branch succeeded. This holds for `worktree ls --fetch` and for `worktree rm`'s
+  refresh. Nothing else changes: still no tags, no prune, no other branch.

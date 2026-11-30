@@ -18,6 +18,7 @@ from herdrmap.plugins.worktrees.fetch_record import FetchRecord, default_fetch_r
 from herdrmap.plugins.worktrees.inventory import (
     WorktreeListings,
     app_worktree_checkouts,
+    configured_trunks,
     describe_scans,
     discover_repositories,
     is_inside,
@@ -83,6 +84,10 @@ class WorktreePlugin:
         self._scan_app_folder = settings.scan_app_worktree_folder
         self._app_folder = settings.app_worktree_folder
         self._fetch_by_default = settings.worktree_fetch
+        # worktree_trunks by the main worktree's resolved path, as git lists it.
+        self._trunks = {
+            path.expanduser().resolve(): branch for path, branch in settings.worktree_trunks.items()
+        }
         self._size_cache_path = size_cache_path
         self._fetch_record_path = fetch_record_path
         self._patch_ids = PatchIdCache(patch_id_cache_path or default_patch_id_cache_path())
@@ -132,7 +137,11 @@ class WorktreePlugin:
             if paths == self._cached_paths and now - self._cached_at < self._contribution_ttl:
                 return self._cached_worktrees
         scans = scan_repositories(
-            common_dirs, terminals, listings=listings, history=self._commit_facts
+            common_dirs,
+            terminals,
+            listings=listings,
+            history=self._commit_facts,
+            trunks_by_common=configured_trunks(common_dirs, self._trunks, listings),
         )
         worktrees = describe_scans(
             scans, owned_only=True, patch_ids=self._patch_ids, commit_facts=self._commit_facts
@@ -161,6 +170,7 @@ class WorktreePlugin:
             ),
             gh_binary=self._gh_binary,
             fetch_by_default=self._fetch_by_default,
+            trunks=self._trunks,
         )
 
 

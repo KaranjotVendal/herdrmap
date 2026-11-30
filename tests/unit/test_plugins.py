@@ -153,10 +153,19 @@ def test_a_broken_plugin_is_skipped_with_a_warning(target: object) -> None:
             Settings(plugins=["worktree"], worktree_roots=[Path("/home/dev/code")]),
         ),
         ('{"worktree_fetch": true}', Settings(worktree_fetch=True)),
+        (
+            '{"worktree_trunks": {"~/acme-shop": "origin/release-2", "/srv/acme": "release-2"}}',
+            Settings(
+                worktree_trunks={
+                    Path("/home/dev/acme-shop"): "origin/release-2",
+                    Path("/srv/acme"): "release-2",
+                }
+            ),
+        ),
         ("not json", Settings()),
         ('{"plugins": "worktree"}', Settings()),
     ],
-    ids=["missing", "valid", "fetch-turned-on", "invalid-json", "wrong-shape"],
+    ids=["missing", "valid", "fetch-turned-on", "trunks", "invalid-json", "wrong-shape"],
 )
 def test_settings_come_from_the_config_file_named_by_the_environment(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, content: str | None, expected: Settings
@@ -165,8 +174,41 @@ def test_settings_come_from_the_config_file_named_by_the_environment(
     if content is not None:
         config.write_text(content)
     monkeypatch.setenv(CONFIG_ENV, str(config))
+    monkeypatch.setenv("HOME", "/home/dev")
 
     assert read_settings() == expected
+
+
+def test_relative_worktree_trunk_keys_are_ignored_with_one_warning(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    config = tmp_path / "herdrmap-config.json"
+    config.write_text(
+        json.dumps(
+            {
+                "worktree_trunks": {
+                    "acme-shop": "release-2",
+                    "code/acme-cart": "release-2",
+                    "/home/dev/acme-shop": "origin/release-2",
+                }
+            }
+        )
+    )
+    monkeypatch.setenv(CONFIG_ENV, str(config))
+    handler = _recording("herdrmap.data.settings")
+    try:
+        settings = read_settings()
+    finally:
+        logging.getLogger("herdrmap.data.settings").removeHandler(handler)
+
+    assert settings.worktree_trunks == {Path("/home/dev/acme-shop"): "origin/release-2"}
+    warnings = [
+        record.getMessage() for record in handler.records if record.levelno == logging.WARNING
+    ]
+    assert warnings == [
+        f"config {config}: worktree_trunks keys must be absolute or start with ~, ignoring "
+        "acme-shop, code/acme-cart"
+    ]
 
 
 _TERMINALS = [

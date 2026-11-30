@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import sys
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import NoReturn
@@ -67,9 +67,9 @@ def _announce_refresh(repo: str) -> Callable[[list[str]], None]:
     return announce
 
 
-def _refresh(worktree: Worktree, record: FetchRecord) -> None:
+def _refresh(worktree: Worktree, record: FetchRecord, trunks: Mapping[Path, str] | None) -> None:
     # A failed refresh is one line on stderr; the removal then goes on from local data.
-    failure = refresh_before_removal(worktree, record, _announce_refresh(worktree.repo))
+    failure = refresh_before_removal(worktree, record, _announce_refresh(worktree.repo), trunks)
     if failure is None:
         return
     typer.echo(
@@ -150,8 +150,10 @@ def create_command_group(
     fetch_record: Callable[[], FetchRecord] = FetchRecord,
     fetch_by_default: bool = False,
     commit_facts: Callable[[], CommitFactCache] = CommitFactCache,
+    trunks: Mapping[Path, str] | None = None,
 ) -> typer.Typer:
-    """`herdrmap worktree ls` and `herdrmap worktree rm`."""
+    """`herdrmap worktree ls` and `herdrmap worktree rm`. `trunks` is the worktree_trunks
+    setting (by main worktree path, resolved)."""
     group = typer.Typer(no_args_is_help=True, help="List and safely remove git worktrees.")
 
     @group.command("ls")
@@ -185,6 +187,7 @@ def create_command_group(
             announce_fetch=_announce_fetch,
             fetch_record=fetch_record(),
             commit_facts=commit_facts(),
+            trunks=trunks,
         )
         worktrees = [worktree for worktree in everything if worktree.orphan or not orphans]
         if as_json:
@@ -212,12 +215,14 @@ def create_command_group(
     ) -> None:
         """Remove one worktree after showing what would be lost and asking y/N."""
         terminals = _terminals(context)
-        plan = _plan_or_fail(plan_removal(path, terminals, roots(), checkouts(), patch_ids()), path)
+        plan = _plan_or_fail(
+            plan_removal(path, terminals, roots(), checkouts(), patch_ids(), trunks), path
+        )
         # Fetch only when the removal could go ahead, then decide again on the refreshed refs.
         if not no_fetch and plan.refusal not in _ALWAYS_REFUSED:
-            _refresh(plan.worktree, fetch_record())
+            _refresh(plan.worktree, fetch_record(), trunks)
             plan = _plan_or_fail(
-                plan_removal(path, terminals, roots(), checkouts(), patch_ids()), path
+                plan_removal(path, terminals, roots(), checkouts(), patch_ids(), trunks), path
             )
         typer.echo(removal_summary(plan))
         _refuse_when_unsafe(plan, force=force)

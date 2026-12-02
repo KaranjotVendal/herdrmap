@@ -17,6 +17,7 @@ from herdrmap.core.models import (
     NeedsYouReason,
     PluginContribution,
     Project,
+    ProjectFolder,
     ProjectPlace,
     Session,
     SessionRole,
@@ -35,6 +36,7 @@ from herdrmap.utils.config import (
     SESSIONS_WORKSET_RELATIVE_PATH,
     STREAM_NAME_PREFIX,
     WORKSET_RELATIVE_PATH,
+    WORKTREES_FOLDER_SUFFIX,
 )
 from herdrmap.utils.logging import initialise_logger
 
@@ -132,17 +134,17 @@ def _is_one_folder_name(name: str) -> bool:
 
 
 class _WorksetReader:
-    # Reads for one map build: each folder's main folder (the folder itself outside git) and
-    # each workset file at most once, however many sessions share them. These are small file
-    # reads on the calling thread with no time limit, an accepted risk (as for the docs/streams
-    # read before), unlike git commands, which run on the worker pool with a timeout.
+    # Reads for one map build: each folder's main folder (None outside git) and each workset
+    # file at most once, however many sessions share them. These are small file reads on the
+    # calling thread with no time limit, an accepted risk (as for the docs/streams read
+    # before), unlike git commands, which run on the worker pool with a timeout.
     def __init__(self) -> None:
-        self._main_folders: dict[Path, Path] = {}
+        self._main_folders: dict[Path, Path | None] = {}
         self._worksets: dict[Path, Workset | None] = {}
 
-    def main_folder(self, folder: Path) -> Path:
+    def main_folder(self, folder: Path) -> Path | None:
         if folder not in self._main_folders:
-            self._main_folders[folder] = main_folder(folder) or folder
+            self._main_folders[folder] = main_folder(folder)
         return self._main_folders[folder]
 
     def workset(self, path: Path) -> Workset | None:
@@ -152,12 +154,13 @@ class _WorksetReader:
 
 
 def _workset_places(
-    terminal: Terminal, root: Terminal, role: SessionRole, reader: _WorksetReader
+    terminal: Terminal, root: Terminal | None, role: SessionRole | None, reader: _WorksetReader
 ) -> list[tuple[Path, Path]]:
     # Each workset file to read, in order, with the folder a thread found there belongs to:
     # a live local agent session's <main folder>/.sessions/<name>/workset.md, then, for a
-    # stream, docs/streams/<name without "stream-">/workset.md under its project root's folder
-    # and its own (the same folder for a root). Folders on another machine are not read, and
+    # stream, docs/streams/<name without "stream-">/workset.md under its coordinator's folder
+    # (ProjectPlace.coordinator) and its own (the same folder for a coordinator). Without a
+    # role (before places are known) only the .sessions workset. Folders on another machine are not read, and
     # a name that would read outside its folder is refused.
     if terminal.name is None:
         return []
@@ -167,11 +170,11 @@ def _workset_places(
         and is_live_agent_session(terminal)
         and _is_one_folder_name(terminal.name)
     ):
-        sessions_folder = reader.main_folder(terminal.cwd)
+        sessions_folder = reader.main_folder(terminal.cwd) or terminal.cwd
         relative_path = SESSIONS_WORKSET_RELATIVE_PATH.format(name=terminal.name)
         places.append((sessions_folder / relative_path, sessions_folder))
     stream_folder_name = terminal.name.removeprefix(STREAM_NAME_PREFIX)
-    if role is SessionRole.STREAM and _is_one_folder_name(stream_folder_name):
+    if root is not None and role is SessionRole.STREAM and _is_one_folder_name(stream_folder_name):
         relative_path = WORKSET_RELATIVE_PATH.format(stream=stream_folder_name)
         folders: list[Path] = []
         for candidate in (root, terminal):
@@ -182,7 +185,7 @@ def _workset_places(
 
 
 def _session_workset(
-    terminal: Terminal, root: Terminal, role: SessionRole, reader: _WorksetReader
+    terminal: Terminal, root: Terminal | None, role: SessionRole | None, reader: _WorksetReader
 ) -> FoundWorkset | None:
     # The session's goal, Inbox thread and workset parent, each from the first workset (in
     # _workset_places order) that has it, so they may come from different files. A thread's
@@ -239,20 +242,33 @@ def plugin_contributions(
     return contributions
 
 
-def _depth_of(address: str, places: dict[str, ProjectPlace]) -> int:
-    depth = 0
-    parent = places[address].parent
-    while parent is not None:
-        depth += 1
-        parent = places[parent].parent
-    return depth
+def _worktrees_sibling(folder: Path) -> Path | None:
+    # The folder a "<name>-worktrees" folder at or above `folder` keeps worktrees for: its
+    # sibling <name> (the nearest such folder wins); None without one.
+    for candidate in (folder, *folder.parents):
+        name = candidate.name
+        if name.endswith(WORKTREES_FOLDER_SUFFIX) and name != WORKTREES_FOLDER_SUFFIX:
+            return candidate.with_name(name.removesuffix(WORKTREES_FOLDER_SUFFIX))
+    return None
+
+
+def _project_folder(terminal: Terminal, reader: _WorksetReader) -> ProjectFolder:
+    # The folder a session's project is grouped by: on this machine, its repository's main
+    # folder (so a worktree counts toward its repository); outside git or on another machine,
+    # the sibling of a "-worktrees" folder above it, else its own folder.
+    if terminal.machine is None:
+        main = reader.main_folder(terminal.cwd)
+        if main is not None:
+            return ProjectFolder(path=main)
+    path = _worktrees_sibling(terminal.cwd) or terminal.cwd
+    return ProjectFolder(machine=terminal.machine, path=path)
 
 
 def thread_link(
     terminal: Terminal, root: Terminal, found: FoundWorkset | None
 ) -> tuple[str | None, str | None]:
     # The session's Inbox thread and the folder it belongs to: a herdrmap link (label) first,
-    # then the workset's "Inbox thread:" line. A linked thread's folder is the orchestrator's
+    # then the workset's "Inbox thread:" line. A linked thread's folder is its coordinator's
     # (root) folder, else the session's own, whichever is on this machine (as the docs/streams
     # worksets are read). A workset thread's folder is the folder whose workset named it: the
     # main folder for a .sessions workset, the root's or own folder for docs/streams. So the
@@ -272,7 +288,6 @@ def _session(
     terminal: Terminal,
     place: ProjectPlace,
     *,
-    depth: int,
     facts: _FolderFacts | None,
     found: FoundWorkset | None,
     thread: tuple[str | None, str | None],
@@ -290,7 +305,7 @@ def _session(
         state=terminal.state,
         role=place.role,
         parent=place.parent,
-        depth=depth,
+        depth=place.depth,
         branch=facts.branch if facts is not None else None,
         goal=found.goal if found is not None else None,
         inbox_thread=thread[0],
@@ -303,10 +318,10 @@ def _session(
     )
 
 
-def _tree_order(root: str, children: dict[str, list[str]]) -> list[str]:
-    # The root, then each child followed by its own subtree, children in the host's order.
+def _tree_order(tops: list[str], children: dict[str, list[str]]) -> list[str]:
+    # Each top, then each child followed by its own subtree, children in the host's order.
     ordered: list[str] = []
-    pending = [root]
+    pending = list(reversed(tops))
     while pending:
         address = pending.pop()
         ordered.append(address)
@@ -315,17 +330,27 @@ def _tree_order(root: str, children: dict[str, list[str]]) -> list[str]:
 
 
 @dataclass(frozen=True)
+class _ArrangedProject:
+    label: str
+    root: str
+    folder: ProjectFolder
+    addresses: list[str]
+
+
+@dataclass(frozen=True)
 class _Arrangement:
-    # Where each included session goes: each project (label, root, sessions in tree order) in
-    # the host's order of its orchestrator, then standalone and other sessions, by address.
-    projects: list[tuple[str, str, list[str]]]
+    # Where each included session goes: the home bases, each project (sessions in tree order)
+    # in the host's order of its root, then standalone and other sessions, in the host's order.
+    home_bases: list[str]
+    projects: list[_ArrangedProject]
     standalone: list[str]
     other: list[str]
 
     def live_agent_addresses(self) -> list[str]:
-        # Projects and the standalone list hold exactly the live agent sessions.
+        # Home bases, projects and the standalone list hold exactly the live agent sessions.
         return [
-            *(address for _, _, addresses in self.projects for address in addresses),
+            *self.home_bases,
+            *(address for project in self.projects for address in project.addresses),
             *self.standalone,
         ]
 
@@ -333,25 +358,46 @@ class _Arrangement:
 def _arrange(
     terminals: list[Terminal], places: dict[str, ProjectPlace], *, include_other: bool
 ) -> _Arrangement:
-    children: dict[str, list[str]] = {}
+    members: dict[ProjectFolder, list[str]] = {}
     for terminal in terminals:
-        parent = places[terminal.address].parent
-        if parent is not None:
-            children.setdefault(parent, []).append(terminal.address)
-    return _Arrangement(
-        projects=[
-            (
-                places[terminal.address].project,
-                terminal.address,
-                _tree_order(terminal.address, children),
+        folder = places[terminal.address].project
+        if folder is not None:
+            members.setdefault(folder, []).append(terminal.address)
+    projects: list[_ArrangedProject] = []
+    for terminal in terminals:
+        place = places[terminal.address]
+        if place.project is None or place.project_root != terminal.address:
+            continue
+        addresses = members[place.project]
+        in_project = set(addresses)
+        children: dict[str, list[str]] = {}
+        tops: list[str] = []
+        for address in addresses:
+            parent = places[address].parent
+            if parent is not None and parent in in_project:
+                children.setdefault(parent, []).append(address)
+            else:
+                tops.append(address)
+        projects.append(
+            _ArrangedProject(
+                label=place.project_label or "",
+                root=terminal.address,
+                folder=place.project,
+                addresses=_tree_order(tops, children),
             )
+        )
+    return _Arrangement(
+        home_bases=[
+            terminal.address
             for terminal in terminals
-            if places[terminal.address].role is SessionRole.ORCHESTRATOR
+            if places[terminal.address].role is SessionRole.HOME_BASE
         ],
+        projects=projects,
         standalone=[
             terminal.address
             for terminal in terminals
             if places[terminal.address].role is SessionRole.STANDALONE
+            and places[terminal.address].project is None
             and is_live_agent_session(terminal)
         ],
         other=[
@@ -359,6 +405,13 @@ def _arrange(
             for terminal in terminals
             if include_other and not is_live_agent_session(terminal)
         ],
+    )
+
+
+def _is_sessions_workset_read(terminal: Terminal) -> bool:
+    # Whose .sessions workset is read: every live agent session on this machine with a name.
+    return (
+        terminal.machine is None and terminal.name is not None and is_live_agent_session(terminal)
     )
 
 
@@ -371,23 +424,37 @@ def _build_map(
     check_folders: bool,
     attention_source: AttentionSource | None,
 ) -> HerdMap:
-    # Goals and thread links come from labels and worksets first; then every folder's git facts
-    # and (given a source) the attention of those links are read at the same time, and each
-    # session is built once from them.
-    places = map_projects(terminals)
+    # The .sessions worksets first (their "Parent:" names can set parents) and each live agent
+    # session's project folder, then places; then the rest of each session's workset (the
+    # docs/streams fallback needs its role and coordinator) and thread link; then every
+    # folder's git facts and (given a source) the attention of those links are read at the
+    # same time, and each session is built once from them.
+    workset_reader = _WorksetReader()
+    workset_parents: dict[str, str] = {}
+    for terminal in terminals:
+        if not _is_sessions_workset_read(terminal):
+            continue
+        early = _session_workset(terminal, None, None, workset_reader)
+        if early is not None and early.workset_parent is not None:
+            workset_parents[terminal.address] = early.workset_parent
+    folders = {
+        terminal.address: _project_folder(terminal, workset_reader)
+        for terminal in terminals
+        if is_live_agent_session(terminal)
+    }
+    places = map_projects(terminals, folders, workset_parents)
     by_address = {terminal.address: terminal for terminal in terminals}
     included = [
         terminal for terminal in terminals if include_other or is_live_agent_session(terminal)
     ]
-    workset_reader = _WorksetReader()
     worksets_by_address: dict[str, FoundWorkset | None] = {}
     thread_links_by_address: dict[str, tuple[str | None, str | None]] = {}
     for terminal in included:
         place = places[terminal.address]
-        root = by_address[place.project_root]
-        found = _session_workset(terminal, root, place.role, workset_reader)
+        coordinator = by_address[place.coordinator]
+        found = _session_workset(terminal, coordinator, place.role, workset_reader)
         worksets_by_address[terminal.address] = found
-        thread_links_by_address[terminal.address] = thread_link(terminal, root, found)
+        thread_links_by_address[terminal.address] = thread_link(terminal, coordinator, found)
     arrangement = _arrange(terminals, places, include_other=include_other)
     links = [
         ThreadLink(thread_id=thread_id, folder=Path(folder))
@@ -406,7 +473,6 @@ def _build_map(
         terminal.address: _session(
             terminal,
             places[terminal.address],
-            depth=_depth_of(terminal.address, places),
             facts=facts[terminal.cwd] if _is_read(terminal) else None,
             found=worksets_by_address[terminal.address],
             thread=thread_links_by_address[terminal.address],
@@ -414,17 +480,24 @@ def _build_map(
         )
         for terminal in included
     }
+    home_bases = [sessions[address] for address in arrangement.home_bases]
     projects = [
-        Project(label=label, root=root, sessions=[sessions[address] for address in addresses])
-        for label, root, addresses in arrangement.projects
+        Project(
+            label=project.label,
+            root=project.root,
+            sessions=[sessions[address] for address in project.addresses],
+            folder=str(project.folder.path),
+            machine=project.folder.machine,
+        )
+        for project in arrangement.projects
     ]
     standalone = [sessions[address] for address in arrangement.standalone]
     other = [sessions[address] for address in arrangement.other]
     logger.debug(
-        f"map built projects={len(projects)} standalone={len(standalone)} other={len(other)} "
-        f"folders_read={len(facts)}"
+        f"map built home_bases={len(home_bases)} projects={len(projects)} "
+        f"standalone={len(standalone)} other={len(other)} folders_read={len(facts)}"
     )
-    herd_map = HerdMap(projects=projects, standalone=standalone, other=other)
+    herd_map = HerdMap(home_bases=home_bases, projects=projects, standalone=standalone, other=other)
     return _apply_attention(herd_map, attention) if attention else herd_map
 
 
@@ -436,8 +509,8 @@ def build_map(
     contributions: dict[str, PluginContribution] | None = None,
     check_folders: bool = False,
 ) -> HerdMap:
-    # Projects (an orchestrator and its streams) in the host's order of their orchestrators,
-    # then standalone agent sessions, then (with include_other) every other terminal. With
+    # Home bases, then projects (the sessions of one folder) in the host's order of their
+    # roots, then standalone agent sessions, then (with include_other) every other terminal. With
     # check_folders (map and show, where the result is shown), each session's folder problem.
     # Each distinct local folder of a live agent session is read once, folders concurrently.
     return _build_map(
@@ -452,7 +525,7 @@ def build_map(
 
 def _all_sessions(herd_map: HerdMap) -> list[Session]:
     project_sessions = [session for project in herd_map.projects for session in project.sessions]
-    return [*project_sessions, *herd_map.standalone, *herd_map.other]
+    return [*herd_map.home_bases, *project_sessions, *herd_map.standalone, *herd_map.other]
 
 
 def _project_of(herd_map: HerdMap, address: str) -> Project | None:
@@ -466,23 +539,50 @@ def _project_of(herd_map: HerdMap, address: str) -> Project | None:
     )
 
 
+def _folder_selector(project: Project) -> str:
+    # How a project is picked by its folder: the path on this machine, "<machine>:<path>" on
+    # another.
+    return project.folder if project.machine is None else f"{project.machine}:{project.folder}"
+
+
+def _project_candidate(project: Project) -> str:
+    return f"{project.label} (root {project.root}, folder {_folder_selector(project)})"
+
+
+def _one_project(selector: str, matching: list[Project]) -> Project | None:
+    if len(matching) > 1:
+        raise AmbiguousSelectorError(
+            selector, [_project_candidate(project) for project in matching]
+        )
+    return matching[0] if matching else None
+
+
 def select(herd_map: HerdMap, selector: str, *, projects: bool = True) -> Project | Session:
-    # A session address first (addresses are unique), then (with `projects`) a project label,
-    # then an exact session name. A label shared by several projects, or a name shared by
-    # several sessions, is ambiguous rather than a guess.
+    # A session address first (addresses are unique), then (with `projects`) a project
+    # folder ("<path>", or "<machine>:<path>" on another machine; a bare path that two
+    # machines share is ambiguous), then a project label, then an exact session name. A label
+    # shared by several projects, or a name shared by several sessions, is ambiguous rather
+    # than a guess; the candidates name each project's folder, so it can be picked by that.
     sessions = _all_sessions(herd_map)
     by_address = next((session for session in sessions if session.address == selector), None)
     if by_address is not None:
         return by_address
-    labelled = (
-        [project for project in herd_map.projects if project.label == selector] if projects else []
-    )
-    if len(labelled) > 1:
-        raise AmbiguousSelectorError(
-            selector, [f"{project.label} (root {project.root})" for project in labelled]
+    if projects:
+        by_folder = _one_project(
+            selector,
+            [
+                project
+                for project in herd_map.projects
+                if selector in {_folder_selector(project), project.folder}
+            ],
         )
-    if labelled:
-        return labelled[0]
+        if by_folder is not None:
+            return by_folder
+        labelled = _one_project(
+            selector, [project for project in herd_map.projects if project.label == selector]
+        )
+        if labelled is not None:
+            return labelled
     named = [session for session in sessions if session.name == selector]
     if len(named) > 1:
         raise AmbiguousSelectorError(
@@ -490,7 +590,9 @@ def select(herd_map: HerdMap, selector: str, *, projects: bool = True) -> Projec
         )
     if named:
         return named[0]
-    raise SelectorNotFoundError(f"no project label, session address or session name {selector!r}")
+    raise SelectorNotFoundError(
+        f"no project folder or label, session address or session name {selector!r}"
+    )
 
 
 def thread_links(herd_map: HerdMap) -> list[ThreadLink]:
@@ -503,8 +605,9 @@ def thread_links(herd_map: HerdMap) -> list[ThreadLink]:
 
 
 def _live_agent_sessions(herd_map: HerdMap) -> list[Session]:
-    # Projects and the standalone list hold exactly the live agent sessions.
+    # Home bases, projects and the standalone list hold exactly the live agent sessions.
     return [
+        *herd_map.home_bases,
         *(session for project in herd_map.projects for session in project.sessions),
         *herd_map.standalone,
     ]
@@ -540,6 +643,7 @@ def _apply_attention(herd_map: HerdMap, attention: dict[str, Attention]) -> Herd
     # The map with each linked live agent session's thread attention and needs-you reason.
     return herd_map.model_copy(
         update={
+            "home_bases": [_with_attention(session, attention) for session in herd_map.home_bases],
             "projects": [
                 project.model_copy(
                     update={

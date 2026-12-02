@@ -2,7 +2,14 @@ from __future__ import annotations
 
 from pathlib import PurePosixPath
 
-from herdrmap.core.models import AgentStatus, ProjectPlace, SessionRole, Terminal, TerminalState
+from herdrmap.core.models import (
+    AgentStatus,
+    ProjectFolder,
+    ProjectPlace,
+    SessionRole,
+    Terminal,
+    TerminalState,
+)
 from herdrmap.utils.config import AGENT_INTERPRETERS, KNOWN_AGENT_ENTRY_POINTS, KNOWN_AGENT_NAMES
 from herdrmap.utils.logging import initialise_logger
 
@@ -11,6 +18,10 @@ logger = initialise_logger(__name__)
 _OPTION_PREFIX = "-"
 # (terminal address, name) pairs whose link by name was already reported as ambiguous.
 _reported_ambiguous_names: set[tuple[str, str]] = set()
+# (terminal address, name) pairs whose workset parent name was already reported as ambiguous.
+_reported_ambiguous_workset_parents: set[tuple[str, str]] = set()
+# The roles whose sessions are grouped into folder projects.
+_PROJECT_ROLES = frozenset({SessionRole.ORCHESTRATOR, SessionRole.STREAM, SessionRole.STANDALONE})
 
 
 def _script_argument(arguments: list[str]) -> str | None:
@@ -97,46 +108,109 @@ def _named_parent(terminal: Terminal, live_agents: set[str]) -> str | None:
     return None
 
 
+def _workset_named_parent(
+    terminal: Terminal, workset_parent: str | None, live_agent_names: dict[str, list[str]]
+) -> str | None:
+    # The session a workset's "Parent:" line names: the one live agent session other than the
+    # terminal itself with that name (a stream may share its name with its orchestrator). None
+    # when no other session has it, and when several do (warned once per run for each
+    # terminal and name).
+    if workset_parent is None:
+        return None
+    candidates = [
+        address
+        for address in live_agent_names.get(workset_parent, [])
+        if address != terminal.address
+    ]
+    if len(candidates) == 1:
+        return candidates[0]
+    if len(candidates) > 1:
+        reported = (terminal.address, workset_parent)
+        if reported not in _reported_ambiguous_workset_parents:
+            _reported_ambiguous_workset_parents.add(reported)
+            logger.warning(
+                f"workset parent ignored terminal={terminal.address} name={workset_parent}: "
+                f"several live agent sessions have it ({', '.join(candidates)})"
+            )
+    return None
+
+
 def effective_parent(terminal: Terminal, live_agents: set[str]) -> str | None:
-    # A herdrmap link wins over the host's own parent while its orchestrator is a live agent
-    # session: first by the name it recorded (_named_parent), else by the address it recorded.
-    # A stale link (gone, finished, not an agent, a name with no single match) falls back to
-    # the host's.
-    named = _named_parent(terminal, live_agents)
+    # The first live agent session (other than the terminal itself) among a herdrmap link
+    # (first by the name it recorded, _named_parent, else by the address it recorded) and the
+    # host's own parent. A stale link (gone, finished, not an agent, a name with no single
+    # match) falls back to the host's parent. The workset's "Parent:" line comes after both
+    # (_live_parents).
+    others = live_agents - {terminal.address}
+    named = _named_parent(terminal, others)
     if named is not None:
         return named
     linked = terminal.linked_parent
-    if linked is None:
+    if linked is not None:
+        if linked in others:
+            return linked
+        logger.debug(
+            f"stale link ignored terminal={terminal.address} linked_parent={linked} "
+            f"host_parent={terminal.parent}"
+        )
+    if terminal.parent is not None and terminal.parent in others:
         return terminal.parent
-    if linked in live_agents:
-        return linked
-    logger.debug(
-        f"stale link ignored terminal={terminal.address} linked_parent={linked} "
-        f"host_parent={terminal.parent}"
-    )
-    return terminal.parent
+    return None
 
 
-def _live_parents(terminals: list[Terminal]) -> dict[str, str]:
-    # Each mapped terminal's parent, when that parent is itself mapped. Only live agent
-    # sessions are mapped. A parent that is gone (or finished, or not an agent session) counts
-    # as no parent: the stream stands alone as the root of its own project rather than being
-    # grouped under a session that no longer coordinates it.
+def _reaches(start: str, target: str, parents: dict[str, str]) -> bool:
+    # Whether walking up the parents from `start` meets `target` (or loops without it).
+    seen: set[str] = set()
+    current: str | None = start
+    while current is not None and current not in seen:
+        if current == target:
+            return True
+        seen.add(current)
+        current = parents.get(current)
+    return False
+
+
+def _live_parents(terminals: list[Terminal], workset_parents: dict[str, str]) -> dict[str, str]:
+    # Each mapped terminal's parent, when it has one: first every link or host parent
+    # (effective_parent), then, for a terminal still without one, the session its workset's
+    # "Parent:" line names, unless that edge would close a cycle with the edges already
+    # resolved (a workset edge never beats a link or host edge). Only live agent sessions are
+    # mapped and only they are parents: a parent that is gone (or finished, or not an agent
+    # session) counts as no parent.
     mapped = {terminal.address for terminal in terminals if is_live_agent_session(terminal)}
-    parents: dict[str, str] = {}
+    live_agent_names: dict[str, list[str]] = {}
     for terminal in terminals:
-        if terminal.address not in mapped:
-            continue
+        if terminal.address in mapped and terminal.name is not None:
+            live_agent_names.setdefault(terminal.name, []).append(terminal.address)
+    live_terminals = [terminal for terminal in terminals if terminal.address in mapped]
+    parents: dict[str, str] = {}
+    for terminal in live_terminals:
         parent = effective_parent(terminal, mapped)
-        if parent is not None and parent != terminal.address and parent in mapped:
+        if parent is not None:
             parents[terminal.address] = parent
+    for terminal in live_terminals:
+        if terminal.address in parents:
+            continue
+        from_workset = _workset_named_parent(
+            terminal, workset_parents.get(terminal.address), live_agent_names
+        )
+        if from_workset is None:
+            continue
+        if _reaches(from_workset, terminal.address, parents):
+            logger.debug(
+                f"workset parent ignored terminal={terminal.address} parent={from_workset}: "
+                "it would make a cycle"
+            )
+            continue
+        parents[terminal.address] = from_workset
     return parents
 
 
 def _without_cycles(parents: dict[str, str], host_order: dict[str, int]) -> dict[str, str]:
-    # A host should never report a cycle, but a chain is walked to its root, so one would loop
-    # forever. Each cycle is cut at the terminal the host lists first, which then roots the
-    # project. Own-parent links are already dropped by _live_parents.
+    # A host should never report a cycle (but a workset Parent line can make one), and a chain
+    # is walked to its top, so one would loop forever. Each cycle is cut at the terminal the
+    # host lists first, which then has no parent. Own-parent links are already dropped by
+    # effective_parent.
     acyclic = dict(parents)
     for start in sorted(acyclic, key=host_order.__getitem__):
         path: list[str] = []
@@ -151,42 +225,138 @@ def _without_cycles(parents: dict[str, str], host_order: dict[str, int]) -> dict
     return acyclic
 
 
-def _root_of(address: str, parents: dict[str, str]) -> str:
-    while address in parents:
-        address = parents[address]
-    return address
+def _folder_of(terminal: Terminal, folders: dict[str, ProjectFolder]) -> ProjectFolder:
+    return folders.get(terminal.address) or ProjectFolder(
+        machine=terminal.machine, path=terminal.cwd
+    )
 
 
-def project_label(root: Terminal) -> str:
-    # The space the root sits in, else its name, else its folder's name, else (a root folder)
-    # its address.
-    if root.place is not None and root.place.space:
-        return root.place.space
-    return root.name or root.cwd.name or root.address
+def project_label(folder: ProjectFolder) -> str:
+    # The folder's name, else (a root folder) its path.
+    return folder.path.name or str(folder.path)
 
 
-def map_projects(terminals: list[Terminal]) -> dict[str, ProjectPlace]:
-    # Every terminal's place, by address. An orchestrator has live children and no live
-    # parent; a stream has a live parent (wherever it sits in the host's window: spaces are
-    # not reliable, parent links are); a view tab is a view; everything else, non-agent
-    # terminals included, is standalone.
-    by_address = {terminal.address: terminal for terminal in terminals}
+def _role(
+    terminal: Terminal,
+    *,
+    parent: str | None,
+    children: list[str],
+    home_bases: set[str],
+) -> SessionRole:
+    # A marked orchestrator is a home base when it started another marked orchestrator, else an
+    # orchestrator (with a parent, without children, or with children elsewhere too).
+    # Unmarked: started by a home base, a one-off that is standalone unless it started
+    # sessions of its own (then an orchestrator); with any other parent a stream; an
+    # orchestrator with children; else standalone.
+    if terminal.marked_orchestrator:
+        if terminal.address in home_bases:
+            return SessionRole.HOME_BASE
+        return SessionRole.ORCHESTRATOR
+    if parent is not None and parent not in home_bases:
+        return SessionRole.STREAM
+    if children:
+        return SessionRole.ORCHESTRATOR
+    return SessionRole.STANDALONE
+
+
+def _project_depth(address: str, parents: dict[str, str], members: set[str]) -> int:
+    # How many of its ancestors are in its project, following parents while they are.
+    depth = 0
+    parent = parents.get(address)
+    while parent is not None and parent in members:
+        depth += 1
+        parent = parents.get(parent)
+    return depth
+
+
+def _coordinator(address: str, parents: dict[str, str], roles: dict[str, SessionRole]) -> str:
+    # The nearest orchestrator or home base at or above the terminal, else its chain's top.
+    current = address
+    while True:
+        if roles.get(current) in {SessionRole.ORCHESTRATOR, SessionRole.HOME_BASE}:
+            return current
+        if current not in parents:
+            return current
+        current = parents[current]
+
+
+def _project_root(
+    members: list[str], parents: dict[str, str], roles: dict[str, SessionRole]
+) -> str:
+    # Its one orchestrator, else its first top (a member whose parent is not a member), in
+    # the host's order (members are in it).
+    orchestrators = [address for address in members if roles[address] is SessionRole.ORCHESTRATOR]
+    if len(orchestrators) == 1:
+        return orchestrators[0]
+    member_set = set(members)
+    return next(address for address in members if parents.get(address) not in member_set)
+
+
+def map_projects(
+    terminals: list[Terminal],
+    folders: dict[str, ProjectFolder] | None = None,
+    workset_parents: dict[str, str] | None = None,
+) -> dict[str, ProjectPlace]:
+    # Every terminal's place, by address. Parents are global (effective_parent, with each
+    # session's workset "Parent:" name by address); roles follow _role; a view tab is a view.
+    # Projects are folders (`folders` by address, as worked out by the caller; a terminal
+    # without one is grouped by its own folder): the orchestrators, streams and standalone
+    # sessions sharing a folder are one project when at least one of them is not standalone.
+    # A lone standalone session (or several sharing a folder) and a home base are in no
+    # project; the tree inside a project uses only parents in that project.
+    folders = folders or {}
     host_order = {terminal.address: position for position, terminal in enumerate(terminals)}
-    parents = _without_cycles(_live_parents(terminals), host_order)
-    has_children = set(parents.values())
+    parents = _without_cycles(_live_parents(terminals, workset_parents or {}), host_order)
+    children: dict[str, list[str]] = {}
+    for child, parent in parents.items():
+        children.setdefault(parent, []).append(child)
+    folder_of = {terminal.address: _folder_of(terminal, folders) for terminal in terminals}
+    by_address = {terminal.address: terminal for terminal in terminals}
+    home_bases = {
+        terminal.address
+        for terminal in terminals
+        if terminal.marked_orchestrator
+        and is_live_agent_session(terminal)
+        and any(
+            by_address[child].marked_orchestrator for child in children.get(terminal.address, [])
+        )
+    }
+    roles: dict[str, SessionRole] = {}
+    for terminal in terminals:
+        if terminal.view_of is not None:
+            roles[terminal.address] = SessionRole.VIEW
+        elif not is_live_agent_session(terminal):
+            roles[terminal.address] = SessionRole.STANDALONE
+        else:
+            roles[terminal.address] = _role(
+                terminal,
+                parent=parents.get(terminal.address),
+                children=children.get(terminal.address, []),
+                home_bases=home_bases,
+            )
+    grouped: dict[ProjectFolder, list[str]] = {}
+    for terminal in terminals:
+        if is_live_agent_session(terminal) and roles[terminal.address] in _PROJECT_ROLES:
+            grouped.setdefault(folder_of[terminal.address], []).append(terminal.address)
+    project_of: dict[str, tuple[ProjectFolder, str]] = {}
+    for folder, members in grouped.items():
+        if all(roles[address] is SessionRole.STANDALONE for address in members):
+            continue
+        root = _project_root(members, parents, roles)
+        project_of.update((address, (folder, root)) for address in members)
+    members_of = {folder: set(members) for folder, members in grouped.items()}
     places: dict[str, ProjectPlace] = {}
     for terminal in terminals:
-        parent = parents.get(terminal.address)
-        if terminal.view_of is not None:
-            role = SessionRole.VIEW
-        elif parent is not None:
-            role = SessionRole.STREAM
-        elif terminal.address in has_children:
-            role = SessionRole.ORCHESTRATOR
-        else:
-            role = SessionRole.STANDALONE
-        root = by_address[_root_of(terminal.address, parents)]
-        places[terminal.address] = ProjectPlace(
-            parent=parent, role=role, project=project_label(root), project_root=root.address
+        address = terminal.address
+        in_project = project_of.get(address)
+        folder, root = in_project if in_project is not None else (None, None)
+        places[address] = ProjectPlace(
+            parent=parents.get(address),
+            role=roles[address],
+            depth=_project_depth(address, parents, members_of[folder]) if folder is not None else 0,
+            coordinator=_coordinator(address, parents, roles),
+            project=folder,
+            project_label=project_label(folder) if folder is not None else None,
+            project_root=root,
         )
     return places

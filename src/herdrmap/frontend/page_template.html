@@ -76,6 +76,9 @@
   .card .badge.warn { color: #f2b84b; border-color: #5a4520; }
   .card .badge.good { color: #6fcf8e; border-color: #24503a; }
   .card.with-badges .title { -webkit-line-clamp: 2; }
+  .card .started-by { margin-top: 4px; color: var(--muted); font-size: 11px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .card.with-started-by .title { -webkit-line-clamp: 2; }
+  .card.with-badges.with-started-by .title { -webkit-line-clamp: 1; }
   .card .bottom {
     margin-top: auto; display: flex; justify-content: space-between; align-items: baseline;
     font-size: 12px;
@@ -164,6 +167,11 @@
     bottom.append(element("span", "setup", setup.join(" · ")));
     if (card.unblocks > 0) bottom.append(element("span", "unblocks", "unblocks " + card.unblocks));
     node.append(top, element("div", "title", card.title));
+    // A parent outside this card's project: a small note instead of a line.
+    if (card.started_by) {
+      node.classList.add("with-started-by");
+      node.append(element("div", "started-by", "started by " + card.started_by));
+    }
     const badges = card.badges || [];
     if (badges.length > 0) {
       node.classList.add("with-badges");
@@ -405,6 +413,12 @@
     drawnWidth = availableWidth();
     const width = drawnWidth;
     const nodes = [];
+    const homeBases = graph ? (graph.home_bases || []) : [];
+    if (homeBases.length > 0) {
+      const grid = element("div", "standalone-grid");
+      homeBases.forEach(card => grid.append(cardNode(card)));
+      nodes.push(element("div", "group-title", "home bases"), grid);
+    }
     if (graph) {
       for (const project of graph.projects) {
         nodes.push(element("div", "group-title", project.label), projectNode(project, width));
@@ -417,7 +431,7 @@
       graph.standalone.forEach(card => grid.append(cardNode(card)));
       root.append(element("div", "group-title", "standalone"), grid);
     }
-    if (graph.projects.length === 0 && !(toggle.checked && graph.standalone.length > 0)) {
+    if (graph.projects.length === 0 && homeBases.length === 0 && !(toggle.checked && graph.standalone.length > 0)) {
       root.append(element("div", "empty", "No projects: no session has started a live agent session."));
     }
   }

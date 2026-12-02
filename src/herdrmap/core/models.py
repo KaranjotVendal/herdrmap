@@ -39,14 +39,18 @@ class TerminalState(StrEnum):
 
 
 class SessionRole(StrEnum):
-    # An orchestrator started live streams and has no live parent of its own; a stream was
-    # started by a live session; a standalone session is neither. A VIEW is a terminal that
+    # A HOME_BASE is a marked orchestrator (marked by its host) that started at least one
+    # other marked orchestrator; it is in no project. An orchestrator is any other marked one
+    # (even with a parent), or has no parent (or a home base as parent) and started live
+    # sessions; a stream has a live parent other than a home base and is not marked; a
+    # standalone session is none of these (a one-off a home base started included). A VIEW is a terminal that
     # only shows another session (Terminal.view_of): never a stream, never a parent. Other
     # terminals that are not live agent sessions (shells, dev servers) are standalone.
     ORCHESTRATOR = "orchestrator"
     STREAM = "stream"
     STANDALONE = "standalone"
     VIEW = "view"
+    HOME_BASE = "home_base"
 
 
 class NeedsYouReason(StrEnum):
@@ -115,6 +119,8 @@ class Terminal(BaseModel, frozen=True):
     view_of: str | None = None
     # Its title and model when the listing already told them (None: ask describe_terminals).
     details: TerminalDetails | None = None
+    # True when the host marks it as an orchestrator (the adapter decides how).
+    marked_orchestrator: bool = False
 
 
 class Workset(BaseModel, frozen=True):
@@ -152,19 +158,34 @@ class Attention(BaseModel, frozen=True):
         return self.open_questions > 0 or self.actions > 0
 
 
+class ProjectFolder(BaseModel, frozen=True):
+    # The folder a project is grouped by: a path on this machine (machine None) or on another
+    # machine, so equal paths on two machines are two folders.
+    machine: str | None = None
+    path: Path
+
+
 class ProjectPlace(BaseModel, frozen=True):
-    # Where one terminal sits in the project map: its live parent (None when it has none), its
-    # role, and the root of its parent chain (an address) with that root's label.
+    # Where one terminal sits in the project map: its live parent (None when it has none, and
+    # possibly in another project), its role, its depth inside its project's tree (0 at a top
+    # and outside a project), and the session that coordinates it (the nearest orchestrator or
+    # home base at or above it, else the top of its parent chain; its folder holds the older
+    # docs/streams worksets and a linked thread). A session in a project has its project's
+    # folder, label and root; the others (standalone, home base, view, other) have None.
     parent: str | None
     role: SessionRole
-    project: str
-    project_root: str
+    depth: int = 0
+    coordinator: str
+    project: ProjectFolder | None = None
+    project_label: str | None = None
+    project_root: str | None = None
 
 
 class Session(BaseModel, frozen=True):
-    # One terminal in the map, with what herdrmap found out about it. `depth` is 0 for a
-    # project's orchestrator and for standalone and other terminals, 1 for its streams, 2 for
-    # a stream's own streams, and so on. `branch` is read for live local agent sessions only;
+    # One terminal in the map, with what herdrmap found out about it. `depth` is its depth
+    # inside its project's tree: 0 at a top of the tree (an orchestrator, or a stream whose
+    # parent is in another project) and for home bases, standalone and other terminals, 1 for
+    # the sessions under a top, and so on. `branch` is read for live local agent sessions only;
     # `goal` is the session's workset goal.
     address: str
     name: str | None
@@ -183,8 +204,9 @@ class Session(BaseModel, frozen=True):
     # folder whose workset named it (the thread's project); both None without a link.
     inbox_thread: str | None = None
     inbox_folder: str | None = None
-    # The session name its workset's "Parent:" line names; shown only, it does not set
-    # `parent`.
+    # The session name its workset's "Parent:" line names. It sets `parent` only when neither
+    # a herdrmap link nor the host names a live parent, and exactly one live agent session
+    # has that name.
     workset_parent: str | None = None
     # What the thread asks of the person (None without a thread, when it could not be read or
     # attention was not read), and why the session needs the person, if it does.
@@ -200,17 +222,23 @@ class Session(BaseModel, frozen=True):
 
 
 class Project(BaseModel, frozen=True):
-    # An orchestrator and every stream under it, the orchestrator first and streams in tree
-    # order (each stream right after its parent).
+    # The sessions of one folder (a repository's main folder, so its worktrees count toward
+    # it): each top of its tree (in the host's order) followed by the sessions under it, each
+    # right after its parent. `label` is the folder's name; `root` is its one orchestrator,
+    # else its first top; `folder` is the folder's path on `machine` (None: this machine).
     label: str
     root: str
     sessions: list[Session]
+    folder: str = ""
+    machine: str | None = None
 
 
 class HerdMap(BaseModel, frozen=True):
     # `other` holds terminals that are not live agent sessions (shells, dev servers, finished
     # terminals); it is filled only when asked for (`--all`) and is an empty list otherwise.
+    # `home_bases` holds the home-base sessions, which are in no project.
     version: int = JSON_SCHEMA_VERSION
+    home_bases: list[Session] = Field(default_factory=list)
     projects: list[Project] = Field(default_factory=list)
     standalone: list[Session] = Field(default_factory=list)
     other: list[Session] = Field(default_factory=list)
@@ -225,7 +253,7 @@ class ShownProject(BaseModel, frozen=True):
 
 class ShownSession(BaseModel, frozen=True):
     # `herdrmap show` matched a session address or name. `project` is the label of the
-    # project it belongs to, None for a standalone session or other terminal.
+    # project it belongs to, None for a home base, a standalone session or other terminal.
     version: int = JSON_SCHEMA_VERSION
     kind: Literal["session"] = "session"
     session: Session
@@ -330,7 +358,8 @@ class CardStatus(BaseModel, frozen=True):
 class Card(BaseModel, frozen=True):
     # One session on the page. `unblocks` counts the HEADs above it that are WAITING.
     # `attention` is None when the session has no linked thread or its thread could not be
-    # read; `project` is None for a standalone session.
+    # read; `project` is None for a home base or a standalone session. `started_by` names
+    # (by name, else address) a parent that is not a card of the same project, else None.
     address: str
     kind: CardKind
     title: str
@@ -345,6 +374,7 @@ class Card(BaseModel, frozen=True):
     attention: Attention | None
     # Short labels plugins put on the card, in plugin order.
     badges: list[Badge] = Field(default_factory=list)
+    started_by: str | None = None
 
 
 class EdgeStyle(StrEnum):
@@ -369,8 +399,9 @@ class GraphProject(BaseModel, frozen=True):
 
 
 class SessionGraph(BaseModel, frozen=True):
-    # The page's data, served as /graph.json. Standalone sessions are a separate group that
-    # the page hides unless asked.
+    # The page's data, served as /graph.json. Home bases are drawn before the projects;
+    # standalone sessions are a separate group that the page hides unless asked.
     version: int = JSON_SCHEMA_VERSION
+    home_bases: list[Card] = Field(default_factory=list)
     projects: list[GraphProject] = Field(default_factory=list)
     standalone: list[Card] = Field(default_factory=list)

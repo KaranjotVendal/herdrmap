@@ -38,8 +38,9 @@ def is_valid_thread(thread: str) -> bool:
 
 
 def _live_agents(herd_map: HerdMap) -> list[Session]:
-    # Projects and the standalone list hold exactly the live agent sessions.
+    # Home bases, projects and the standalone list hold exactly the live agent sessions.
     return [
+        *herd_map.home_bases,
         *(session for project in herd_map.projects for session in project.sessions),
         *herd_map.standalone,
     ]

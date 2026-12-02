@@ -94,6 +94,7 @@ def test_an_entry_maps_to_a_host_neutral_terminal() -> None:
         "foreground_argv": [],
         "view_of": None,
         "details": None,
+        "marked_orchestrator": False,
     }
 
 
@@ -347,7 +348,28 @@ def test_a_snapshot_entry_carries_labels_links_foreground_and_details() -> None:
         "foreground_argv": ["claude", "--model", "opus"],
         "view_of": None,
         "details": {"title": "Checkout work", "model": "opus"},
+        "marked_orchestrator": False,
     }
+
+
+@pytest.mark.parametrize(
+    "labels, expected",
+    [
+        ({"pan.role": "orchestrator"}, True),
+        ({"pan.role": "stream"}, False),
+        ({"pan.role": ""}, False),
+        ({}, False),
+    ],
+    ids=["orchestrator", "other-role", "empty-role", "no-role"],
+)
+def test_a_snapshot_entry_is_marked_an_orchestrator_by_its_role_label(
+    labels: dict[str, str], expected: bool
+) -> None:
+    snapshot = snapshot_from_line(_snapshot_line(_snapshot_entry("t1", labels=labels)))
+
+    assert snapshot is not None
+    [terminal] = snapshot
+    assert terminal.marked_orchestrator is expected
 
 
 @pytest.mark.parametrize(

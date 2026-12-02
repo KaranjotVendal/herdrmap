@@ -245,3 +245,26 @@ def test_the_page_receives_the_full_title_and_the_badge_parts() -> None:
             "detail": "2 uncommitted",
         }
     ]
+
+
+def test_the_page_receives_home_bases_and_who_started_a_card() -> None:
+    home_base = _card("t1", "Run the shop work").model_copy(
+        update={"kind": CardKind.HEAD, "project": None}
+    )
+    started = _card("t7", "Ship the checkout flow.").model_copy(
+        update={"parent": "t1", "started_by": _HOSTILE_TITLE}
+    )
+    graph = SessionGraph(
+        home_bases=[home_base],
+        projects=[GraphProject(label="acme-shop", root="t7", cards=[started], edges=[])],
+    )
+
+    html = page_html(graph, live=False)
+    document = _embedded_graph(html)
+
+    assert isinstance(document, dict)
+    assert [card["address"] for card in document["home_bases"]] == ["t1"]
+    assert document["projects"][0]["cards"][0]["started_by"] == _HOSTILE_TITLE
+    assert "<img" not in html
+    assert "graph.home_bases" in html
+    assert "card.started_by" in html

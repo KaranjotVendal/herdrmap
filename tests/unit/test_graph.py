@@ -339,3 +339,36 @@ def test_the_page_asks_the_host_only_for_sessions_listed_without_details() -> No
     assert host.described == [["t48"]]
     assert [card.title for card in graph.projects[0].cards] == ["Lead the shop", "Checkout work"]
     assert branch_reader.checked == []
+
+
+def test_home_bases_and_cross_project_parents_get_cards_without_cross_project_edges() -> None:
+    lead = _session("t1", name="lead")
+    shop_lead = _session("t2", name="shop-lead", parent="t1")
+    checkout = _session("t3", parent="t2")
+    api_stream = _session("t4", parent="t2", cwd="/home/dev/acme-api")
+    herd_map = HerdMap(
+        home_bases=[lead],
+        projects=[
+            Project(label="acme-shop", root="t2", sessions=[shop_lead, checkout]),
+            Project(label="acme-api", root="t4", sessions=[api_stream]),
+        ],
+    )
+
+    graph = build_graph(herd_map, {})
+
+    [home_base] = graph.home_bases
+    assert (home_base.kind, home_base.project, home_base.status.live_children) == (
+        CardKind.HEAD,
+        None,
+        1,
+    )
+    shop, api = graph.projects
+    assert [(card.address, card.started_by) for card in shop.cards] == [
+        ("t2", "lead"),
+        ("t3", None),
+    ]
+    assert shop.edges == [Edge(source="t2", target="t3", style=EdgeStyle.SOLID)]
+    assert [(card.address, card.started_by) for card in api.cards] == [("t4", "shop-lead")]
+    assert api.edges == []
+    # t2 waits on both its children, the one in another project too.
+    assert shop.cards[0].status.live_children == 2

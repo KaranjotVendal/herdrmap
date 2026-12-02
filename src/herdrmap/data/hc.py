@@ -50,6 +50,10 @@ _WHERE_KEY = "where"
 # A view tab: a terminal labelled view-of=<stream>, or one whose foreground program is
 # `hc attach <terminal>` (it shows that terminal; hc reports the viewed program's status).
 _VIEW_OF_LABEL = "view-of"
+# An orchestrator says so with this label (the pan session convention). Only the snapshot
+# carries labels, so the `hc ls` fallback never marks one.
+_ROLE_LABEL = "pan.role"
+_ORCHESTRATOR_ROLE = "orchestrator"
 _ATTACH_COMMAND = "attach"
 _OPTIONS_WITH_A_VALUE = frozenset({"--history"})
 # hc addresses a terminal on another machine as machine/tN; a local one has no slash.
@@ -269,6 +273,10 @@ def attach_target(foreground_argv: list[str]) -> str | None:
     return None
 
 
+def is_marked_orchestrator(labels: dict[str, str]) -> bool:
+    return labels.get(_ROLE_LABEL) == _ORCHESTRATOR_ROLE
+
+
 def view_of(labels: dict[str, str], foreground_argv: list[str]) -> str | None:
     # The session a view tab shows: its view-of label, else what its `hc attach` attaches to.
     return _optional_string(labels.get(_VIEW_OF_LABEL)) or attach_target(foreground_argv)
@@ -308,6 +316,7 @@ def _snapshot_entry_from(raw_entry: object) -> _Entry | None:
         foreground_argv=foreground_argv,
         view_of=view_of(labels, foreground_argv),
         details=details_from_entry(raw_entry),
+        marked_orchestrator=is_marked_orchestrator(labels),
     )
     return _Entry(terminal=terminal, raw_parent=_optional_string(raw_entry.get("parent")))
 

@@ -12,11 +12,13 @@ from herdrmap_fakes import (
     FakeTerminalHost,
     RecordingHandler,
     make_terminal,
+    map_sessions,
 )
 from worktree_repos import add_worktree, make_repository
 
 from herdrmap.backend import herd_map as herd_map_module
-from herdrmap.backend.herd_map import build_map, read_map, thread_links
+from herdrmap.backend.graph import build_graph
+from herdrmap.backend.herd_map import build_map, read_map, show, thread_links
 from herdrmap.core.models import (
     AgentStatus,
     Attention,
@@ -25,6 +27,7 @@ from herdrmap.core.models import (
     NeedsYouReason,
     Place,
     SessionRole,
+    ShownSession,
     Terminal,
     TerminalState,
     ThreadLink,
@@ -61,7 +64,7 @@ def test_a_stream_in_a_worktree_reads_its_workset_from_the_main_folder(tmp_path:
         make_terminal("t48", name="stream-checkout", cwd=worktree, parent="t7"),
     ]
 
-    stream = build_map(terminals, FakeBranchReader(), include_other=False).projects[0].sessions[1]
+    stream = map_sessions(build_map(terminals, FakeBranchReader(), include_other=False))["t48"]
 
     assert (stream.goal, stream.inbox_thread, stream.inbox_folder, stream.workset_parent) == (
         "Ship the checkout page.",
@@ -128,7 +131,7 @@ def test_the_sessions_workset_comes_before_docs_streams(
         make_terminal("t48", name="stream-checkout", cwd=folder, parent="t7"),
     ]
 
-    stream = build_map(terminals, FakeBranchReader(), include_other=False).projects[0].sessions[1]
+    stream = map_sessions(build_map(terminals, FakeBranchReader(), include_other=False))["t48"]
 
     assert (stream.goal, stream.inbox_thread, stream.inbox_folder) == (
         expected_goal,
@@ -173,7 +176,7 @@ def test_a_name_with_a_control_character_is_not_read(tmp_path: Path, name: str) 
         make_terminal("t48", name=name, cwd=folder, parent="t7"),
     ]
 
-    stream = build_map(terminals, FakeBranchReader(), include_other=False).projects[0].sessions[1]
+    stream = map_sessions(build_map(terminals, FakeBranchReader(), include_other=False))["t48"]
 
     assert (stream.goal, stream.inbox_thread, stream.workset_parent) == (None, None, None)
 
@@ -262,7 +265,7 @@ def test_a_stream_goal_comes_from_its_workset(
 
     herd_map = build_map(terminals, FakeBranchReader(), include_other=False)
 
-    assert herd_map.projects[0].sessions[1].goal == expected
+    assert map_sessions(herd_map)[stream_address].goal == expected
 
 
 def test_only_streams_read_the_docs_streams_workset(tmp_path: Path) -> None:
@@ -290,7 +293,7 @@ def test_a_project_lists_each_stream_right_after_its_parent() -> None:
         make_terminal("t1", place=Place(space="acme-shop")),
         make_terminal("t2", parent="t1"),
         make_terminal("t3", parent="t1"),
-        make_terminal("build-box/t4", machine="build-box", parent="t2"),
+        make_terminal("t4", parent="t2"),
     ]
 
     [project] = build_map(terminals, FakeBranchReader(), include_other=False).projects
@@ -298,7 +301,7 @@ def test_a_project_lists_each_stream_right_after_its_parent() -> None:
     assert [(session.address, session.depth) for session in project.sessions] == [
         ("t1", 0),
         ("t2", 1),
-        ("build-box/t4", 2),
+        ("t4", 2),
         ("t3", 1),
     ]
 
@@ -353,7 +356,9 @@ def test_a_stream_thread_link_records_the_folder_whose_workset_named_it(
         ),
     ]
 
-    stream = build_map(terminals, FakeBranchReader(), include_other=False).projects[0].sessions[1]
+    stream = map_sessions(build_map(terminals, FakeBranchReader(), include_other=False))[
+        stream_address
+    ]
 
     expected = None if expected_folder is None else str(tmp_path / expected_folder)
     assert stream.inbox_folder == expected
@@ -406,7 +411,7 @@ def test_goal_and_thread_each_come_from_the_first_workset_that_has_them(
         make_terminal("t48", name="stream-checkout", cwd=own_folder, parent="t7"),
     ]
 
-    stream = build_map(terminals, FakeBranchReader(), include_other=False).projects[0].sessions[1]
+    stream = map_sessions(build_map(terminals, FakeBranchReader(), include_other=False))["t48"]
 
     assert (stream.goal, stream.inbox_thread, stream.inbox_folder) == (
         expected_goal,
@@ -547,8 +552,7 @@ def test_a_folder_is_checked_once_and_only_when_it_has_no_branch() -> None:
 
     assert branch_reader.checked == [gone]
     sessions = {
-        session.address: session.folder_problem
-        for session in [*herd_map.projects[0].sessions, *herd_map.other]
+        address: session.folder_problem for address, session in map_sessions(herd_map).items()
     }
     assert sessions == {
         "t7": None,
@@ -639,12 +643,12 @@ def test_the_concurrent_map_matches_a_folder_by_folder_read_in_order() -> None:
 
     assert _rows(herd_map) == [
         ("t7", "main", None),
-        ("t48", None, FolderProblem.MISSING),
         ("t50", "main", None),
+        ("t48", None, FolderProblem.MISSING),
+        ("t51", None, FolderProblem.MISSING),
         ("t49", "docs-refresh", None),
         ("build-box/t3", None, None),
         ("t30", None, None),
-        ("t51", None, FolderProblem.MISSING),
         ("t31", None, None),
     ]
     # Each distinct folder is read once, and only a folder without a branch is checked.
@@ -713,3 +717,157 @@ def test_attention_is_asked_for_the_links_of_the_finished_map() -> None:
     )
 
     assert source.calls == [thread_links(herd_map)]
+
+
+def test_a_home_base_with_orchestrators_in_two_folders_makes_two_projects(
+    tmp_path: Path,
+) -> None:
+    lead, shop, api = (tmp_path / name for name in ("lead", "acme-shop", "acme-api"))
+    for folder in (lead, shop, api):
+        folder.mkdir()
+    terminals = [
+        make_terminal("t1", name="lead", cwd=lead, marked_orchestrator=True),
+        make_terminal("t2", name="shop-lead", cwd=shop, parent="t1", marked_orchestrator=True),
+        make_terminal("t3", name="stream-checkout", cwd=shop, parent="t2"),
+        make_terminal("t4", name="api-lead", cwd=api, parent="t1", marked_orchestrator=True),
+        make_terminal("t5", name="stream-auth", cwd=api, parent="t4"),
+    ]
+
+    herd_map = build_map(terminals, FakeBranchReader(), include_other=False)
+
+    assert [(session.address, session.role) for session in herd_map.home_bases] == [
+        ("t1", SessionRole.HOME_BASE)
+    ]
+    assert [
+        (
+            project.label,
+            project.root,
+            project.folder,
+            [session.address for session in project.sessions],
+        )
+        for project in herd_map.projects
+    ] == [
+        ("acme-shop", "t2", str(shop), ["t2", "t3"]),
+        ("acme-api", "t4", str(api), ["t4", "t5"]),
+    ]
+    assert herd_map.standalone == []
+
+
+def test_streams_in_a_git_worktree_count_toward_the_main_repository(tmp_path: Path) -> None:
+    repository = make_repository(tmp_path)
+    worktree = add_worktree(repository, "acme-shop-checkout", "checkout-flow")
+    terminals = [
+        make_terminal("t7", place=Place(space="elsewhere"), cwd=repository),
+        make_terminal("t48", cwd=worktree, parent="t7"),
+        make_terminal("t49", cwd=worktree, parent="t48"),
+    ]
+
+    [project] = build_map(terminals, FakeBranchReader(), include_other=False).projects
+
+    assert (project.label, project.root, project.folder, project.machine) == (
+        "acme-shop",
+        "t7",
+        str(repository),
+        None,
+    )
+    assert [(session.address, session.depth) for session in project.sessions] == [
+        ("t7", 0),
+        ("t48", 1),
+        ("t49", 2),
+    ]
+
+
+def test_remote_folders_group_by_worktrees_sibling_and_machine() -> None:
+    shop = Path("/home/dev/acme-shop")
+    terminals = [
+        make_terminal("t7", cwd=shop),
+        make_terminal("t8", cwd=shop, parent="t7"),
+        make_terminal("build-box/t2", cwd=shop, machine="build-box"),
+        make_terminal(
+            "build-box/t3",
+            cwd=Path("/home/dev/acme-shop-worktrees/checkout"),
+            machine="build-box",
+            parent="build-box/t2",
+        ),
+    ]
+
+    herd_map = build_map(terminals, FakeBranchReader(), include_other=False)
+
+    assert [
+        (
+            project.label,
+            project.machine,
+            project.folder,
+            [session.address for session in project.sessions],
+        )
+        for project in herd_map.projects
+    ] == [
+        ("acme-shop", None, str(shop), ["t7", "t8"]),
+        ("acme-shop", "build-box", str(shop), ["build-box/t2", "build-box/t3"]),
+    ]
+
+
+def test_a_sessions_workset_parent_reattaches_a_stream_whose_host_parent_is_gone(
+    tmp_path: Path,
+) -> None:
+    folder = tmp_path / "acme-shop"
+    _write_sessions_workset(folder, "stream-checkout", _SESSIONS_WORKSET)
+    terminals = [
+        make_terminal("t9", name="acme-shop-orchestrator", cwd=folder),
+        make_terminal("t48", name="stream-checkout", cwd=folder, parent="t7"),
+    ]
+
+    herd_map = build_map(terminals, FakeBranchReader(), include_other=False)
+
+    [project] = herd_map.projects
+    assert [(session.address, session.role, session.parent) for session in project.sessions] == [
+        ("t9", SessionRole.ORCHESTRATOR, None),
+        ("t48", SessionRole.STREAM, "t9"),
+    ]
+
+
+def test_a_home_base_one_off_in_a_project_folder_is_a_standalone_card_started_by_it(
+    tmp_path: Path,
+) -> None:
+    lead, shop = tmp_path / "lead", tmp_path / "acme-shop"
+    terminals = [
+        make_terminal("t1", name="lead", cwd=lead, marked_orchestrator=True),
+        make_terminal("t2", name="shop-lead", cwd=shop, parent="t1", marked_orchestrator=True),
+        make_terminal("t3", name="quick-fix", cwd=shop, parent="t1"),
+        make_terminal("t4", name="lookup", cwd=tmp_path / "scratch", parent="t1"),
+    ]
+
+    herd_map = build_map(terminals, FakeBranchReader(), include_other=False)
+    graph = build_graph(herd_map, {})
+
+    [project] = graph.projects
+    assert [(card.address, card.started_by) for card in project.cards] == [
+        ("t2", "lead"),
+        ("t3", "lead"),
+    ]
+    assert project.edges == []
+    assert [(session.address, session.role, session.parent) for session in herd_map.standalone] == [
+        ("t4", SessionRole.STANDALONE, "t1")
+    ]
+
+
+def test_show_finds_a_home_base_by_name_outside_any_project(tmp_path: Path) -> None:
+    terminals = [
+        make_terminal("t1", name="lead", cwd=tmp_path / "lead", marked_orchestrator=True),
+        make_terminal(
+            "t2",
+            name="shop-lead",
+            cwd=tmp_path / "acme-shop",
+            parent="t1",
+            marked_orchestrator=True,
+        ),
+    ]
+
+    shown = show(FakeTerminalHost(terminals=terminals), FakeBranchReader(), "lead")
+
+    assert isinstance(shown, ShownSession)
+    assert (shown.session.address, shown.session.role, shown.project) == (
+        "t1",
+        SessionRole.HOME_BASE,
+        None,
+    )

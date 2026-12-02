@@ -22,6 +22,7 @@ _MISSING = "-"
 _COLUMN_GAP = "  "
 _INDENT = "  "
 _NO_SESSIONS = "no agent sessions"
+_HOME_BASES_HEADING = "home bases"
 _STANDALONE_HEADING = "standalone"
 _OTHER_HEADING = "other"
 _NEEDS_YOU = "needs you"
@@ -103,13 +104,18 @@ def _cells(session: Session, depth: int) -> list[str]:
 
 def _sections(herd_map: HerdMap) -> list[tuple[str, list[list[str]]]]:
     # Each section's heading and its rows; every row is indented one level under its heading.
-    sections = [
+    sections: list[tuple[str, list[list[str]]]] = []
+    if herd_map.home_bases:
+        sections.append(
+            (_HOME_BASES_HEADING, [_cells(session, 1) for session in herd_map.home_bases])
+        )
+    sections.extend(
         (
             project.label,
             [_cells(session, session.depth + 1) for session in project.sessions],
         )
         for project in herd_map.projects
-    ]
+    )
     if herd_map.standalone:
         sections.append(
             (_STANDALONE_HEADING, [_cells(session, 1) for session in herd_map.standalone])
@@ -120,8 +126,8 @@ def _sections(herd_map: HerdMap) -> list[tuple[str, list[list[str]]]]:
 
 
 def map_text(herd_map: HerdMap) -> str:
-    # A tree per project (orchestrator, streams indented under it), then standalone sessions,
-    # then other terminals; columns line up across the whole output.
+    # The home bases, then a tree per project (each top, the sessions under it indented), then
+    # standalone sessions, then other terminals; columns line up across the whole output.
     sections = _sections(herd_map)
     if not sections:
         return _NO_SESSIONS
@@ -196,9 +202,9 @@ def show_text(result: ShowResult) -> str:
 
 def _shown_sessions(shown: HerdMap | ShowResult) -> list[Session]:
     match shown:
-        case HerdMap(projects=projects, standalone=standalone, other=other):
+        case HerdMap(home_bases=home_bases, projects=projects, standalone=standalone, other=other):
             project_sessions = [session for project in projects for session in project.sessions]
-            return [*project_sessions, *standalone, *other]
+            return [*home_bases, *project_sessions, *standalone, *other]
         case ShownProject(project=project):
             return list(project.sessions)
         case ShownSession(session=session):

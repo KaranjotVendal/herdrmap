@@ -22,7 +22,8 @@ from herdrmap.frontend.app import create_app
 from herdrmap.utils.config import ATTENTION_ENV, HOST_ENV
 
 _SHOP = Path("/home/dev/acme-shop")
-_CHECKOUT = Path("/home/dev/acme-shop-checkout")
+# A folder outside git under "acme-shop-worktrees": it counts toward the acme-shop project.
+_CHECKOUT = Path("/home/dev/acme-shop-worktrees/checkout")
 _TERMINALS = [
     make_terminal("t7", name="acme-lead", place=Place(space="acme-shop", tab="1"), cwd=_SHOP),
     make_terminal(
@@ -35,7 +36,7 @@ _TERMINALS = [
     make_terminal(
         "build-box/t3",
         name="stream-build",
-        cwd=Path("/srv/acme-shop"),
+        cwd=Path("/srv/acme-build"),
         machine="build-box",
         parent="t48",
     ),
@@ -69,12 +70,14 @@ def test_map_prints_a_tree_per_project_then_standalone_sessions() -> None:
     assert result.exit_code == 0
     assert result.stdout.splitlines() == [
         "acme-shop",
-        "  t7                acme-lead        claude-code  idle     main",
-        "    t48             stream-checkout  claude-code  working  checkout-flow",
-        "      build-box/t3  stream-build     claude-code  idle     -",
+        "  t7            acme-lead        claude-code  idle     main",
+        "    t48         stream-checkout  claude-code  working  checkout-flow",
+        "",
+        "acme-build",
+        "  build-box/t3  stream-build     claude-code  idle     -",
         "",
         "standalone",
-        "  t30               docs-site        pi           idle     -",
+        "  t30           docs-site        pi           idle     -",
     ]
 
 
@@ -97,10 +100,23 @@ def test_map_json_has_a_version_and_the_documented_shape(
     document = json.loads(_invoke(*args).stdout)
 
     assert document["version"] == 3
-    assert set(document) == {"version", "projects", "standalone", "other"}
-    [project] = document["projects"]
-    assert (project["label"], project["root"]) == ("acme-shop", "t7")
-    assert [session["address"] for session in project["sessions"]] == ["t7", "t48", "build-box/t3"]
+    assert set(document) == {"version", "home_bases", "projects", "standalone", "other"}
+    assert document["home_bases"] == []
+    project, remote_project = document["projects"]
+    assert (project["label"], project["root"], project["folder"], project["machine"]) == (
+        "acme-shop",
+        "t7",
+        "/home/dev/acme-shop",
+        None,
+    )
+    assert [session["address"] for session in project["sessions"]] == ["t7", "t48"]
+    assert (remote_project["label"], remote_project["machine"], remote_project["folder"]) == (
+        "acme-build",
+        "build-box",
+        "/srv/acme-build",
+    )
+    [remote_stream] = remote_project["sessions"]
+    assert (remote_stream["parent"], remote_stream["depth"]) == ("t48", 0)
     assert project["sessions"][1]["role"] == "stream"
     assert project["sessions"][1]["branch"] == "checkout-flow"
     assert [session["address"] for session in document["standalone"]] == ["t30"]
@@ -135,6 +151,36 @@ def test_show_finds_a_project_label_an_address_or_an_exact_name(
     assert found == expected_key
 
 
+_SAME_PATH_ON_TWO_MACHINES = [
+    make_terminal("t1", cwd=Path("/home/dev/acme-shop")),
+    make_terminal("t2", cwd=Path("/home/dev/acme-shop"), parent="t1"),
+    make_terminal("build-box/t3", cwd=Path("/home/dev/acme-shop"), machine="build-box"),
+    make_terminal(
+        "build-box/t4", cwd=Path("/home/dev/acme-shop"), machine="build-box", parent="build-box/t3"
+    ),
+    make_terminal("t5", cwd=Path("/srv/acme-shop")),
+    make_terminal("t6", cwd=Path("/srv/acme-shop"), parent="t5"),
+]
+
+
+@pytest.mark.parametrize(
+    "selector, expected_root",
+    [
+        ("/srv/acme-shop", "t5"),
+        ("build-box:/home/dev/acme-shop", "build-box/t3"),
+    ],
+    ids=["local-folder", "machine-and-folder"],
+)
+def test_show_picks_a_project_with_a_shared_label_by_its_folder(
+    selector: str, expected_root: str
+) -> None:
+    result = _invoke("show", selector, "--json", terminals=_SAME_PATH_ON_TWO_MACHINES)
+
+    assert result.exit_code == 0, result.output
+    document = json.loads(result.stdout)
+    assert (document["kind"], document["project"]["root"]) == ("project", expected_root)
+
+
 def test_show_names_the_project_of_a_session() -> None:
     result = _invoke("show", "t48")
 
@@ -157,12 +203,23 @@ def test_show_of_an_unknown_selector_exits_4() -> None:
         (
             "acme-shop",
             [
-                make_terminal("t1", place=Place(space="acme-shop")),
-                make_terminal("t2", parent="t1"),
-                make_terminal("t3", place=Place(space="acme-shop")),
-                make_terminal("t4", parent="t3"),
+                make_terminal("t1", cwd=Path("/home/dev/acme-shop")),
+                make_terminal("t2", cwd=Path("/home/dev/acme-shop"), parent="t1"),
+                make_terminal("t3", cwd=Path("/srv/acme-shop")),
+                make_terminal("t4", cwd=Path("/srv/acme-shop"), parent="t3"),
             ],
-            ["acme-shop (root t1)", "acme-shop (root t3)"],
+            [
+                "acme-shop (root t1, folder /home/dev/acme-shop)",
+                "acme-shop (root t3, folder /srv/acme-shop)",
+            ],
+        ),
+        (
+            "/home/dev/acme-shop",
+            _SAME_PATH_ON_TWO_MACHINES,
+            [
+                "acme-shop (root t1, folder /home/dev/acme-shop)",
+                "acme-shop (root build-box/t3, folder build-box:/home/dev/acme-shop)",
+            ],
         ),
         (
             "stream-checkout",
@@ -173,7 +230,7 @@ def test_show_of_an_unknown_selector_exits_4() -> None:
             ["t1 (stream-checkout)", "t2 (stream-checkout)"],
         ),
     ],
-    ids=["project-label", "session-name"],
+    ids=["project-label", "folder-on-two-machines", "session-name"],
 )
 def test_show_of_an_ambiguous_selector_exits_5_and_lists_the_candidates(
     selector: str, terminals: list[Terminal], expected_candidates: list[str]
@@ -365,7 +422,7 @@ def test_show_reads_an_orchestrators_own_thread() -> None:
     "args", [["map"], ["map", "--json"], ["show", "t48"]], ids=["map", "map-json", "show"]
 )
 def test_a_missing_folder_is_a_warning_on_stderr_and_a_json_field(args: list[str]) -> None:
-    gone = Path("/home/dev/acme-shop-gone")
+    gone = Path("/home/dev/acme-shop-worktrees/gone")
     terminals = [
         make_terminal("t7", name="acme-lead", place=Place(space="acme-shop"), cwd=_SHOP),
         make_terminal("t48", name="stream-checkout", cwd=gone, parent="t7"),
@@ -375,7 +432,7 @@ def test_a_missing_folder_is_a_warning_on_stderr_and_a_json_field(args: list[str
 
     assert result.exit_code == 0
     assert result.stderr == (
-        "herdrmap: warning: t48 (stream-checkout): folder /home/dev/acme-shop-gone "
+        "herdrmap: warning: t48 (stream-checkout): folder /home/dev/acme-shop-worktrees/gone "
         "no longer exists\n"
     )
     if "--json" in args:

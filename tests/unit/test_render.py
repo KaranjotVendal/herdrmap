@@ -15,6 +15,8 @@ from herdrmap.utils.config import TEXT_COLUMN_MAX_CELLS
 from herdrmap.utils.text import ELLIPSIS, display_width
 
 _SHOP = Path("/home/dev/acme-shop")
+_DOCS = Path("/home/dev/acme-docs")
+_BLOG = Path("/home/dev/acme-blog")
 _LONG_BRANCH = "feature/" + "checkout-" * 20
 
 runner = CliRunner()
@@ -188,3 +190,186 @@ def test_map_lists_home_bases_before_projects() -> None:
         "  t2    shop-lead        claude-code  idle  -",
         "    t3  stream-checkout  claude-code  idle  -",
     ]
+
+
+@pytest.mark.parametrize(
+    "terminals, expected",
+    [
+        (
+            [
+                make_terminal("t9", name="docs-lead", cwd=_DOCS),
+                make_terminal("t3", name="stream-checkout", cwd=_SHOP, parent="t9"),
+                make_terminal("t4", name="stream-cart", cwd=_SHOP, parent="t9"),
+            ],
+            [
+                "acme-docs",
+                "  t9  docs-lead        claude-code  idle  -",
+                "",
+                "acme-shop  under docs-lead",
+                "  t3  stream-checkout  claude-code  idle  -",
+                "  t4  stream-cart      claude-code  idle  -",
+            ],
+        ),
+        (
+            [
+                make_terminal("t9", name="docs-lead", cwd=_DOCS),
+                make_terminal("t2", name="shop-lead", cwd=_SHOP, marked_orchestrator=True),
+                make_terminal("t5", name="stream-payments", cwd=_SHOP, parent="t2"),
+                make_terminal("t3", name="stream-checkout", cwd=_SHOP, parent="t9"),
+            ],
+            [
+                "acme-docs",
+                "  t9    docs-lead        claude-code  idle  -",
+                "",
+                "acme-shop",
+                "  t2    shop-lead        claude-code  idle  -",
+                "    t5  stream-payments  claude-code  idle  -",
+                "  t3    stream-checkout  claude-code  idle  -",
+                "    (under docs-lead)",
+            ],
+        ),
+        (
+            [
+                make_terminal(
+                    "t1", name="lead", cwd=Path("/home/dev/lead"), marked_orchestrator=True
+                ),
+                make_terminal(
+                    "t2", name="shop-lead", cwd=_SHOP, parent="t1", marked_orchestrator=True
+                ),
+            ],
+            [
+                "home bases",
+                "  t1  lead       claude-code  idle  -",
+                "",
+                "acme-shop",
+                "  t2  shop-lead  claude-code  idle  -",
+            ],
+        ),
+        (
+            [
+                make_terminal("t9", cwd=_DOCS),
+                make_terminal("t3", name="stream-checkout", cwd=_SHOP, parent="t9"),
+            ],
+            [
+                "acme-docs",
+                "  t9  acme-docs        claude-code  idle  -",
+                "",
+                "acme-shop  under t9",
+                "  t3  stream-checkout  claude-code  idle  -",
+            ],
+        ),
+        (
+            [
+                make_terminal("t8", name="docs-lead", cwd=_DOCS),
+                make_terminal("t9", name="blog-lead", cwd=_BLOG),
+                make_terminal("t3", name="stream-checkout", cwd=_SHOP, parent="t8"),
+                make_terminal("t4", name="stream-cart", cwd=_SHOP, parent="t9"),
+            ],
+            [
+                "acme-docs",
+                "  t8  docs-lead        claude-code  idle  -",
+                "",
+                "acme-blog",
+                "  t9  blog-lead        claude-code  idle  -",
+                "",
+                "acme-shop",
+                "  t3  stream-checkout  claude-code  idle  -",
+                "    (under docs-lead)",
+                "  t4  stream-cart      claude-code  idle  -",
+                "    (under blog-lead)",
+            ],
+        ),
+        (
+            [
+                make_terminal("t9", name="docs-lead", cwd=_DOCS),
+                make_terminal("t2", name="shop-lead", cwd=_SHOP, marked_orchestrator=True),
+                make_terminal("t3", name="stream-checkout", cwd=_SHOP, parent="t9"),
+                make_terminal("t5", name="stream-payments", cwd=_SHOP, parent="t3"),
+            ],
+            [
+                "acme-docs",
+                "  t9    docs-lead        claude-code  idle  -",
+                "",
+                "acme-shop",
+                "  t2    shop-lead        claude-code  idle  -",
+                "  t3    stream-checkout  claude-code  idle  -",
+                "    (under docs-lead)",
+                "    t5  stream-payments  claude-code  idle  -",
+            ],
+        ),
+        (
+            [
+                make_terminal("t8", name="lead", cwd=_DOCS),
+                make_terminal("t9", name="lead", cwd=_BLOG),
+                make_terminal("t3", name="stream-checkout", cwd=_SHOP, parent="t9"),
+            ],
+            [
+                "acme-blog",
+                "  t9  lead             claude-code  idle  -",
+                "",
+                "acme-shop  under lead (t9)",
+                "  t3  stream-checkout  claude-code  idle  -",
+                "",
+                "standalone",
+                "  t8  lead             claude-code  idle  -",
+            ],
+        ),
+        (
+            [
+                make_terminal("t8", name="lead", cwd=_DOCS),
+                make_terminal("t9", name="lead", cwd=_BLOG),
+                make_terminal("t2", name="shop-lead", cwd=_SHOP, marked_orchestrator=True),
+                make_terminal("t3", name="stream-checkout", cwd=_SHOP, parent="t8"),
+            ],
+            [
+                "acme-docs",
+                "  t8  lead             claude-code  idle  -",
+                "",
+                "acme-shop",
+                "  t2  shop-lead        claude-code  idle  -",
+                "  t3  stream-checkout  claude-code  idle  -",
+                "    (under lead (t8))",
+                "",
+                "standalone",
+                "  t9  lead             claude-code  idle  -",
+            ],
+        ),
+    ],
+    ids=[
+        "heading-when-tops-share-a-parent",
+        "row-line-in-a-mixed-project",
+        "no-note-for-a-home-base",
+        "address-for-an-unnamed-parent",
+        "row-lines-for-different-parents",
+        "row-line-before-the-noted-tops-child",
+        "heading-shared-name-adds-address",
+        "row-line-shared-name-adds-address",
+    ],
+)
+def test_map_says_who_started_a_top_from_another_place(
+    terminals: list[Terminal], expected: list[str]
+) -> None:
+    result = _invoke(terminals, "map")
+
+    assert result.exit_code == 0, result.output
+    assert result.stdout.splitlines() == expected
+
+
+def test_an_under_line_does_not_widen_the_columns() -> None:
+    # The parent's own row cuts its name to TEXT_COLUMN_MAX_CELLS; its whole name on the under
+    # line is wider, yet every row's agent column still starts where the cut name ends.
+    long_parent_name = "docs-lead-" + "x" * 60
+    terminals = [
+        make_terminal("t8", name="lead", cwd=_DOCS),
+        make_terminal("t9", name=long_parent_name, cwd=_BLOG),
+        make_terminal("t3", name="checkout", cwd=_SHOP, parent="t8"),
+        make_terminal("t4", name="cart", cwd=_SHOP, parent="t9"),
+    ]
+
+    lines = _invoke(terminals, "map").stdout.splitlines()
+
+    rows = [line for line in lines if "claude-code" in line]
+    agent_column = len("  t9  ") + TEXT_COLUMN_MAX_CELLS + len("  ")
+    assert [row.index("claude-code") for row in rows] == [agent_column] * 4
+    assert lines[-1] == f"    (under {long_parent_name})"
+    assert len(lines[-1]) > agent_column

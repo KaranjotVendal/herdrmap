@@ -1,6 +1,7 @@
 from __future__ import annotations
 
-from typing import assert_never
+from collections import Counter
+from typing import NamedTuple, assert_never
 
 from herdrmap.core.models import (
     Attention,
@@ -30,6 +31,8 @@ _VIEW_OF = "view of"
 _UNKNOWN_ATTENTION = "unknown"
 # A finished terminal's thread is never read (only live agent sessions are).
 _UNCHECKED_ATTENTION = "not checked (finished)"
+# Who started a project's top session when that parent sits in another place.
+_UNDER = "under"
 _FOLDER_PROBLEM_TEXT = {
     FolderProblem.MISSING: "no longer exists",
     FolderProblem.NOT_A_WORK_TREE: "is no longer in a git work tree",
@@ -102,45 +105,135 @@ def _cells(session: Session, depth: int) -> list[str]:
     ]
 
 
-def _sections(herd_map: HerdMap) -> list[tuple[str, list[list[str]]]]:
+class _Row(NamedTuple):
+    # One table row's cells, and the line printed right after it (not part of the table).
+    cells: list[str]
+    under: str | None = None
+
+
+class _Section(NamedTuple):
+    # One section's heading line (already terminal_safe) and its rows.
+    heading: str
+    rows: list[_Row]
+
+
+def _parent_labels(herd_map: HerdMap) -> dict[str, str]:
+    # Every session's name (else its address), by address, as a parent note shows it; a name
+    # more than one session has is followed by the address.
+    sessions = [
+        *herd_map.home_bases,
+        *(session for project in herd_map.projects for session in project.sessions),
+        *herd_map.standalone,
+        *herd_map.other,
+    ]
+    name_counts = Counter(session.name for session in sessions if session.name)
+    return {
+        session.address: (
+            session.address
+            if not session.name
+            else f"{session.name} ({session.address})"
+            if name_counts[session.name] > 1
+            else session.name
+        )
+        for session in sessions
+    }
+
+
+def _under_text(parent: str, parent_labels: dict[str, str]) -> str:
+    return f"{_UNDER} {terminal_safe(parent_labels.get(parent, parent))}"
+
+
+def _plain_section(
+    heading: str, sessions: list[Session], *, project_tree: bool = False
+) -> _Section:
+    # Rows without notes; a project's tree indents each session by its depth.
+    return _Section(
+        heading,
+        [_Row(_cells(session, session.depth + 1 if project_tree else 1)) for session in sessions],
+    )
+
+
+def _project_section(
+    project: Project, home_base_addresses: set[str], parent_labels: dict[str, str] | None
+) -> _Section:
+    # A top session whose parent is outside the project (and not a home base) gets an "under"
+    # note: on the heading when every top shares that one parent, else in parentheses on a line
+    # after its row (so it never reads as a child row).
+    # Without parent_labels there are no notes.
+    if parent_labels is None:
+        return _plain_section(terminal_safe(project.label), project.sessions, project_tree=True)
+    project_addresses = {session.address for session in project.sessions}
+    outside_parents = {
+        session.address: session.parent
+        for session in project.sessions
+        if session.depth == 0
+        and session.parent is not None
+        and session.parent not in project_addresses
+        and session.parent not in home_base_addresses
+    }
+    tops = [session for session in project.sessions if session.depth == 0]
+    shared_parents = set(outside_parents.values())
+    heading = terminal_safe(project.label)
+    if len(outside_parents) == len(tops) and len(shared_parents) == 1:
+        heading = f"{heading}{_COLUMN_GAP}{_under_text(shared_parents.pop(), parent_labels)}"
+        outside_parents = {}
+    rows = []
+    for session in project.sessions:
+        depth = session.depth + 1
+        parent = outside_parents.get(session.address)
+        under = (
+            f"{_INDENT * (depth + 1)}({_under_text(parent, parent_labels)})"
+            if parent is not None
+            else None
+        )
+        rows.append(_Row(_cells(session, depth), under))
+    return _Section(heading, rows)
+
+
+def _sections(herd_map: HerdMap, *, parent_notes: bool) -> list[_Section]:
     # Each section's heading and its rows; every row is indented one level under its heading.
-    sections: list[tuple[str, list[list[str]]]] = []
+    parent_labels = _parent_labels(herd_map) if parent_notes else None
+    home_base_addresses = {session.address for session in herd_map.home_bases}
+    sections: list[_Section] = []
     if herd_map.home_bases:
-        sections.append(
-            (_HOME_BASES_HEADING, [_cells(session, 1) for session in herd_map.home_bases])
-        )
+        sections.append(_plain_section(_HOME_BASES_HEADING, herd_map.home_bases))
     sections.extend(
-        (
-            project.label,
-            [_cells(session, session.depth + 1) for session in project.sessions],
-        )
+        _project_section(project, home_base_addresses, parent_labels)
         for project in herd_map.projects
     )
     if herd_map.standalone:
-        sections.append(
-            (_STANDALONE_HEADING, [_cells(session, 1) for session in herd_map.standalone])
-        )
+        sections.append(_plain_section(_STANDALONE_HEADING, herd_map.standalone))
     if herd_map.other:
-        sections.append((_OTHER_HEADING, [_cells(session, 1) for session in herd_map.other]))
+        sections.append(_plain_section(_OTHER_HEADING, herd_map.other))
     return sections
+
+
+def _sections_text(sections: list[_Section]) -> str:
+    # Columns line up across the whole output; an "under" line is printed after its row and
+    # takes no part in the column widths.
+    if not sections:
+        return _NO_SESSIONS
+    lines = iter(aligned_rows([row.cells for section in sections for row in section.rows]))
+    blocks: list[str] = []
+    for section in sections:
+        block_lines = [section.heading]
+        for row, line in zip(section.rows, lines, strict=False):
+            block_lines.append(line)
+            if row.under is not None:
+                block_lines.append(row.under)
+        blocks.append("\n".join(block_lines))
+    return "\n\n".join(blocks)
 
 
 def map_text(herd_map: HerdMap) -> str:
     # The home bases, then a tree per project (each top, the sessions under it indented), then
-    # standalone sessions, then other terminals; columns line up across the whole output.
-    sections = _sections(herd_map)
-    if not sections:
-        return _NO_SESSIONS
-    lines = aligned_rows([row for _heading, rows in sections for row in rows])
-    blocks: list[str] = []
-    for heading, rows in sections:
-        blocks.append("\n".join([terminal_safe(heading), *lines[: len(rows)]]))
-        lines = lines[len(rows) :]
-    return "\n\n".join(blocks)
+    # standalone sessions, then other terminals. A top session started from another place says
+    # who started it.
+    return _sections_text(_sections(herd_map, parent_notes=True))
 
 
 def _project_text(project: Project) -> str:
-    return map_text(HerdMap(projects=[project]))
+    return _sections_text(_sections(HerdMap(projects=[project]), parent_notes=False))
 
 
 def _attention_text(attention: Attention | None, state: TerminalState) -> str:

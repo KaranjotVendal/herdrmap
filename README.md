@@ -64,7 +64,7 @@ acme-shop
   t7            acme-lead        claude-code  blocked, needs you            -
     t48         stream-checkout  claude-code  working                       checkout-flow  Ship the one-page checkout.
 
-acme-build
+acme-build  under stream-checkout
   build-box/t3  stream-build     claude-code  idle, needs you (1 question)  -
 
 standalone
@@ -74,6 +74,11 @@ standalone
 Here `t1` is a home base, `t48` works in a git worktree of acme-shop
 (`/home/dev/acme-shop-checkout`) and so counts toward `acme-shop`, and `build-box/t3`, which `t48` started on another
 machine, tops its own folder's project (its `parent` is still `t48`).
+
+A project's top session started from another place (not a home base) says who: `under <parent>`
+(the parent's name, followed by its address when another session has the same name, else its
+address) after the project heading when every top shares that parent, else as `(under <parent>)`
+on its own line under that session's row.
 
 `--attention` (or `HERDRMAP_ATTENTION`) picks where Inbox attention comes from, as for the
 page: `plannotator` (default) or `none`. It is read once per map (one `read_thread` per

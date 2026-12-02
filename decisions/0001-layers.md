@@ -81,7 +81,8 @@ The attention seam (added with the page view):
   `data/attention.ATTENTION_SOURCES` is its one registry (`--attention` or `HERDRMAP_ATTENTION`; default `plannotator`, plus
   `none`). Nothing outside `data/` names Plannotator.
 - Thread links come from `herdrmap link` (`Terminal.inbox_thread`, any session, orchestrators
-  included) and else from the stream's workset ("Inbox thread: msg_..."); both fill
+  included) and else from the session's workset (.sessions first, then a stream's
+  docs/streams: "Inbox thread: msg_..."); both fill
   `Session.inbox_thread`.
 
 Outputs are typed: the backend returns `HerdMap`, `ShownProject`, `ShownSession` or

@@ -82,7 +82,7 @@ def _state(session: Session) -> str:
 
 
 def _note(session: Session) -> str:
-    # The last column: a stream's goal, or what a view tab shows.
+    # The last column: the session's workset goal, or what a view tab shows.
     if session.view_of is not None:
         return f"{_VIEW_OF} {session.view_of}"
     return session.goal or ""
@@ -163,6 +163,7 @@ def _session_text(session: Session, project: str | None) -> str:
         ("role", session.role.value),
         ("project", project),
         ("parent", session.parent),
+        ("workset parent", session.workset_parent),
         ("view of", session.view_of),
         ("folder", folder_text),
         ("place", place_text(session.place)),

@@ -25,10 +25,17 @@ from herdrmap.core.models import (
     ShowResult,
     Terminal,
     ThreadLink,
+    Workset,
 )
 from herdrmap.core.seams import AttentionSource, BranchReader, Plugin, TerminalHost
+from herdrmap.data.git import main_folder
 from herdrmap.data.workset import read_workset
-from herdrmap.utils.config import GIT_READ_WORKERS, STREAM_NAME_PREFIX, WORKSET_RELATIVE_PATH
+from herdrmap.utils.config import (
+    GIT_READ_WORKERS,
+    SESSIONS_WORKSET_RELATIVE_PATH,
+    STREAM_NAME_PREFIX,
+    WORKSET_RELATIVE_PATH,
+)
 from herdrmap.utils.logging import initialise_logger
 
 logger = initialise_logger(__name__)
@@ -113,36 +120,95 @@ def needs_you_reason(status: AgentStatus, attention: Attention | None) -> NeedsY
     return None
 
 
-def stream_workset(stream: Terminal, root: Terminal) -> FoundWorkset | None:
-    # The stream's goal and Inbox thread, looked for in the workset under its project root's
-    # folder and then its own (the same folder for a root). Each comes from the first folder
-    # whose workset has it, so the goal and the thread may come from different folders.
-    # Folders on another machine are not read.
-    if stream.name is None:
-        return None
-    stream_folder_name = stream.name.removeprefix(STREAM_NAME_PREFIX)
-    if not stream_folder_name or "/" in stream_folder_name or stream_folder_name in {".", ".."}:
-        # Refuse a name that would read outside docs/streams.
-        return None
-    relative_path = WORKSET_RELATIVE_PATH.format(stream=stream_folder_name)
-    folders: list[Path] = []
-    for candidate in (root, stream):
-        if candidate.machine is None and candidate.cwd not in folders:
-            folders.append(candidate.cwd)
+def _is_one_folder_name(name: str) -> bool:
+    # A name that stays one folder down: not empty, no "/", not "." or "..", and no control
+    # or other unprintable character (a NUL byte would make the path unusable).
+    return (
+        bool(name)
+        and "/" not in name
+        and name not in {".", ".."}
+        and all(character.isprintable() for character in name)
+    )
+
+
+class _WorksetReader:
+    # Reads for one map build: each folder's main folder (the folder itself outside git) and
+    # each workset file at most once, however many sessions share them. These are small file
+    # reads on the calling thread with no time limit, an accepted risk (as for the docs/streams
+    # read before), unlike git commands, which run on the worker pool with a timeout.
+    def __init__(self) -> None:
+        self._main_folders: dict[Path, Path] = {}
+        self._worksets: dict[Path, Workset | None] = {}
+
+    def main_folder(self, folder: Path) -> Path:
+        if folder not in self._main_folders:
+            self._main_folders[folder] = main_folder(folder) or folder
+        return self._main_folders[folder]
+
+    def workset(self, path: Path) -> Workset | None:
+        if path not in self._worksets:
+            self._worksets[path] = read_workset(path)
+        return self._worksets[path]
+
+
+def _workset_places(
+    terminal: Terminal, root: Terminal, role: SessionRole, reader: _WorksetReader
+) -> list[tuple[Path, Path]]:
+    # Each workset file to read, in order, with the folder a thread found there belongs to:
+    # a live local agent session's <main folder>/.sessions/<name>/workset.md, then, for a
+    # stream, docs/streams/<name without "stream-">/workset.md under its project root's folder
+    # and its own (the same folder for a root). Folders on another machine are not read, and
+    # a name that would read outside its folder is refused.
+    if terminal.name is None:
+        return []
+    places: list[tuple[Path, Path]] = []
+    if (
+        terminal.machine is None
+        and is_live_agent_session(terminal)
+        and _is_one_folder_name(terminal.name)
+    ):
+        sessions_folder = reader.main_folder(terminal.cwd)
+        relative_path = SESSIONS_WORKSET_RELATIVE_PATH.format(name=terminal.name)
+        places.append((sessions_folder / relative_path, sessions_folder))
+    stream_folder_name = terminal.name.removeprefix(STREAM_NAME_PREFIX)
+    if role is SessionRole.STREAM and _is_one_folder_name(stream_folder_name):
+        relative_path = WORKSET_RELATIVE_PATH.format(stream=stream_folder_name)
+        folders: list[Path] = []
+        for candidate in (root, terminal):
+            if candidate.machine is None and candidate.cwd not in folders:
+                folders.append(candidate.cwd)
+        places.extend((folder / relative_path, folder) for folder in folders)
+    return places
+
+
+def _session_workset(
+    terminal: Terminal, root: Terminal, role: SessionRole, reader: _WorksetReader
+) -> FoundWorkset | None:
+    # The session's goal, Inbox thread and workset parent, each from the first workset (in
+    # _workset_places order) that has it, so they may come from different files. A thread's
+    # folder is the folder whose workset named it.
     goal: str | None = None
     inbox_thread: str | None = None
     inbox_folder: Path | None = None
-    for folder in folders:
-        workset = read_workset(folder / relative_path)
+    workset_parent: str | None = None
+    for path, folder in _workset_places(terminal, root, role, reader):
+        workset = reader.workset(path)
         if workset is None:
             continue
         if goal is None:
             goal = workset.goal
         if inbox_thread is None and workset.inbox_thread is not None:
             inbox_thread, inbox_folder = workset.inbox_thread, folder
-    if goal is None and inbox_thread is None:
+        if workset_parent is None:
+            workset_parent = workset.parent_name
+    if goal is None and inbox_thread is None and workset_parent is None:
         return None
-    return FoundWorkset(goal=goal, inbox_thread=inbox_thread, inbox_folder=inbox_folder)
+    return FoundWorkset(
+        goal=goal,
+        inbox_thread=inbox_thread,
+        inbox_folder=inbox_folder,
+        workset_parent=workset_parent,
+    )
 
 
 def _extras_of(address: str, contributions: dict[str, PluginContribution]) -> dict[str, JsonValue]:
@@ -185,9 +251,13 @@ def _depth_of(address: str, places: dict[str, ProjectPlace]) -> int:
 def thread_link(
     terminal: Terminal, root: Terminal, found: FoundWorkset | None
 ) -> tuple[str | None, str | None]:
-    # The session's Inbox thread and the folder it belongs to: a herdrmap link first, then the
-    # workset's "Inbox thread:" line. A linked thread's folder follows the workset's order: the
-    # orchestrator's (root) folder, else the session's own, whichever is on this machine.
+    # The session's Inbox thread and the folder it belongs to: a herdrmap link (label) first,
+    # then the workset's "Inbox thread:" line. A linked thread's folder is the orchestrator's
+    # (root) folder, else the session's own, whichever is on this machine (as the docs/streams
+    # worksets are read). A workset thread's folder is the folder whose workset named it: the
+    # main folder for a .sessions workset, the root's or own folder for docs/streams. So the
+    # same id may report a different folder by source when the session's folder is not its
+    # main folder; linked folders are kept as they were.
     if terminal.inbox_thread is not None:
         local = next(
             (candidate.cwd for candidate in (root, terminal) if candidate.machine is None), None
@@ -225,6 +295,7 @@ def _session(
         goal=found.goal if found is not None else None,
         inbox_thread=thread[0],
         inbox_folder=thread[1],
+        workset_parent=found.workset_parent if found is not None else None,
         needs_you=needs_you_reason(terminal.status, None) if is_live_agent else None,
         view_of=terminal.view_of,
         folder_problem=facts.problem if facts is not None else None,
@@ -308,12 +379,13 @@ def _build_map(
     included = [
         terminal for terminal in terminals if include_other or is_live_agent_session(terminal)
     ]
+    workset_reader = _WorksetReader()
     worksets_by_address: dict[str, FoundWorkset | None] = {}
     thread_links_by_address: dict[str, tuple[str | None, str | None]] = {}
     for terminal in included:
         place = places[terminal.address]
         root = by_address[place.project_root]
-        found = stream_workset(terminal, root) if place.role is SessionRole.STREAM else None
+        found = _session_workset(terminal, root, place.role, workset_reader)
         worksets_by_address[terminal.address] = found
         thread_links_by_address[terminal.address] = thread_link(terminal, root, found)
     arrangement = _arrange(terminals, places, include_other=include_other)

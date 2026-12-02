@@ -2,8 +2,8 @@
 
 herdrmap maps your coding-agent sessions into projects. A project is one orchestrator session
 plus the "stream" sessions it started; everything else is a standalone session. For each
-session herdrmap shows its address, name, agent, state, git branch and, for a stream, the goal
-from its workset file.
+session herdrmap shows its address, name, agent, state, git branch and the goal from its
+workset file.
 
 It prints a plain-text tree for people, JSON for programs (other tools, orchestrators,
 agents), and a local page that draws the session graph. Plugins add to all three; the first,
@@ -135,9 +135,9 @@ on the left. The layout is redone when the window's width changes. Each session 
   m live agent children, n of them done, n below m), then **Done** (its agent reported done)
   or **Idle** (anything else). A HEAD whose children are all done is not waiting: it shows its
   own Done or Idle.
-- A stream's goal and Inbox thread each come from the first workset that has it (under the
-  orchestrator's folder, then the stream's own), so they may come from different folders.
-- The title: the stream's workset goal, else the title the session's program set, else its
+- A session's goal and Inbox thread each come from the first workset that has it (see
+  "How sessions are placed" for the order), so they may come from different files.
+- The title: the session's workset goal, else the title the session's program set, else its
   name, else its address. A long title is clamped on the card; hovering the card shows it in
   full, with the address and Inbox thread.
 - Bottom left: agent and model (the model from `--model` on its command line, when present),
@@ -317,10 +317,19 @@ error.
   other agent session is standalone.
 - A project's label is the space its orchestrator sits in, else the orchestrator's name, else
   its folder name, else its address.
-- A stream's goal is read from `docs/streams/<name without "stream-">/workset.md` under its
-  orchestrator's folder, then under the stream's own folder; a folder on another machine is
-  never read. So a stream on another machine gets its goal from its orchestrator's folder when
-  that orchestrator is on this machine, and has no goal otherwise. The first `Goal` heading or
+- Every live agent session on this machine with a name has a workset at
+  `<main folder>/.sessions/<name>/workset.md`, where the main folder is the main working
+  folder of the repository its folder is in (for a git worktree, the main repository's
+  folder, found from the `.git` files without running git), or its own folder outside git.
+  A stream also has the older `docs/streams/<name without "stream-">/workset.md` under its
+  orchestrator's folder, then under the stream's own folder. Each of the goal, the Inbox
+  thread and the `Parent:` name comes from the first of these that has it, `.sessions`
+  first; a thread's folder is the folder whose workset named it (the main folder for
+  `.sessions`). A name that would leave its folder (empty, `.`, `..` or with a `/`) is not
+  read, and a folder on another machine is never read. So a stream on another machine gets
+  its goal from its orchestrator's `docs/streams` folder when that orchestrator is on this
+  machine, and has no goal otherwise. A `.sessions` workset has the lines `Session:`,
+  `Parent:` (a session name), `Goal:` and `Inbox thread:`. The first `Goal` heading or
   line wins (`## Goal`, `## Goal (v2)`, `**Goal:** ...`, `- Goal: ...`); the goal is the first
   content line after it, skipping subheadings deeper than a Goal heading (`## Goals`,
   `### Must`, `- Ship it.` gives "Ship it."), cut to 120 characters.
@@ -428,9 +437,10 @@ A session:
 | `parent` | The live parent's address, or null. |
 | `depth` | 0 for an orchestrator or a session outside a project, 1 for its streams, and so on. |
 | `branch` | The checked-out git branch, or null. |
-| `goal` | A stream's workset goal, or null. |
-| `inbox_thread` | The session's Inbox thread id: its `herdrmap link` thread (any session), else a stream's workset line; or null. |
+| `goal` | The session's workset goal, or null. |
+| `inbox_thread` | The session's Inbox thread id: its `herdrmap link` thread (any session), else its workset line; or null. |
 | `inbox_folder` | The folder whose workset named that thread (the thread's project), or null. |
+| `workset_parent` | The session name on its workset's `Parent:` line, or null. Shown only: it does not set `parent`. |
 | `attention` | `{"open_questions", "actions"}` of its Inbox thread, or null (no thread, not read, or `--attention none`). `open_questions` excludes action items (it is the Inbox's open count minus its actions); `actions` counts the open action items. |
 | `needs_you` | `blocked`, `error`, `open_question`, `open_action` or null; set for live agent sessions only. |
 | `view_of` | For a view tab, the session it shows (a name or an address as written), else null. |

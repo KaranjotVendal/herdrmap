@@ -118,17 +118,21 @@ class Terminal(BaseModel, frozen=True):
 
 
 class Workset(BaseModel, frozen=True):
-    # What herdrmap reads from a stream's workset file: its goal and its Inbox thread id.
+    # What herdrmap reads from a session's workset file: its goal, its Inbox thread id and
+    # the name of the session its "Parent:" line names.
     goal: str | None = None
     inbox_thread: str | None = None
+    parent_name: str | None = None
 
 
 class FoundWorkset(BaseModel, frozen=True):
-    # A stream's goal and Inbox thread, each from the first folder whose workset has it, and
-    # the folder the thread came from (None without a thread).
+    # A session's goal, Inbox thread and workset parent (the name its "Parent:" line names),
+    # each from the first workset that has it, and the folder the thread came from (None
+    # without a thread).
     goal: str | None = None
     inbox_thread: str | None = None
     inbox_folder: Path | None = None
+    workset_parent: str | None = None
 
 
 class ThreadLink(BaseModel, frozen=True):
@@ -161,7 +165,7 @@ class Session(BaseModel, frozen=True):
     # One terminal in the map, with what herdrmap found out about it. `depth` is 0 for a
     # project's orchestrator and for standalone and other terminals, 1 for its streams, 2 for
     # a stream's own streams, and so on. `branch` is read for live local agent sessions only;
-    # `goal` is the workset goal of a stream.
+    # `goal` is the session's workset goal.
     address: str
     name: str | None
     place: Place | None
@@ -179,6 +183,9 @@ class Session(BaseModel, frozen=True):
     # folder whose workset named it (the thread's project); both None without a link.
     inbox_thread: str | None = None
     inbox_folder: str | None = None
+    # The session name its workset's "Parent:" line names; shown only, it does not set
+    # `parent`.
+    workset_parent: str | None = None
     # What the thread asks of the person (None without a thread, when it could not be read or
     # attention was not read), and why the session needs the person, if it does.
     attention: Attention | None = None

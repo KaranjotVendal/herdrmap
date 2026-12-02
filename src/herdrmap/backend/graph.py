@@ -41,7 +41,7 @@ def _status_of(session: Session, children: list[Session]) -> CardStatus:
 
 
 def card_title(session: Session, details: TerminalDetails | None) -> str:
-    # The stream's workset goal, else the title its program set, else its name, else its
+    # The session's workset goal, else the title its program set, else its name, else its
     # address.
     title = details.title if details is not None else None
     return session.goal or title or session.name or session.address

@@ -155,3 +155,16 @@ def test_show_says_why_a_threads_attention_is_missing(state: TerminalState, show
 
     assert result.exit_code == 0
     assert shown in result.stdout.splitlines()
+
+
+def test_show_names_the_workset_parent(tmp_path: Path) -> None:
+    folder = tmp_path / "acme-shop"
+    workset = folder / ".sessions" / "stream-checkout" / "workset.md"
+    workset.parent.mkdir(parents=True)
+    workset.write_text("Session: stream-checkout\nParent: acme-shop-orchestrator\n")
+    terminals = [make_terminal("t48", name="stream-checkout", cwd=folder)]
+
+    result = _invoke(terminals, "show", "t48")
+
+    assert result.exit_code == 0
+    assert "  workset parent: acme-shop-orchestrator" in result.stdout.splitlines()

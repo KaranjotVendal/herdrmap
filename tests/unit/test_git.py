@@ -5,9 +5,10 @@ import subprocess
 from pathlib import Path
 
 import pytest
+from worktree_repos import add_worktree, git, make_repository
 
 from herdrmap.core.models import FolderProblem
-from herdrmap.data.git import current_branch, folder_problem
+from herdrmap.data.git import current_branch, folder_problem, main_folder
 
 
 def _git(folder: Path, *args: str) -> None:
@@ -143,3 +144,59 @@ def test_folder_problem_reads_why_git_failed(
     git = _stand_in_git(tmp_path, stderr)
 
     assert folder_problem(folder, git_binary=str(git)) is expected
+
+
+@pytest.mark.parametrize(
+    "layout, expected",
+    [
+        ("repository", "acme-shop"),
+        ("repository-subfolder", "acme-shop"),
+        ("worktree", "acme-shop"),
+        ("worktree-subfolder", "acme-shop"),
+        ("not-in-git", None),
+        ("gitdir-gone", None),
+        ("not-a-gitdir-line", None),
+        ("bare-common-dir", None),
+        ("bare-repository-named-dot-git", None),
+    ],
+)
+def test_main_folder(tmp_path: Path, layout: str, expected: str | None) -> None:
+    repository = make_repository(tmp_path)
+    worktree = add_worktree(repository, "acme-shop-checkout", "checkout-flow")
+    loose = (tmp_path / "loose").resolve()
+    loose.mkdir()
+    bare_gitdir = tmp_path / "acme-shop.git" / "worktrees" / "checkout"
+    bare_gitdir.mkdir(parents=True)
+    (bare_gitdir / "commondir").write_text("../..\n")
+    git_files = {
+        "gitdir-gone": f"gitdir: {tmp_path / 'gone' / '.git' / 'worktrees' / 'checkout'}\n",
+        "not-a-gitdir-line": "something else\n",
+        "bare-common-dir": f"gitdir: {bare_gitdir}\n",
+    }
+    if layout in git_files:
+        (loose / ".git").write_text(git_files[layout])
+    if layout == "bare-repository-named-dot-git":
+        git(loose, "init", "-q", "--bare", ".git")
+    (repository / "src").mkdir()
+    (worktree / "src").mkdir()
+    folders = {
+        "repository": repository,
+        "repository-subfolder": repository / "src",
+        "worktree": worktree,
+        "worktree-subfolder": worktree / "src",
+    }
+
+    found = main_folder(folders.get(layout, loose))
+
+    assert found == (None if expected is None else tmp_path.resolve() / expected)
+
+
+def test_a_worktree_reached_through_a_symlink_gives_its_main_folder_through_it(
+    tmp_path: Path,
+) -> None:
+    repository = make_repository(tmp_path / "real")
+    add_worktree(repository, "acme-shop-checkout", "checkout-flow")
+    linked = tmp_path / "linked"
+    linked.symlink_to(tmp_path / "real")
+
+    assert main_folder(linked / "acme-shop-checkout") == linked / "acme-shop"

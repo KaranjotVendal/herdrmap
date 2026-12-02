@@ -13,7 +13,9 @@ from herdrmap_fakes import (
     RecordingHandler,
     make_terminal,
 )
+from worktree_repos import add_worktree, make_repository
 
+from herdrmap.backend import herd_map as herd_map_module
 from herdrmap.backend.herd_map import build_map, read_map, thread_links
 from herdrmap.core.models import (
     AgentStatus,
@@ -34,6 +36,180 @@ def _write_workset(folder: Path, stream: str, goal: str) -> None:
     workset = folder / "docs" / "streams" / stream / "workset.md"
     workset.parent.mkdir(parents=True)
     workset.write_text(f"# Stream\n\n## Goal\n{goal}\n")
+
+
+def _write_sessions_workset(folder: Path, name: str, text: str) -> None:
+    workset = folder / ".sessions" / name / "workset.md"
+    workset.parent.mkdir(parents=True)
+    workset.write_text(text)
+
+
+_SESSIONS_WORKSET = (
+    "Session: stream-checkout\n"
+    "Parent: acme-shop-orchestrator\n"
+    "Goal: Ship the checkout page.\n"
+    "Inbox thread: msg_01ABC\n"
+)
+
+
+def test_a_stream_in_a_worktree_reads_its_workset_from_the_main_folder(tmp_path: Path) -> None:
+    repository = make_repository(tmp_path)
+    worktree = add_worktree(repository, "acme-shop-checkout", "checkout-flow")
+    _write_sessions_workset(repository, "stream-checkout", _SESSIONS_WORKSET)
+    terminals = [
+        make_terminal("t7", name="acme-shop-orchestrator", cwd=repository),
+        make_terminal("t48", name="stream-checkout", cwd=worktree, parent="t7"),
+    ]
+
+    stream = build_map(terminals, FakeBranchReader(), include_other=False).projects[0].sessions[1]
+
+    assert (stream.goal, stream.inbox_thread, stream.inbox_folder, stream.workset_parent) == (
+        "Ship the checkout page.",
+        "msg_01ABC",
+        str(repository),
+        "acme-shop-orchestrator",
+    )
+
+
+@pytest.mark.parametrize(
+    "name, parent, expected_role",
+    [
+        ("acme-shop-orchestrator", None, SessionRole.ORCHESTRATOR),
+        ("stream-checkout", "t7", SessionRole.STREAM),
+        ("docs-helper", None, SessionRole.STANDALONE),
+    ],
+    ids=["orchestrator", "stream", "standalone"],
+)
+def test_every_live_local_session_reads_its_sessions_workset_outside_git(
+    tmp_path: Path, name: str, parent: str | None, expected_role: SessionRole
+) -> None:
+    folder = tmp_path / "acme-shop"
+    _write_sessions_workset(folder, name, f"Goal: The goal of {name}.\n")
+    terminals = [
+        make_terminal("t7", name="acme-shop-orchestrator", cwd=folder),
+        make_terminal("t48", name="stream-checkout", cwd=folder, parent="t7"),
+        make_terminal("t30", name="docs-helper", cwd=folder),
+    ]
+
+    herd_map = build_map(terminals, FakeBranchReader(), include_other=False)
+
+    [session] = [
+        session
+        for session in [*herd_map.projects[0].sessions, *herd_map.standalone]
+        if session.name == name
+    ]
+    assert (session.role, session.goal) == (expected_role, f"The goal of {name}.")
+
+
+@pytest.mark.parametrize(
+    "sessions_text, expected_goal, expected_thread",
+    [
+        (None, "From docs streams.", "msg_01DOCS"),
+        ("Goal: From sessions.\n", "From sessions.", "msg_01DOCS"),
+        (
+            "Goal: From sessions.\nInbox thread: msg_01SESSIONS\n",
+            "From sessions.",
+            "msg_01SESSIONS",
+        ),
+    ],
+    ids=["docs-streams-alone", "sessions-goal-wins", "sessions-thread-wins"],
+)
+def test_the_sessions_workset_comes_before_docs_streams(
+    tmp_path: Path, sessions_text: str | None, expected_goal: str, expected_thread: str
+) -> None:
+    folder = tmp_path / "acme-shop"
+    workset = folder / "docs" / "streams" / "checkout" / "workset.md"
+    workset.parent.mkdir(parents=True)
+    workset.write_text("## Goal\nFrom docs streams.\nInbox thread: msg_01DOCS\n")
+    if sessions_text is not None:
+        _write_sessions_workset(folder, "stream-checkout", sessions_text)
+    terminals = [
+        make_terminal("t7", cwd=folder),
+        make_terminal("t48", name="stream-checkout", cwd=folder, parent="t7"),
+    ]
+
+    stream = build_map(terminals, FakeBranchReader(), include_other=False).projects[0].sessions[1]
+
+    assert (stream.goal, stream.inbox_thread, stream.inbox_folder) == (
+        expected_goal,
+        expected_thread,
+        str(folder),
+    )
+
+
+@pytest.mark.parametrize(
+    "name, escaped_workset",
+    [
+        ("helper/../../escape", "escape/workset.md"),
+        ("..", "workset.md"),
+        (".", ".sessions/workset.md"),
+    ],
+    ids=["slash", "dot-dot", "dot"],
+)
+def test_a_name_that_leaves_the_sessions_folder_is_refused(
+    tmp_path: Path, name: str, escaped_workset: str
+) -> None:
+    folder = tmp_path / "acme-shop"
+    workset = folder / escaped_workset
+    workset.parent.mkdir(parents=True)
+    workset.write_text("Goal: Not this session's goal.\n")
+    terminals = [make_terminal("t30", name=name, cwd=folder)]
+
+    [session] = build_map(terminals, FakeBranchReader(), include_other=False).standalone
+
+    assert session.goal is None
+
+
+@pytest.mark.parametrize(
+    "name",
+    ["acme\x00shop", "stream-acme\x00shop", "acme\nshop", "stream-acme\x1bshop"],
+    ids=["nul", "stream-nul", "newline", "stream-escape"],
+)
+def test_a_name_with_a_control_character_is_not_read(tmp_path: Path, name: str) -> None:
+    folder = tmp_path / "acme-shop"
+    folder.mkdir()
+    terminals = [
+        make_terminal("t7", cwd=folder),
+        make_terminal("t48", name=name, cwd=folder, parent="t7"),
+    ]
+
+    stream = build_map(terminals, FakeBranchReader(), include_other=False).projects[0].sessions[1]
+
+    assert (stream.goal, stream.inbox_thread, stream.workset_parent) == (None, None, None)
+
+
+def test_a_session_on_another_machine_reads_no_sessions_workset(tmp_path: Path) -> None:
+    folder = tmp_path / "acme-shop"
+    _write_sessions_workset(folder, "docs-helper", "Goal: Not read.\nParent: acme-lead\n")
+    terminals = [
+        make_terminal("build-box/t30", name="docs-helper", cwd=folder, machine="build-box")
+    ]
+
+    [session] = build_map(terminals, FakeBranchReader(), include_other=False).standalone
+
+    assert (session.goal, session.workset_parent) == (None, None)
+
+
+def test_each_folder_main_folder_is_read_once_per_map(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    folder = tmp_path / "acme-shop"
+    asked: list[Path] = []
+
+    def counting_main_folder(cwd: Path) -> Path | None:
+        asked.append(cwd)
+        return None
+
+    monkeypatch.setattr(herd_map_module, "main_folder", counting_main_folder)
+    terminals = [
+        make_terminal("t7", name="acme-shop-orchestrator", cwd=folder),
+        make_terminal("t48", name="stream-checkout", cwd=folder, parent="t7"),
+        make_terminal("t49", name="stream-payments", cwd=folder, parent="t7"),
+    ]
+
+    build_map(terminals, FakeBranchReader(), include_other=False)
+
+    assert asked == [folder]
 
 
 def test_the_branch_is_read_once_per_folder_of_live_local_agent_sessions() -> None:
@@ -89,7 +265,7 @@ def test_a_stream_goal_comes_from_its_workset(
     assert herd_map.projects[0].sessions[1].goal == expected
 
 
-def test_only_streams_get_a_workset_goal(tmp_path: Path) -> None:
+def test_only_streams_read_the_docs_streams_workset(tmp_path: Path) -> None:
     folder = tmp_path / "acme-shop"
     for stream in ("acme-lead", "docs-site"):
         _write_workset(folder, stream, "Not a stream's goal.")

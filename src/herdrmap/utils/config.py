@@ -28,7 +28,10 @@ GIT_FOLDER_CHECK_TIMEOUT_SECONDS = 3.0
 # How many session folders have their git facts (branch, folder check) read at once.
 GIT_READ_WORKERS = 8
 
-# A stream's workset file, relative to its project root's folder (or its own folder); the
+# A session's workset file, relative to the main working folder of the repository its folder
+# is in (its own folder outside git); name is its terminal name.
+SESSIONS_WORKSET_RELATIVE_PATH = ".sessions/{name}/workset.md"
+# A stream's older workset file, relative to its project root's folder (or its own folder); the
 # stream is its terminal name without STREAM_NAME_PREFIX.
 WORKSET_RELATIVE_PATH = "docs/streams/{stream}/workset.md"
 STREAM_NAME_PREFIX = "stream-"

@@ -13,6 +13,7 @@ All notable changes to this project are recorded here. The format follows
 
 ### Added
 
+- Worksets are read for every live agent session on this machine with a name, first from `<main folder>/.sessions/<name>/workset.md` (the main folder is the repository's main working folder, also for a git worktree, found without running git; the session's own folder outside git), then for streams from `docs/streams` as before; map and show JSON gain `workset_parent` (the workset's `Parent:` name, shown only; it does not set `parent`), and `show` prints it as "workset parent". Additive: map JSON stays version 3.
 - `worktree ls --json` gains, per worktree, `unpushed`, `behind_trunk`, `last_commit_at`, `upstream`, `upstream_gone`, `precious_ignored` and the two verdicts `folder_verdict` (with `folder_reason`) and `branch_verdict` (with `branch_done_by`), and map's `worktree` extras gain `folder_verdict`, `branch_verdict`, `trunk` and `last_commit_at`; config keys `worktree_stale_days` and `worktree_rebuildable` tune them. Additive: worktree JSON stays version 1, map JSON stays version 3, and the text table is unchanged (`worktree rm` uses the verdicts too; see Changed). For `ls`, `map`, `show` and `page`, ignored files are read (one `git ls-files --directory` per worktree) only for worktrees that are otherwise safe, so DIRTY's `git status` and its cost are unchanged; `worktree rm` reads them for any folder it may remove.
 
 ### Fixed

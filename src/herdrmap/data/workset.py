@@ -27,6 +27,17 @@ _INBOX_THREAD_LABEL = re.compile(
     r"^[*_]*inbox thread(?:\s+[A-Za-z-]+){0,2}[*_]*\s*:", re.IGNORECASE
 )
 _INBOX_THREAD_MENTION = re.compile(r"inbox thread", re.IGNORECASE)
+# A Parent line, once its markers are gone: "Parent: acme-lead", "**Parent:** `acme-lead`"
+# (any case). The group is the text after the colon.
+_PARENT_LABEL = re.compile(r"^[*_]*parent[*_]*\s*:[*_]*\s*(.*)$", re.IGNORECASE)
+_PARENT_NAME_WRAPPING = "*_`"
+# Punctuation that may end a Parent line ("Parent: acme-lead.") and is not part of the name.
+_PARENT_NAME_TRAILING = ".,;:"
+# A session name: letters, digits, ".", "_", "-" and "/", not starting or ending with "." or
+# "/".
+_SESSION_NAME = re.compile(r"^[A-Za-z0-9_-](?:[A-Za-z0-9._/-]*[A-Za-z0-9_-])?$")
+# Values that say there is no parent (compared in lower case).
+_NO_PARENT_PLACEHOLDERS = {"none", "n/a", "na", "-", "\u2014", "(none)", "null", "tbd"}
 _THREAD_ID = re.compile(r"(?<![A-Za-z0-9_])(msg_[A-Za-z0-9_]+)")
 _HEADING_PREFIX = "#"
 _EMPHASIS_CHARACTERS = "*_ "
@@ -113,16 +124,45 @@ def inbox_thread_from_text(text: str) -> str | None:
     return _first_thread_id(labelled) or _first_thread_id(mentioning)
 
 
+def _plausible_session_name(text: str) -> str | None:
+    # The name without emphasis, backticks or trailing punctuation around it; None for a
+    # placeholder ("none", "n/a", "tbd", ...) or anything that is not a session name (a
+    # sentence, an empty value, characters a session name does not have).
+    name = text.strip().strip(_PARENT_NAME_WRAPPING).rstrip(_PARENT_NAME_TRAILING)
+    name = name.strip(_PARENT_NAME_WRAPPING)
+    if name.lower() in _NO_PARENT_PLACEHOLDERS or _SESSION_NAME.match(name) is None:
+        return None
+    return name
+
+
+def parent_name_from_text(text: str) -> str | None:
+    # The session name on the first line labelled "Parent:" that names a plausible one.
+    for line in text.splitlines():
+        match = _PARENT_LABEL.match(_without_markers(line))
+        if match is None:
+            continue
+        name = _plausible_session_name(match.group(1))
+        if name is not None:
+            return name
+    return None
+
+
 def read_workset(path: Path) -> Workset | None:
-    # The goal and Inbox thread of the workset file at `path`; None when it is missing or
-    # unreadable.
+    # The goal, Inbox thread and parent name of the workset file at `path`; None when it is
+    # missing or unreadable.
     try:
         text = path.read_text(encoding="utf-8")
-    except OSError, UnicodeDecodeError:
+    except OSError, ValueError:
+        # ValueError: text that is not UTF-8 (UnicodeDecodeError), or a path with a NUL byte.
         return None
-    workset = Workset(goal=goal_from_text(text), inbox_thread=inbox_thread_from_text(text))
+    workset = Workset(
+        goal=goal_from_text(text),
+        inbox_thread=inbox_thread_from_text(text),
+        parent_name=parent_name_from_text(text),
+    )
     logger.debug(
         f"workset read path={path} has_goal={workset.goal is not None} "
-        f"has_inbox_thread={workset.inbox_thread is not None}"
+        f"has_inbox_thread={workset.inbox_thread is not None} "
+        f"has_parent={workset.parent_name is not None}"
     )
     return workset

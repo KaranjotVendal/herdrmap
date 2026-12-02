@@ -5,7 +5,12 @@ from pathlib import Path
 import pytest
 
 from herdrmap.core.models import Workset
-from herdrmap.data.workset import goal_from_text, inbox_thread_from_text, read_workset
+from herdrmap.data.workset import (
+    goal_from_text,
+    inbox_thread_from_text,
+    parent_name_from_text,
+    read_workset,
+)
 
 
 @pytest.mark.parametrize(
@@ -130,16 +135,88 @@ def test_inbox_thread_from_text(text: str, expected: str | None) -> None:
 
 
 @pytest.mark.parametrize(
+    "text, expected",
+    [
+        ("Parent: acme-shop-orchestrator\n", "acme-shop-orchestrator"),
+        ("parent:acme-shop-orchestrator\n", "acme-shop-orchestrator"),
+        ("- **Parent:** `acme-shop-orchestrator`\n", "acme-shop-orchestrator"),
+        ("## Parent: acme-shop-orchestrator\n", "acme-shop-orchestrator"),
+        ("Parent: the lead session\nParent: acme-shop-orchestrator\n", "acme-shop-orchestrator"),
+        ("Parent:\nacme-shop-orchestrator\n", None),
+        ("Parent: the lead session\n", None),
+        ("Parent session started me\n", None),
+        ("Grandparent: acme-shop-orchestrator\n", None),
+        ("Goal: ship it\n", None),
+        ("Parent: acme-shop-orchestrator.\n", "acme-shop-orchestrator"),
+        ("Parent: `acme-shop-orchestrator`,\n", "acme-shop-orchestrator"),
+        ("Parent: acme/checkout_v2.1\n", "acme/checkout_v2.1"),
+        ("Parent: none\n", None),
+        ("Parent: None.\n", None),
+        ("Parent: N/A\n", None),
+        ("Parent: na\n", None),
+        ("Parent: -\n", None),
+        ("Parent: \u2014\n", None),
+        ("Parent: (none)\n", None),
+        ("Parent: NULL\n", None),
+        ("Parent: TBD\n", None),
+        ("Parent: .hidden\n", None),
+        ("Parent: acme-shop/\n", None),
+        ("Parent: acme@shop\n", None),
+        ("Parent: none\nParent: acme-shop-orchestrator\n", "acme-shop-orchestrator"),
+    ],
+    ids=[
+        "plain",
+        "lowercase-no-space",
+        "bold-list-item-backticks",
+        "heading",
+        "first-plausible-line-wins",
+        "empty-value",
+        "value-with-spaces",
+        "no-colon",
+        "another-label",
+        "absent",
+        "trailing-period",
+        "backticks-then-comma",
+        "dots-slashes-underscores",
+        "none",
+        "none-with-period",
+        "n-slash-a",
+        "na",
+        "dash",
+        "em-dash",
+        "parenthesised-none",
+        "null",
+        "tbd",
+        "leading-dot",
+        "trailing-slash",
+        "character-a-name-lacks",
+        "placeholder-then-a-name",
+    ],
+)
+def test_parent_name_from_text(text: str, expected: str | None) -> None:
+    assert parent_name_from_text(text) == expected
+
+
+@pytest.mark.parametrize(
     "content, expected",
     [
         (
             "## Goal\nShip the checkout flow.\n\nInbox thread: msg_01ABC\n",
             Workset(goal="Ship the checkout flow.", inbox_thread="msg_01ABC"),
         ),
+        (
+            "Session: stream-checkout\nParent: acme-shop-orchestrator\n"
+            "Goal: Ship the checkout page.\nInbox thread: msg_01ABC\n",
+            Workset(
+                goal="Ship the checkout page.",
+                inbox_thread="msg_01ABC",
+                parent_name="acme-shop-orchestrator",
+            ),
+        ),
         ("## Notes\nnothing here\n", Workset()),
         (None, None),
     ],
-    ids=["goal-and-thread", "neither", "absent"],
+    ids=["goal-and-thread", "sessions-workset", "neither", "absent"],
 )
 def test_read_workset(tmp_path: Path, content: str | None, expected: Workset | None) -> None:
     workset = tmp_path / "workset.md"
@@ -147,3 +224,7 @@ def test_read_workset(tmp_path: Path, content: str | None, expected: Workset | N
         workset.write_text(content)
 
     assert read_workset(workset) == expected
+
+
+def test_a_path_with_a_nul_byte_reads_as_no_workset(tmp_path: Path) -> None:
+    assert read_workset(tmp_path / ".sessions" / "acme\x00shop" / "workset.md") is None

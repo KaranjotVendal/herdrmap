@@ -73,7 +73,7 @@ def test_map_prints_a_tree_per_project_then_standalone_sessions() -> None:
         "  t7            acme-lead        claude-code  idle     main",
         "    t48         stream-checkout  claude-code  working  checkout-flow",
         "",
-        "acme-build",
+        "acme-build  under stream-checkout",
         "  build-box/t3  stream-build     claude-code  idle     -",
         "",
         "standalone",

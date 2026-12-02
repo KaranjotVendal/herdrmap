@@ -17,6 +17,7 @@ All notable changes to this project are recorded here. The format follows
 
 ### Added
 
+- Text `map` says who started a project's top session whose parent is in another place (not a home base): `under <parent>` (name, with its address when the name is shared, else address) on the project heading when every top shares that parent, else `(under <parent>)` on a line under that session's row. JSON, the page and `show` are unchanged.
 - Home bases: a session labelled `pan.role=orchestrator` that started at least one other labelled orchestrator has the new role `home_base` and is in no project; the unlabelled one-off sessions it started are `standalone` (parent kept; an orchestrator when they started sessions of their own). Map JSON gains a top-level `home_bases` list (before `projects`; `map` prints a "home bases" section first; `show` finds them by address or name), and the page's graph gains `home_bases` (cards drawn before the projects). Additive: map JSON stays version 3.
 - Map and show JSON projects gain `folder` (the project folder's path) and `machine` (null on this machine). Additive: version 3.
 - Page cards gain `started_by`: the parent's name (else address) when the parent is not a card of the same project, drawn as a small "started by" note; graph edges now only join cards of the same project. Additive: version 3.

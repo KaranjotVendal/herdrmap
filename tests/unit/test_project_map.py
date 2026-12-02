@@ -1,10 +1,12 @@
 from __future__ import annotations
 
+import logging
 from pathlib import Path
 
 import pytest
-from herdrmap_fakes import make_terminal
+from herdrmap_fakes import RecordingHandler, make_terminal
 
+from herdrmap.backend import project_map as project_map_module
 from herdrmap.backend.project_map import (
     agent_name,
     agent_program,
@@ -15,6 +17,7 @@ from herdrmap.backend.project_map import (
 from herdrmap.core.models import (
     AgentStatus,
     Place,
+    ProjectFolder,
     ProjectPlace,
     SessionRole,
     Terminal,
@@ -36,24 +39,43 @@ _STREAM_OTHER_SPACE = make_terminal(
     "t20", name="refund-bug", place=Place(space="refund-bug", tab="diagnosis"), parent="t7"
 )
 _STANDALONE = make_terminal("t30", name="docs-site", place=Place(space="docs", tab="1"))
+_SHOP_FOLDER = ProjectFolder(path=Path("/home/dev/acme-shop"))
 
 
-def _summary_of(places: dict[str, ProjectPlace]) -> dict[str, tuple[str | None, str, str, str]]:
+def _summary_of(
+    places: dict[str, ProjectPlace],
+) -> dict[str, tuple[str | None, str, str | None, str | None, int]]:
     return {
-        address: (place.parent, place.role.value, place.project, place.project_root)
+        address: (
+            place.parent,
+            place.role.value,
+            place.project_label,
+            place.project_root,
+            place.depth,
+        )
         for address, place in places.items()
     }
 
 
-def test_an_orchestrator_and_its_streams_share_its_project() -> None:
-    places = map_projects([_ORCHESTRATOR, _STREAM_SAME_SPACE, _STREAM_OTHER_SPACE, _STANDALONE])
+def _local(path: str) -> ProjectFolder:
+    return ProjectFolder(path=Path(path))
+
+
+def test_an_orchestrator_and_its_streams_share_its_folder_project() -> None:
+    # The caller worked out each folder (t48 is a worktree of acme-shop); t20 sits elsewhere.
+    folders = {"t7": _SHOP_FOLDER, "t48": _SHOP_FOLDER, "t20": _local("/home/dev/refund-bug")}
+
+    places = map_projects(
+        [_ORCHESTRATOR, _STREAM_SAME_SPACE, _STREAM_OTHER_SPACE, _STANDALONE], folders
+    )
 
     assert _summary_of(places) == {
-        "t7": (None, "orchestrator", "acme-shop", "t7"),
-        "t48": ("t7", "stream", "acme-shop", "t7"),
-        "t20": ("t7", "stream", "acme-shop", "t7"),
-        "t30": (None, "standalone", "docs", "t30"),
+        "t7": (None, "orchestrator", "acme-shop", "t7", 0),
+        "t48": ("t7", "stream", "acme-shop", "t7", 1),
+        "t20": ("t7", "stream", "refund-bug", "t20", 0),
+        "t30": (None, "standalone", None, None, 0),
     }
+    assert places["t48"].project == _SHOP_FOLDER
 
 
 @pytest.mark.parametrize(
@@ -72,9 +94,7 @@ def test_a_stream_without_a_live_parent_stands_alone(parent: Terminal | None) ->
 
     place = map_projects(terminals)["t48"]
 
-    assert place == ProjectPlace(
-        parent=None, role=SessionRole.STANDALONE, project="stream-checkout", project_root="t48"
-    )
+    assert place == ProjectPlace(parent=None, role=SessionRole.STANDALONE, coordinator="t48")
 
 
 @pytest.mark.parametrize(
@@ -231,19 +251,23 @@ def test_a_claude_session_that_has_not_reported_yet_is_a_stream() -> None:
     assert places["t9"].role is SessionRole.STREAM
 
 
-def test_a_remote_child_of_a_local_stream_joins_its_project() -> None:
-    local_stream = make_terminal("t137", name="build-copy", parent="t1k")
-    remote = make_terminal("build-box/t13", name="build", machine="build-box", parent="t137")
-
-    places = map_projects(
-        [make_terminal("t1k", place=Place(space="platform", tab="2")), local_stream, remote]
+def test_a_remote_child_of_a_local_stream_is_a_top_of_its_own_machines_project() -> None:
+    # The same path on another machine is another folder.
+    platform = Path("/home/dev/platform")
+    local_stream = make_terminal("t137", name="build-copy", cwd=platform, parent="t1k")
+    remote = make_terminal(
+        "build-box/t13", name="build", cwd=platform, machine="build-box", parent="t137"
     )
 
+    places = map_projects([make_terminal("t1k", cwd=platform), local_stream, remote])
+
     assert _summary_of(places) == {
-        "t1k": (None, "orchestrator", "platform", "t1k"),
-        "t137": ("t1k", "stream", "platform", "t1k"),
-        "build-box/t13": ("t137", "stream", "platform", "t1k"),
+        "t1k": (None, "orchestrator", "platform", "t1k", 0),
+        "t137": ("t1k", "stream", "platform", "t1k", 1),
+        "build-box/t13": ("t137", "stream", "platform", "build-box/t13", 0),
     }
+    assert places["build-box/t13"].project == ProjectFolder(machine="build-box", path=platform)
+    assert places["build-box/t13"].coordinator == "t1k"
 
 
 @pytest.mark.parametrize(
@@ -266,7 +290,7 @@ def test_a_parent_cycle_is_cut_at_the_terminal_the_host_lists_first(
     places = map_projects(terminals)
 
     assert places["t2"].parent is None
-    assert {place.project_root for place in places.values()} == {"t2"}
+    assert {place.coordinator for place in places.values()} == {"t2"}
 
 
 def test_a_cycle_cut_follows_the_host_order_not_text_order() -> None:
@@ -278,30 +302,314 @@ def test_a_cycle_cut_follows_the_host_order_not_text_order() -> None:
     assert places["t10"].parent == "t9"
 
 
-@pytest.mark.parametrize(
-    "root, expected",
-    [
-        (
-            make_terminal(
-                "t1", name="api", place=Place(space="payments", tab="3"), cwd=Path("/w/api")
-            ),
-            "payments",
-        ),
-        (
-            make_terminal("t1", name="api", place=Place(space="payments"), cwd=Path("/w/api")),
-            "payments",
-        ),
-        (make_terminal("t1", name="api", place=None, cwd=Path("/w/api-repo")), "api"),
-        (make_terminal("t1", name=None, place=None, cwd=Path("/w/api-repo")), "api-repo"),
-        (make_terminal("t1", name=None, place=Place(tab="1"), cwd=Path("/")), "t1"),
-    ],
-    ids=["space", "space-without-tab", "name", "folder", "address"],
-)
-def test_the_project_label_falls_back_from_space_to_name_to_folder(
-    root: Terminal, expected: str
-) -> None:
-    child = make_terminal("t2", name="child", place=Place(space="elsewhere"), parent="t1")
+def test_the_project_label_is_the_folder_name_not_the_space() -> None:
+    root = make_terminal("t1", name="api", place=Place(space="payments"), cwd=Path("/w/api-repo"))
+    child = make_terminal(
+        "t2", place=Place(space="elsewhere"), cwd=Path("/w/api-repo"), parent="t1"
+    )
 
     places = map_projects([root, child])
 
-    assert places["t2"].project == expected
+    assert (places["t2"].project_label, places["t2"].project_root) == ("api-repo", "t1")
+
+
+_LEAD_FOLDER = Path("/home/dev/lead")
+_API_FOLDER = Path("/home/dev/acme-api")
+_SHOP_PATH = Path("/home/dev/acme-shop")
+
+
+def _home_base_terminals() -> list[Terminal]:
+    # A marked home base starting two marked orchestrators in other folders, each with a stream.
+    return [
+        make_terminal("t1", name="lead", cwd=_LEAD_FOLDER, marked_orchestrator=True),
+        make_terminal(
+            "t2", name="shop-lead", cwd=_SHOP_PATH, parent="t1", marked_orchestrator=True
+        ),
+        make_terminal("t3", name="stream-checkout", cwd=_SHOP_PATH, parent="t2"),
+        make_terminal(
+            "t4", name="api-lead", cwd=_API_FOLDER, parent="t1", marked_orchestrator=True
+        ),
+        make_terminal("t5", name="stream-auth", cwd=_API_FOLDER, parent="t4"),
+    ]
+
+
+def test_a_home_base_is_in_no_project_and_its_orchestrators_lead_their_folders() -> None:
+    places = map_projects(_home_base_terminals())
+
+    assert _summary_of(places) == {
+        "t1": (None, "home_base", None, None, 0),
+        "t2": ("t1", "orchestrator", "acme-shop", "t2", 0),
+        "t3": ("t2", "stream", "acme-shop", "t2", 1),
+        "t4": ("t1", "orchestrator", "acme-api", "t4", 0),
+        "t5": ("t4", "stream", "acme-api", "t4", 1),
+    }
+    assert places["t3"].coordinator == "t2"
+
+
+@pytest.mark.parametrize(
+    "terminals, address, expected_role, in_a_project",
+    [
+        (
+            [
+                make_terminal("t1", cwd=_LEAD_FOLDER),
+                make_terminal("t2", cwd=_SHOP_PATH, parent="t1", marked_orchestrator=True),
+            ],
+            "t2",
+            SessionRole.ORCHESTRATOR,
+            True,
+        ),
+        (
+            [
+                make_terminal("t1", cwd=_LEAD_FOLDER, marked_orchestrator=True),
+                make_terminal("t2", cwd=_SHOP_PATH, parent="t1"),
+            ],
+            "t1",
+            SessionRole.ORCHESTRATOR,
+            True,
+        ),
+        (
+            [
+                make_terminal("t1", cwd=_LEAD_FOLDER, marked_orchestrator=True),
+                make_terminal("t2", cwd=_SHOP_PATH, parent="t1"),
+                make_terminal("t3", cwd=_API_FOLDER, parent="t1"),
+            ],
+            "t1",
+            SessionRole.ORCHESTRATOR,
+            True,
+        ),
+        (
+            [
+                make_terminal("t1", cwd=_LEAD_FOLDER, marked_orchestrator=True),
+                make_terminal("t2", cwd=_SHOP_PATH, parent="t1", marked_orchestrator=True),
+            ],
+            "t1",
+            SessionRole.HOME_BASE,
+            False,
+        ),
+        (
+            [
+                make_terminal("t1", cwd=_LEAD_FOLDER, marked_orchestrator=True),
+                make_terminal("t2", cwd=_SHOP_PATH, parent="t1", marked_orchestrator=True),
+                make_terminal("t3", cwd=_API_FOLDER, parent="t1"),
+                make_terminal("t4", cwd=_LEAD_FOLDER, parent="t1"),
+            ],
+            "t1",
+            SessionRole.HOME_BASE,
+            False,
+        ),
+        (
+            [
+                make_terminal("t1", cwd=_LEAD_FOLDER, marked_orchestrator=True),
+                make_terminal("t2", cwd=_SHOP_PATH, parent="t1"),
+                make_terminal("t3", cwd=_LEAD_FOLDER, parent="t1"),
+            ],
+            "t1",
+            SessionRole.ORCHESTRATOR,
+            True,
+        ),
+        (
+            [make_terminal("t1", cwd=_LEAD_FOLDER, marked_orchestrator=True)],
+            "t1",
+            SessionRole.ORCHESTRATOR,
+            True,
+        ),
+        (
+            [
+                make_terminal("t1", cwd=_LEAD_FOLDER),
+                make_terminal("t2", cwd=_SHOP_PATH, parent="t1"),
+            ],
+            "t1",
+            SessionRole.ORCHESTRATOR,
+            True,
+        ),
+        ([make_terminal("t1", cwd=_LEAD_FOLDER)], "t1", SessionRole.STANDALONE, False),
+    ],
+    ids=[
+        "marked-with-a-parent",
+        "marked-with-one-unmarked-child-in-another-repo",
+        "marked-with-unmarked-children-all-in-other-repos",
+        "marked-with-a-marked-child",
+        "marked-with-a-marked-child-and-unmarked-children",
+        "marked-with-a-child-in-its-own-folder",
+        "marked-without-children",
+        "unmarked-top-with-children",
+        "lone-session",
+    ],
+)
+def test_roles(
+    terminals: list[Terminal], address: str, expected_role: SessionRole, in_a_project: bool
+) -> None:
+    place = map_projects(terminals)[address]
+
+    assert place.role is expected_role
+    assert (place.project is not None) is in_a_project
+
+
+def test_a_one_off_a_home_base_started_is_standalone_with_its_parent_kept() -> None:
+    terminals = [
+        *_home_base_terminals(),
+        make_terminal("t6", cwd=Path("/home/dev/scratch-one"), parent="t1"),
+        make_terminal("t7", cwd=_SHOP_PATH, parent="t1"),
+        make_terminal("t8", cwd=Path("/home/dev/notes"), parent="t1"),
+        make_terminal("t9", cwd=Path("/home/dev/notes"), parent="t8"),
+    ]
+
+    places = map_projects(terminals)
+
+    # Alone in its folder: the standalone list; in a project's folder: listed there.
+    assert _summary_of(places)["t6"] == ("t1", "standalone", None, None, 0)
+    assert _summary_of(places)["t7"] == ("t1", "standalone", "acme-shop", "t2", 0)
+    # A one-off that started sessions of its own leads its folder's project.
+    assert _summary_of(places)["t8"] == ("t1", "orchestrator", "notes", "t8", 0)
+    assert _summary_of(places)["t9"] == ("t8", "stream", "notes", "t8", 1)
+
+
+def test_a_stream_whose_parent_is_in_another_project_tops_its_own_folder_project() -> None:
+    terminals = [
+        make_terminal("t7", cwd=_SHOP_PATH),
+        make_terminal("t8", cwd=_SHOP_PATH, parent="t7"),
+        make_terminal("t48", cwd=_API_FOLDER, parent="t7"),
+    ]
+
+    place = map_projects(terminals)["t48"]
+
+    assert (place.parent, place.role, place.depth, place.project_label, place.project_root) == (
+        "t7",
+        SessionRole.STREAM,
+        0,
+        "acme-api",
+        "t48",
+    )
+
+
+def test_a_standalone_session_in_a_project_folder_is_listed_in_that_project() -> None:
+    terminals = [
+        make_terminal("t7", cwd=_SHOP_PATH),
+        make_terminal("t8", cwd=_SHOP_PATH, parent="t7"),
+        make_terminal("t9", cwd=_SHOP_PATH),
+        make_terminal("t30", cwd=_API_FOLDER),
+        make_terminal("t31", cwd=_API_FOLDER),
+    ]
+
+    places = map_projects(terminals)
+
+    assert _summary_of(places)["t9"] == (None, "standalone", "acme-shop", "t7", 0)
+    # Only standalone sessions in a folder make no project.
+    assert places["t30"].project is None
+    assert places["t31"].project is None
+
+
+def test_a_folder_with_several_orchestrators_is_rooted_at_its_first_top() -> None:
+    terminals = [
+        make_terminal("t8", cwd=_SHOP_PATH, parent="t7"),
+        make_terminal("t7", cwd=_SHOP_PATH),
+        make_terminal("t9", cwd=_SHOP_PATH, marked_orchestrator=True),
+    ]
+
+    places = map_projects(terminals)
+
+    assert [places[address].role for address in ("t7", "t9")] == [
+        SessionRole.ORCHESTRATOR,
+        SessionRole.ORCHESTRATOR,
+    ]
+    assert {place.project_root for place in places.values()} == {"t7"}
+
+
+@pytest.mark.parametrize(
+    "stream, workset_parents, expected_parent",
+    [
+        (make_terminal("t48", parent="t5"), {"t48": "acme-lead"}, "t7"),
+        (make_terminal("t48"), {"t48": "acme-lead"}, "t7"),
+        (make_terminal("t48", parent="t5"), {"t48": "nobody"}, None),
+        (make_terminal("t48", parent="t5", linked_parent="t9"), {"t48": "acme-lead"}, "t9"),
+        (make_terminal("t48", parent="t9"), {"t48": "acme-lead"}, "t9"),
+        (make_terminal("t48", name="stream-checkout"), {"t48": "stream-checkout"}, None),
+    ],
+    ids=[
+        "host-parent-gone",
+        "no-host-parent",
+        "name-matches-nothing",
+        "live-link-wins",
+        "live-host-parent-wins",
+        "own-name",
+    ],
+)
+def test_a_workset_parent_attaches_a_session_only_after_link_and_host_parent(
+    stream: Terminal, workset_parents: dict[str, str], expected_parent: str | None
+) -> None:
+    terminals = [
+        make_terminal("t7", name="acme-lead"),
+        make_terminal("t9", name="other-lead"),
+        stream,
+    ]
+
+    place = map_projects(terminals, workset_parents=workset_parents)["t48"]
+
+    assert place.parent == expected_parent
+    assert place.role is (SessionRole.STANDALONE if expected_parent is None else SessionRole.STREAM)
+
+
+def test_a_workset_parent_name_two_live_sessions_share_is_ignored_with_one_warning(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(project_map_module, "_reported_ambiguous_workset_parents", set())
+    handler = RecordingHandler()
+    project_map_module.logger.addHandler(handler)
+    terminals = [
+        make_terminal("t7", name="acme-lead"),
+        make_terminal("t8", name="acme-lead"),
+        make_terminal("t48", parent="t5"),
+    ]
+    try:
+        for _ in range(2):
+            place = map_projects(terminals, workset_parents={"t48": "acme-lead"})["t48"]
+            assert (place.parent, place.role) == (None, SessionRole.STANDALONE)
+    finally:
+        project_map_module.logger.removeHandler(handler)
+
+    assert [
+        record.getMessage() for record in handler.records if record.levelno == logging.WARNING
+    ] == [
+        "workset parent ignored terminal=t48 name=acme-lead: several live agent sessions "
+        "have it (t7, t8)"
+    ]
+
+
+def test_workset_parents_that_make_a_cycle_are_cut() -> None:
+    terminals = [make_terminal("t2", name="alpha"), make_terminal("t3", name="beta")]
+
+    places = map_projects(terminals, workset_parents={"t2": "beta", "t3": "alpha"})
+
+    # The first in the host's order attaches; the second would close the cycle and is skipped.
+    assert (places["t2"].parent, places["t3"].parent) == ("t3", None)
+
+
+def test_a_workset_parent_never_beats_a_host_parent_in_a_cycle() -> None:
+    # A's host parent is B; B has no live host parent and its workset names A.
+    terminals = [
+        make_terminal("t2", name="alpha", parent="t3"),
+        make_terminal("t3", name="beta", parent="t9"),
+    ]
+
+    places = map_projects(terminals, workset_parents={"t3": "alpha"})
+
+    assert (places["t2"].parent, places["t3"].parent) == ("t3", None)
+
+
+def test_a_stream_sharing_its_name_with_its_orchestrator_reattaches_without_a_warning(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(project_map_module, "_reported_ambiguous_workset_parents", set())
+    handler = RecordingHandler()
+    project_map_module.logger.addHandler(handler)
+    terminals = [
+        make_terminal("t9", name="acme-shop"),
+        make_terminal("t48", name="acme-shop", parent="t7"),
+    ]
+    try:
+        place = map_projects(terminals, workset_parents={"t48": "acme-shop"})["t48"]
+    finally:
+        project_map_module.logger.removeHandler(handler)
+
+    assert (place.parent, place.role) == ("t9", SessionRole.STREAM)
+    assert [record for record in handler.records if record.levelno == logging.WARNING] == []

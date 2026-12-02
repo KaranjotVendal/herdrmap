@@ -12,3 +12,5 @@ that breaks a rule set by an accepted record comes with a new record in the same
 - 0003-worktree-fetch.md: `worktree ls` fetches by default, narrowly and boundedly.
 - 0004-remote-branch-delete.md: `worktree rm` deletes done branches at the checked commit and,
   when asked per branch, a stale branch on its remote.
+- 0005-folder-projects.md: projects are folders; parents are who started the work (link, then
+  the host's parent, then the workset's `Parent:`); home bases.

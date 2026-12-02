@@ -10,7 +10,9 @@ from herdrmap.core.models import (
     AgentStatus,
     Attention,
     FolderProblem,
+    HerdMap,
     Place,
+    Session,
     Terminal,
     TerminalDetails,
     TerminalState,
@@ -36,6 +38,7 @@ def make_terminal(
     foreground_argv: list[str] | None = None,
     view_of: str | None = None,
     details: TerminalDetails | None = None,
+    marked_orchestrator: bool = False,
 ) -> Terminal:
     return Terminal(
         address=address,
@@ -54,7 +57,21 @@ def make_terminal(
         foreground_argv=foreground_argv or [],
         view_of=view_of,
         details=details,
+        marked_orchestrator=marked_orchestrator,
     )
+
+
+def map_sessions(herd_map: HerdMap) -> dict[str, Session]:
+    # Every session in the map, wherever it is listed, by address.
+    return {
+        session.address: session
+        for session in [
+            *herd_map.home_bases,
+            *(session for project in herd_map.projects for session in project.sessions),
+            *herd_map.standalone,
+            *herd_map.other,
+        ]
+    }
 
 
 @dataclass

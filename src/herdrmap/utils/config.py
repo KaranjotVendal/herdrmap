@@ -35,6 +35,9 @@ SESSIONS_WORKSET_RELATIVE_PATH = ".sessions/{name}/workset.md"
 # stream is its terminal name without STREAM_NAME_PREFIX.
 WORKSET_RELATIVE_PATH = "docs/streams/{stream}/workset.md"
 STREAM_NAME_PREFIX = "stream-"
+# A folder named "<name>-worktrees" keeps worktrees of the repository in its sibling <name>: a
+# session in it (on another machine, or outside git here) counts toward <name>'s project.
+WORKTREES_FOLDER_SUFFIX = "-worktrees"
 WORKSET_GOAL_MAX_LENGTH = 120
 
 # How long one host call describing a terminal (title, model) may take, and how many run at

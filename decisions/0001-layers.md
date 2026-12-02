@@ -64,7 +64,9 @@ The host seam:
   the first line of `hc events --json` (a full snapshot), with the marker listing and `hc get`
   only as the fallback when that line cannot be read. The backend
   (`project_map.effective_parent`) lets the link win (the person's decision) while it names a
-  live agent session, and falls back to the host's parent for a stale link. A Rex adapter implements the same three methods with its
+  live agent session, and falls back to the host's parent for a stale link (and then to the
+  workset's `Parent:` name, and projects are grouped by folder: see
+  decisions/0005-folder-projects.md). A Rex adapter implements the same three methods with its
   own links file keyed by block id; nothing above `data/` changes.
 - `data/hosts.HOSTS` is the one registry and the only place that names hosts. The CLI's global
   `--host` option (or `HERDRMAP_HOST`) picks an entry; the default is `hc`.

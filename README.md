@@ -1,7 +1,9 @@
 # herdrmap
 
-herdrmap maps your coding-agent sessions into projects. A project is one orchestrator session
-plus the "stream" sessions it started; everything else is a standalone session. For each
+herdrmap maps your coding-agent sessions into projects. A project is the sessions working in
+one folder (a repository's main folder, its worktrees included): the orchestrators there and
+the "stream" sessions they started. A home base (an orchestrator that started other
+orchestrators) stands apart from every project; everything else is a standalone session. For each
 session herdrmap shows its address, name, agent, state, git branch and the goal from its
 workset file.
 
@@ -28,9 +30,10 @@ This puts `herdrmap` on your PATH. Installing straight from the git URL
 
 ### herdrmap map [--json] [--all] [--no-extras] [--attention NAME]
 
-A tree per project (the orchestrator, its streams indented under it, a stream's own streams
-indented further), then a `standalone` section with the agent sessions that are in no
-project. With `--all`, an `other` section lists the terminals that are not agent sessions
+A `home bases` section first (when there are any), then a tree per project (each top of
+the project's tree, the sessions it started in the same project indented under it, their own
+streams indented further), then a `standalone` section with the agent sessions that are in
+no project. With `--all`, an `other` section lists the terminals that are not agent sessions
 (shells, dev servers, finished terminals, and view tabs as `view of <stream>`).
 
 Columns: address, name (else the space / tab it sits in, else its folder name), agent, state
@@ -54,14 +57,23 @@ not cut, and `show` prints its one row uncut. `--json` keeps every string exactl
 gave it.
 
 ```
+home bases
+  t1            lead             claude-code  idle                          -
+
 acme-shop
-  t7                acme-lead        claude-code  blocked, needs you            -
-    t48             stream-checkout  claude-code  working                       checkout-flow  Ship the one-page checkout.
-      build-box/t3  stream-build     claude-code  idle, needs you (1 question)  -
+  t7            acme-lead        claude-code  blocked, needs you            -
+    t48         stream-checkout  claude-code  working                       checkout-flow  Ship the one-page checkout.
+
+acme-build
+  build-box/t3  stream-build     claude-code  idle, needs you (1 question)  -
 
 standalone
-  t30               docs-site        pi           idle                          main
+  t30           docs-site        pi           idle                          main
 ```
+
+Here `t1` is a home base, `t48` works in a git worktree of acme-shop
+(`/home/dev/acme-shop-checkout`) and so counts toward `acme-shop`, and `build-box/t3`, which `t48` started on another
+machine, tops its own folder's project (its `parent` is still `t48`).
 
 `--attention` (or `HERDRMAP_ATTENTION`) picks where Inbox attention comes from, as for the
 page: `plannotator` (default) or `none`. It is read once per map (one `read_thread` per
@@ -88,11 +100,14 @@ unknown and not warned about. Each folder is checked once, only when it has no b
 ### herdrmap show <selector> [--json] [--no-extras] [--attention NAME]
 
 Shows one project or one session. The selector is tried, in order, as a session address
-(`t48`, `build-box/t3`), a project label (`acme-shop`), then an exact session name
-(`stream-checkout`). Every terminal can be found by address or name, non-agent and finished
-ones included. A label shared by several projects, or a name shared by several sessions (a live
-one and a finished one, say), is ambiguous: herdrmap lists the candidates and exits 5; use an
-address instead.
+(`t48`, `build-box/t3`), a project folder (`/home/dev/acme-shop`, or
+`build-box:/home/dev/acme-shop` for a folder on another machine), a project label
+(`acme-shop`, the folder's name), then an exact session name (`stream-checkout`). Home
+bases are found by address or name; `project` is absent for them. Every terminal can be
+found by address or name, non-agent and finished ones included. A label shared by several
+projects (or a bare path shared by folders on several machines), or a name shared by several
+sessions (a live one and a finished one, say), is ambiguous: herdrmap lists the candidates
+(a project with its root and folder) and exits 5; use an address or a folder instead.
 
 ```
 $ herdrmap show t48
@@ -121,8 +136,8 @@ one). The server listens on 127.0.0.1 only and answers only requests addressed t
 stops the server. `--once` prints the page as one self-contained HTML file to stdout and exits
 (it does not refresh), for tests or for attaching somewhere.
 
-The page draws one tree per project (projects only; a "standalone sessions" toggle in the
-header adds the standalone sessions). Cards are always drawn at full size: a card's children
+The page draws the home bases first (as a row of cards), then one tree per project (a
+"standalone sessions" toggle in the header adds the standalone sessions). Cards are always drawn at full size: a card's children
 wrap onto as many rows under it as the window needs (children without children of their own
 first, then the HEADs with theirs), at every depth, and the page scrolls down instead of
 shrinking. Children on more than one row are indented, and their lines run down the gutter
@@ -144,7 +159,9 @@ on the left. The layout is redone when the window's width changes. Each session 
   on project and standalone cards alike.
   Bottom right: "unblocks N", the number of WAITING heads above it.
 - Lines: a solid line from a parent down to a THREAD child; a dashed arrow from a HEAD child up
-  to its parent (a head waiting on a head).
+  to its parent (a head waiting on a head). Lines run only inside a project: a card whose
+  parent is in another project, or is a home base, is a top of its tree and carries a small
+  note, "started by <parent's name, else address>", instead.
 - Needs-you cards have an orange border; building cards a blue one.
 
 A stream links to its Inbox thread through a line in its workset labelled "Inbox thread": after
@@ -187,6 +204,7 @@ the terminals come from (see Hosts); only when that snapshot could not be read d
 ```json
 {
   "version": 3,
+  "home_bases": [<card>, ...],
   "projects": [
     {
       "label": "acme-shop",
@@ -221,7 +239,8 @@ A card:
   "badges": [
     {"label": "checkout-flow \u00b7 2 uncommitted", "tone": "warn",
      "short": "checkout-flow", "detail": "2 uncommitted"}
-  ]
+  ],
+  "started_by": null
 }
 ```
 
@@ -229,7 +248,9 @@ A card:
 `done` (the child counts are null unless it is `waiting`; `reason` is null unless it is
 `needs_you`, then `blocked`, `error`, `open_question` or `open_action`); `badges` are the plugins' short labels (`tone` is `neutral`, `good` or `warn`; `label` is always the whole text; `short` and `detail`, optional and null when absent, split it so the page can shorten only `short` with "…" and keep `detail` whole, drawn as "short · detail"; without both the page draws `label`, shortened at its end). `attention` is null when the
 session has no linked thread or its thread could not be read; `project` is null for a
-standalone card. Cards are in tree order, each right after its parent.
+home-base or standalone card; `started_by` is the parent's name (else its address) when the
+parent is not a card of the same project, else null. Cards are in tree order, each right after
+its parent; `edges` only join two cards of the same project.
 
 ### Link and start
 
@@ -311,18 +332,44 @@ error.
   status, but herdrmap gives it the role `view`: never a stream, never standalone, never a
   parent. With `--all` it is listed under `other` as `view of <stream>` (the label's value,
   else the attach target, as written: a name or an address).
-- A session's parent is the terminal that started it, as the host reports it. A parent that is
-  gone, finished or not an agent session counts as no parent.
-- An orchestrator has live agent children and no live parent; a stream has a live parent; any
-  other agent session is standalone.
-- A project's label is the space its orchestrator sits in, else the orchestrator's name, else
-  its folder name, else its address.
+- A session's parent is the first live agent session (other than itself) among: its
+  herdrmap link (`herdrmap link`, `start`: by the name it recorded, then by the address it
+  recorded), the terminal the host says started it, then the session its workset's `Parent:`
+  line names, when exactly one other live agent session has that name (several: no parent,
+  with one warning per run). A workset parent is skipped when it would close a cycle with the
+  link and host parents, so it never wins over them. A parent that is gone, finished or not an agent session counts as no
+  parent, and the next source is tried. A parent may be in another project.
+- Projects are folders. A session's folder is, on this machine, the main folder of the git
+  repository it is in (a worktree counts toward its repository, found from the `.git` files
+  without running git). Outside git, and for a session on another machine (whose folder is not
+  read), it is the sibling `<name>` of the nearest `<name>-worktrees` folder at or above it
+  (`/home/dev/acme-shop-worktrees/checkout` counts toward `/home/dev/acme-shop`), else its
+  own folder. A folder on another machine is that machine's: the same path on two machines is
+  two projects.
+- Roles: an orchestrator that hc labels `pan.role=orchestrator` is a `home_base` when at
+  least one of its live children is itself labelled an orchestrator (whatever else it
+  started); otherwise it is an `orchestrator` of its own folder's project (also when it has a
+  parent, no children, or children that all work in other folders). Without the label, a
+  session started by a home base is a one-off: `standalone` (its `parent` is kept), or an
+  `orchestrator` when it started sessions of its own; a session with any other parent is a
+  `stream`, one with no parent and live children is an `orchestrator`, and any other is
+  `standalone`. Only hc's snapshot carries labels, so on the fallback read
+  (see Hosts) no session is labelled.
+- The sessions of one folder are a project when at least one of them is an orchestrator or a
+  stream; a standalone session there is listed in that project with the role `standalone`.
+  A standalone session alone in its folder (or sharing it only with other standalone
+  sessions; a home base's one-offs included) is in the standalone list, and a home base is in no project. Inside a project the
+  tree uses only parents in the same project: a session whose parent is in another project (or
+  is a home base) is a top of its project's tree, keeps its `parent` and has depth 0.
+- A project's label is its folder's name; its root is its one orchestrator, else the first top
+  of its tree in the host's order. A folder may have several orchestrators.
 - Every live agent session on this machine with a name has a workset at
   `<main folder>/.sessions/<name>/workset.md`, where the main folder is the main working
   folder of the repository its folder is in (for a git worktree, the main repository's
   folder, found from the `.git` files without running git), or its own folder outside git.
   A stream also has the older `docs/streams/<name without "stream-">/workset.md` under its
-  orchestrator's folder, then under the stream's own folder. Each of the goal, the Inbox
+  orchestrator's folder (the nearest orchestrator or home base above it), then under the
+  stream's own folder. Each of the goal, the Inbox
   thread and the `Parent:` name comes from the first of these that has it, `.sessions`
   first; a thread's folder is the folder whose workset named it (the main folder for
   `.sessions`). A name that would leave its folder (empty, `.`, `..` or with a `/`) is not
@@ -350,7 +397,11 @@ still 1.
 The JSON shape is a public contract: changes are additive within a version; a version bump is announced in the CHANGELOG.
 
 Added within version 3: a badge may carry `short` and `detail` (both optional, null when
-absent) beside its unchanged `label`; see the card above. The `worktree` extras gain
+absent) beside its unchanged `label`; see the card above. Projects are grouped by folder
+(see "How sessions are placed"), so the map gains `home_bases` (a list of sessions, before
+`projects`), each project gains `folder` and `machine`, `role` gains `home_base`,
+`depth` counts inside the project, `workset_parent` can set `parent`, and the page's graph
+gains `home_bases` (cards) and the card key `started_by`. The `worktree` extras gain
 `folder_verdict`, `branch_verdict`, `trunk` and `last_commit_at` (see Worktrees).
 
 Changes from version 2:
@@ -376,11 +427,14 @@ Changes from version 1:
 ```json
 {
   "version": 3,
+  "home_bases": [<session>, ...],
   "projects": [
     {
       "label": "acme-shop",
       "root": "t7",
-      "sessions": [<session>, ...]
+      "sessions": [<session>, ...],
+      "folder": "/home/dev/acme-shop",
+      "machine": null
     }
   ],
   "standalone": [<session>, ...],
@@ -388,7 +442,11 @@ Changes from version 1:
 }
 ```
 
-`projects[].sessions` lists the orchestrator first, then each stream right after its parent.
+`projects[].sessions` lists each top of the project's tree in the host's order (the
+orchestrator, a session whose parent is in another project), each followed by the sessions
+under it, each right after its parent. `label` is the folder's name, `folder` its path
+and `machine` null on this machine, else the machine the folder is on. `home_bases` is
+always present (an empty list without home bases).
 `other` is always present and is an empty list unless `--all` was given.
 
 A session:
@@ -433,14 +491,14 @@ A session:
 | `agent` | The program the host names, or null; the agent running in the foreground when the host names a shell that resumed one. |
 | `status` | `idle`, `working`, `blocked`, `done`, `error`, `none` (reports none) or `unknown`. |
 | `state` | `live` or `finished`. |
-| `role` | `orchestrator`, `stream`, `standalone` or `view` (a view tab, only in `other`). |
-| `parent` | The live parent's address, or null. |
-| `depth` | 0 for an orchestrator or a session outside a project, 1 for its streams, and so on. |
+| `role` | `orchestrator`, `stream`, `standalone`, `home_base` (only in `home_bases`) or `view` (a view tab, only in `other`). |
+| `parent` | The live parent's address (it may be in another project, or a home base), or null. |
+| `depth` | The depth inside its project's tree: 0 for a top (an orchestrator, a session whose parent is in another project) and for a session outside a project, 1 for the sessions under a top, and so on. |
 | `branch` | The checked-out git branch, or null. |
 | `goal` | The session's workset goal, or null. |
 | `inbox_thread` | The session's Inbox thread id: its `herdrmap link` thread (any session), else its workset line; or null. |
 | `inbox_folder` | The folder whose workset named that thread (the thread's project), or null. |
-| `workset_parent` | The session name on its workset's `Parent:` line, or null. Shown only: it does not set `parent`. |
+| `workset_parent` | The session name on its workset's `Parent:` line, or null. It sets `parent` only when neither a herdrmap link nor the host names a live parent, and exactly one live agent session has that name. |
 | `attention` | `{"open_questions", "actions"}` of its Inbox thread, or null (no thread, not read, or `--attention none`). `open_questions` excludes action items (it is the Inbox's open count minus its actions); `actions` counts the open action items. |
 | `needs_you` | `blocked`, `error`, `open_question`, `open_action` or null; set for live agent sessions only. |
 | `view_of` | For a view tab, the session it shows (a name or an address as written), else null. |
@@ -454,7 +512,8 @@ A session:
 {"version": 3, "kind": "session", "session": {<session>}, "project": "acme-shop"}
 ```
 
-For a session, `project` is the label of its project, or null when it is in none.
+For a session, `project` is the label of its project, or null when it is in none (a home
+base, a standalone session or another terminal).
 
 ## Exit codes
 

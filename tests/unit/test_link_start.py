@@ -11,6 +11,7 @@ from herdrmap_fakes import (
     FakeBranchReader,
     FakeTerminalHost,
     make_terminal,
+    map_sessions,
 )
 from typer.testing import CliRunner, Result
 
@@ -481,7 +482,9 @@ def test_a_linked_threads_folder_follows_the_workset_order(
         ),
     ]
 
-    stream = build_map(terminals, FakeBranchReader(), include_other=False).projects[0].sessions[1]
+    stream = map_sessions(build_map(terminals, FakeBranchReader(), include_other=False))[
+        own_address
+    ]
 
     assert (stream.inbox_thread, stream.inbox_folder) == ("msg_01LINKED", expected_folder)
 
